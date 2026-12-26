@@ -330,8 +330,8 @@ def test_dashboard_financial_totals_deduplicate_and_separate_invoices_from_cash(
     assert totals["grv_expenses"] == 200
     assert totals["salaries"] == 500
     assert totals["expenses"] == 5000
-    assert totals["total_expenses"] == 15700
-    assert totals["profit"] == 144300
+    assert totals["total_expenses"] == 5700
+    assert totals["profit"] == 14300
     invoice_balances = [
         invoice_outstanding_amount(invoices[0], 40000),
         invoice_outstanding_amount(invoices[1], 20000),
@@ -385,7 +385,7 @@ def test_dashboard_financial_totals_handle_empty_and_decimal_periods():
     assert totals["revenue"] == 0.34
     assert totals["expenses"] == 0.11
     assert totals["buyings"] == 0.11
-    assert totals["profit"] == 0.79
+    assert totals["profit"] == -0.78
 
 
 def test_dashboard_profit_exposes_exact_incomplete_source_counts():
@@ -816,8 +816,8 @@ def test_dashboard_financial_totals_do_not_double_count_buyings_transferred_to_c
     assert totals["buyings"] == 30
     assert totals["buyings_transferred_to_grv_count"] == 1
     assert totals["grv_expenses"] == 120
-    assert totals["total_expenses"] == 150
-    assert totals["profit"] == -150
+    assert totals["total_expenses"] == 120
+    assert totals["profit"] == -120
 
 
 def test_dashboard_financial_period_queries_are_scoped_to_active_company(monkeypatch):

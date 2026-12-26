@@ -13,6 +13,9 @@ import server
         ("weekly", "2026-10-31", date(2026, 10, 26), date(2026, 11, 1)),
         ("monthly", "2024-02", date(2024, 2, 1), date(2024, 2, 29)),
         ("monthly", "2026-10", date(2026, 10, 1), date(2026, 10, 31)),
+        ("quarterly", "2026-Q1", date(2026, 1, 1), date(2026, 3, 31)),
+        ("quarterly", "2026-Q4", date(2026, 10, 1), date(2026, 12, 31)),
+        ("yearly", "2026", date(2026, 1, 1), date(2026, 12, 31)),
     ],
 )
 def test_financial_period_ranges(period, value, expected_start, expected_end):
@@ -492,6 +495,65 @@ def test_grv_without_valid_total_is_flagged_instead_of_using_line_value():
     assert next(day for day in report["daily"] if day["date"] == "2026-11-12")["grv"] == 0
 
 
+def test_financial_report_counts_a_buying_only_once_after_transfer_to_confirmed_grv():
+    buying = {
+        "id": "buying-transferred",
+        "date": "2026-10-30",
+        "amount": 100,
+        "transferred_to_grv_id": "grv-confirmed",
+    }
+    grv = {
+        "id": "grv-confirmed",
+        "source_buying_id": "buying-transferred",
+        "received_date": "2026-11-02",
+        "status": "completed",
+        "total_including_vat": 120,
+    }
+
+    october = server.build_financial_report(
+        date(2026, 10, 1), date(2026, 10, 31), "expenses_only",
+        invoices=[], payments=[], linked_payments=[], expenses=[],
+        vehicle_records=[], buyings=[buying], grvs=[], invoice_movements=[],
+        linked_buying_grvs=[grv],
+    )
+    november = server.build_financial_report(
+        date(2026, 11, 1), date(2026, 11, 30), "expenses_only",
+        invoices=[], payments=[], linked_payments=[], expenses=[],
+        vehicle_records=[], buyings=[], grvs=[grv], invoice_movements=[],
+    )
+
+    assert october["summary"]["buyings"] == 0
+    assert october["summary"]["buying_transferred_to_grv_count"] == 1
+    assert november["summary"]["buyings"] == 0
+    assert november["summary"]["grv"] == 120
+    assert october["summary"]["total_expenses"] + november["summary"]["total_expenses"] == 120
+
+
+def test_transferred_buying_with_invalid_confirmed_grv_is_flagged_for_review():
+    report = server.build_financial_report(
+        date(2026, 10, 1), date(2026, 10, 31), "expenses_only",
+        invoices=[], payments=[], linked_payments=[], expenses=[],
+        vehicle_records=[],
+        buyings=[{
+            "id": "buying-transferred",
+            "date": "2026-10-30",
+            "amount": 100,
+            "transferred_to_grv_id": "grv-invalid",
+        }],
+        grvs=[], invoice_movements=[],
+        linked_buying_grvs=[{
+            "id": "grv-invalid",
+            "source_buying_id": "buying-transferred",
+            "received_date": "2026-11-02",
+            "status": "completed",
+            "items": [{"accepted_quantity": 1, "unit_cost": 100}],
+        }],
+    )
+
+    assert report["summary"]["buyings"] == 0
+    assert report["summary"]["linked_grv_manual_review_count"] == 1
+
+
 def test_grv_report_uses_saved_total_including_vat_when_available():
     assert server.grv_accepted_value({
         "items": [{"accepted_quantity": 1, "unit_cost": 10, "total_value": 10}],
@@ -526,8 +588,8 @@ def test_company_profit_uses_sales_outstanding_stock_and_deducts_all_cost_groups
     assert summary["cash_result"] == -110
     assert summary["cogs"] is None
     assert summary["stock_value_zone2"] == 0
-    assert summary["final_profit"] == 415
-    assert summary["profit_margin"] == 138.33
+    assert summary["final_profit"] == -90
+    assert summary["profit_margin"] == -30.0
     assert summary["historical_cost_unavailable_count"] == 1
     assert [row["id"] for row in report["transactions"]["invoices"]] == [
         "invoice-known", "invoice-unknown",
@@ -819,7 +881,7 @@ def test_financial_report_sales_include_only_standard_invoices():
     assert {row["id"] for row in report["transactions"]["payments"]} == {
         "standard-payment", "express-payment",
     }
-    assert report["summary"]["final_profit"] == 375
+    assert report["summary"]["final_profit"] == 35
 
 
 def test_estimated_profit_is_unavailable_when_zone2_stock_value_is_incomplete():
@@ -871,15 +933,25 @@ def test_owner_profit_uses_requested_formula_and_keeps_chemical_value_separate()
     assert report["summary"]["pending_payments"] == 100
     assert report["summary"]["stock_value_zone2"] == 500
     assert report["summary"]["chemical_stock_value"] == 10000
-    assert report["summary"]["final_profit"] == 730
-    assert report["summary"]["profit_margin"] == 365
+    assert report["summary"]["final_profit"] == 450
+    assert report["summary"]["profit_margin"] == 225.0
 
 
 def test_owner_actual_profit_and_margin_follow_exact_formula():
-    actual_profit = server.owner_actual_profit(500000, 120000, 200000, 300000)
+    actual_profit = server.owner_actual_profit(
+        outstanding=120000,
+        payments_received=80000,
+        stock_value=200000,
+        sales=500000,
+        expenses=30000,
+        grv=20000,
+        salaries=50000,
+    )
 
-    assert actual_profit == 520000
-    assert server.owner_profit_margin(actual_profit, 500000) == 104
+    assert actual_profit == -200000
+    actual_profit = server.owner_actual_profit(500000, 120000, 200000, 300000)
+    assert actual_profit == -480000
+    assert server.owner_profit_margin(actual_profit, 500000) == -96
 
 
 def test_dashboard_payment_reversal_is_applied_as_of_period_end():
@@ -926,7 +998,7 @@ def test_full_production_cost_never_fills_missing_cost_from_current_stock():
     assert summary["known_cogs"] == 60
     assert summary["cogs"] is None
     assert summary["gross_profit"] is None
-    assert summary["final_profit"] == 435
+    assert summary["final_profit"] == -70
     missing = report["transactions"]["historical_cost_unavailable"]
     assert len(missing) == 1
     assert missing[0]["id"] == "invoice-unknown"
@@ -944,9 +1016,9 @@ def test_full_cost_rejects_partial_or_missing_batch_allocation():
                                "batch_allocations": [{"quantity": 1, "unit_cost": 3}]}],
     }
     report = server.build_financial_report(date(2026, 10, 26), date(2026, 11, 1), "full_production_cost", **inputs)
-    assert report["summary"]["final_profit"] == 40
+    assert report["summary"]["final_profit"] == 0
     assert report["summary"]["historical_cost_unavailable_count"] == 1
-    assert full["summary"]["final_profit"] == 435
+    assert full["summary"]["final_profit"] == -70
 
 
 def test_fifo_stock_cost_allocation_uses_receipt_cost_not_current_stock_cost():
@@ -1070,7 +1142,7 @@ def test_edited_invoice_cogs_nets_returned_batch_allocations():
         ],
     )
     assert report["summary"]["cogs"] == 30
-    assert report["summary"]["final_profit"] == 200
+    assert report["summary"]["final_profit"] == 0
 
 
 

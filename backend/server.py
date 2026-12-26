@@ -21182,12 +21182,38 @@ def financial_period_range(period, value):
             raise HTTPException(422, "Month selector must be a valid YYYY-MM month")
         next_month = (start.replace(day=28) + timedelta(days=4)).replace(day=1)
         return start, next_month - timedelta(days=1)
+    if period == "yearly":
+        if not re.fullmatch(r"\d{4}", str(value or "")):
+            raise HTTPException(422, "Year selector must use YYYY format")
+        try:
+            year = int(value)
+            return date(year, 1, 1), date(year, 12, 31)
+        except (TypeError, ValueError):
+            raise HTTPException(422, "Year selector must be valid")
+    if period == "quarterly":
+        match = re.fullmatch(r"(\d{4})-Q([1-4])", str(value or "").upper())
+        if not match:
+            raise HTTPException(422, "Quarter selector must use YYYY-Q1 through YYYY-Q4")
+        year, quarter = int(match.group(1)), int(match.group(2))
+        start = date(year, ((quarter - 1) * 3) + 1, 1)
+        end_month = start.month + 2
+        end = date(year, end_month, 28) if end_month == 2 else (
+            date(year, end_month, 30) if end_month in (4, 6, 9, 11)
+            else date(year, end_month, 31)
+        )
+        return start, end
+    if period == "custom":
+        raise HTTPException(422, "Custom periods require start_date and end_date")
     raise HTTPException(422, "Period must be weekly or monthly")
 
 def financial_previous_period_range(period, start, end):
     previous_end = start - timedelta(days=1)
-    if period == "monthly":
+    if period in ("monthly", "custom"):
         previous_start = previous_end.replace(day=1)
+    elif period == "yearly":
+        return date(start.year - 1, 1, 1), date(start.year - 1, 12, 31)
+    elif period == "quarterly":
+        return start - timedelta(days=((end - start).days + 1)), start - timedelta(days=1)
     else:
         previous_start = previous_end - (end - start)
     return previous_start, previous_end
@@ -21430,6 +21456,7 @@ def financial_report_company(user, requested_company_id=None):
         raise HTTPException(403, "You do not have access to financial reports for this company")
     return company_id
 
+
 async def financial_period_records(collection, start, end, date_field="date", conditions=None):
     lower_date = (start - timedelta(days=1)).isoformat()
     upper_date = (end + timedelta(days=2)).isoformat()
@@ -21636,10 +21663,41 @@ def financial_chemical_inventory_value(inventory_rows):
     }
 
 
-def owner_actual_profit(sales, outstanding, zone2_stock, total_expenses):
-    if sales is None or outstanding is None or zone2_stock is None or total_expenses is None:
+def owner_actual_profit(
+    outstanding=None,
+    payments_received=None,
+    stock_value=None,
+    sales=None,
+    expenses=None,
+    grv=None,
+    salaries=None,
+):
+    # Legacy four-position calls are read-only compatible with older integrations:
+    # (sales, outstanding, stock value, total expenses).
+    if grv is None and salaries is None and expenses is None:
+        legacy_sales = outstanding
+        legacy_outstanding = payments_received
+        legacy_stock = stock_value
+        legacy_expenses = sales
+        outstanding = legacy_outstanding
+        payments_received = Decimal("0")
+        stock_value = legacy_stock
+        sales = legacy_sales
+        expenses = legacy_expenses
+        grv = Decimal("0")
+        salaries = Decimal("0")
+    values = (outstanding, payments_received, stock_value, sales, expenses, grv, salaries)
+    if any(value is None for value in values):
         return None
-    return r2(D(sales) + D(outstanding) + D(zone2_stock) - D(total_expenses))
+    return r2(
+        D(outstanding)
+        + D(payments_received)
+        + D(stock_value)
+        - D(sales)
+        - D(expenses)
+        - D(grv)
+        - D(salaries)
+    )
 
 
 def owner_profit_margin(actual_profit, sales):
@@ -21653,6 +21711,7 @@ def build_financial_report(start, end, mode, *, invoices, payments, linked_payme
                            payment_invoices=None, salary_rows=(), vehicles_by_id=None,
                            all_outstanding_invoices=None, all_outstanding_payments=None,
                            all_outstanding_customer_balances=None,
+                           linked_buying_grvs=(),
                            stock_value_zone2=Decimal("0"),
                            stock_value_zone2_unpriced_count=0,
                            stock_value_zone2_status="available",
@@ -21666,6 +21725,7 @@ def build_financial_report(start, end, mode, *, invoices, payments, linked_payme
     vehicle_records = unique_financial_records(vehicle_records)
     buyings = unique_financial_records(buyings)
     grvs = unique_financial_records(grvs)
+    linked_buying_grvs = unique_financial_records(linked_buying_grvs or [])
     invoice_movements = unique_financial_records(invoice_movements)
     payment_invoices = unique_financial_records(payment_invoices or [])
     outstanding_payment_source = unique_financial_records(
@@ -21884,6 +21944,22 @@ def build_financial_report(start, end, mode, *, invoices, payments, linked_payme
         {**row, "amount": r2(row["amount"])}
         for row in sorted(diesel_by_vehicle.values(), key=lambda item: item["vehicle"].casefold())
     ]
+    confirmed_buying_grvs = [
+        grv for grv in [*grvs, *linked_buying_grvs]
+        if grv.get("status") in GRV_CONFIRMED_STATUSES
+    ]
+    confirmed_buying_grv_ids = {
+        grv.get("id") for grv in confirmed_buying_grvs if grv.get("id")
+    }
+    confirmed_source_buying_ids = {
+        grv.get("source_buying_id")
+        for grv in confirmed_buying_grvs if grv.get("source_buying_id")
+    }
+    linked_grv_manual_review_ids = {
+        grv.get("id")
+        for grv in confirmed_buying_grvs
+        if grv.get("id") and grv_accepted_value(grv) is None
+    }
     buying_rows = [
         _financial_transaction(
             buying, f"Buying · {buying.get('item_type') or 'purchase'}",
@@ -21895,7 +21971,16 @@ def build_financial_report(start, end, mode, *, invoices, payments, linked_payme
              "quantity": buying.get("quantity"), "unit_price": buying.get("unit_price")}
         for buying in buyings
         if not buying.get("voided") and not buying.get("archived")
+        and buying.get("id") not in confirmed_source_buying_ids
+        and buying.get("transferred_to_grv_id") not in confirmed_buying_grv_ids
     ]
+    buying_transferred_to_grv_count = sum(
+        1 for buying in buyings
+        if not buying.get("voided") and not buying.get("archived") and (
+            buying.get("id") in confirmed_source_buying_ids
+            or buying.get("transferred_to_grv_id") in confirmed_buying_grv_ids
+        )
+    )
     grv_rows = []
     grv_manual_review_rows = []
     for grv in grvs:
@@ -21922,6 +22007,9 @@ def build_financial_report(start, end, mode, *, invoices, payments, linked_payme
         ) | {"grv_number": grv.get("grv_number", ""),
              "manual_review_required": False,
              "status": grv.get("status"), "items": grv.get("items") or []})
+    linked_grv_manual_review_ids.difference_update(
+        row.get("id") for row in grv_manual_review_rows if row.get("id")
+    )
     salary_rows = [
         {
             "id": row.get("employee_id"),
@@ -22064,13 +22152,19 @@ def build_financial_report(start, end, mode, *, invoices, payments, linked_payme
         and stock_value_zone2_status == "available"
         and stock_value_zone2_unpriced_count == 0
     )
-    total_expenses = r2(expense_total + buying_total + salary_total + grv_total)
+    # Buyings are a separate purchase register. A Buying linked to a confirmed
+    # GRV is excluded above, and only independent Expenses, GRV and Salaries
+    # participate in the official OWNER PROFIT deduction.
+    total_expenses = r2(expense_total + salary_total + grv_total)
     reported_sales = None if sales_history_unverifiable_count else revenue
     final_profit = owner_actual_profit(
-        reported_sales,
-        pending_total,
-        stock_value_zone2 if stock_value_available else None,
-        total_expenses,
+        outstanding=pending_total,
+        payments_received=payment_total,
+        stock_value=stock_value_zone2 if stock_value_available else None,
+        sales=reported_sales,
+        expenses=expense_total,
+        grv=grv_total,
+        salaries=salary_total,
     )
     profit_margin = owner_profit_margin(final_profit, reported_sales)
     if final_profit is None:
@@ -22079,13 +22173,17 @@ def build_financial_report(start, end, mode, *, invoices, payments, linked_payme
             unavailable_reasons.append("invoice history is incomplete")
         if outstanding_result["status"] != "available":
             unavailable_reasons.append("historical outstanding balance is unverifiable")
+        if payment_total is None:
+            unavailable_reasons.append("Payments Received history is incomplete")
         if not stock_value_available:
             unavailable_reasons.append("Zone 2 stock value is restricted or incomplete")
-        profit_status = f"Owner-defined Actual Profit unavailable: {', '.join(unavailable_reasons)}."
+        if grv_manual_review_rows:
+            unavailable_reasons.append("confirmed GRV totals require manual review")
+        profit_status = f"OWNER PROFIT unavailable: {', '.join(unavailable_reasons)}."
     else:
         profit_status = (
-            "Owner-defined Actual Profit: (Total Sales + month-end Outstanding Balance "
-            "+ Zone 2 Stock Value at Selling Price) - Total Expenses."
+            "OWNER PROFIT: Outstanding Balances + Payments Received + Stock Value "
+            "- Sales - Expenses - GRV - Salaries."
         )
 
     daily = {}
@@ -22135,17 +22233,18 @@ def build_financial_report(start, end, mode, *, invoices, payments, linked_payme
             "cogs": cogs_total if mode == "full_production_cost" and cogs_complete else None,
             "known_cogs": cogs_total if mode == "full_production_cost" else None,
             "gross_profit": gross_profit if mode == "full_production_cost" else None,
-            "buying_count": len(buying_rows), "buyings": buying_total,
+            "buying_count": len(buying_rows),             "buyings": buying_total,
+            "buying_transferred_to_grv_count": buying_transferred_to_grv_count,
             "expense_count": len(expense_rows), "expenses": expense_total,
             "total_expenses": total_expenses,
             "expense_breakdown": {
                 "business_and_fleet_expenses": expense_total,
-                "buyings": buying_total,
                 "salaries": salary_total,
                 "accepted_grv_costs": grv_total,
             },
             "grv_count": len(grv_rows), "grv": grv_total,
             "grv_manual_review_count": len(grv_manual_review_rows),
+            "linked_grv_manual_review_count": len(linked_grv_manual_review_ids),
             "salary_count": len(salary_rows), "salaries": salary_total,
             "cash_result": cash_result,
             "stock_value_zone2": (
@@ -22161,26 +22260,28 @@ def build_financial_report(start, end, mode, *, invoices, payments, linked_payme
             "chemical_stock_value_status": chemical_stock_value_status,
             "profit_margin": profit_margin,
             "owner_profit_margin": profit_margin,
-            "owner_profit_margin_label": "Owner-Defined Profit Margin",
+            "owner_profit_margin_label": "OWNER PROFIT Margin",
             "actual_profit": final_profit,
             "owner_actual_profit": final_profit,
+            "owner_profit": final_profit,
             "final_profit": final_profit,
             "profit_status": profit_status,
-            "profit_formula": "(Total Sales + Outstanding Balance + Zone 2 Stock Value) - Total Expenses",
+            "profit_formula": "OWNER PROFIT = OUTSTANDING BALANCES + PAYMENTS RECEIVED + STOCK VALUE - SALES - EXPENSES - GRV - SALARIES",
             "overlap_note": "Sales and outstanding balances may overlap because outstanding balances are unpaid portions of invoices already included in sales.",
             "historical_cost_unavailable_count": len(unavailable_rows),
         },
         "accounting_notes": [
-            "Owner-defined Actual Profit = (Total Sales + Outstanding Balance at the selected period end + Zone 2 Stock Value at Selling Price) − Total Expenses.",
+            "OWNER PROFIT = Outstanding Balances + Payments Received + Stock Value − Sales − Expenses − GRV − Salaries.",
             "Sales include both standard and Express Website invoices; opening balances are excluded from Sales and included in outstanding BLN when still due.",
             "Outstanding Balance is reconstructed at the selected period end. If invoice/payment history is incomplete, it is marked unavailable rather than replaced with today's balance.",
             "Zone 2 stock value uses current ledger quantities and active, confirmed selling prices for the selected company. Price history is not available for a historical stock valuation.",
-            "Total Expenses includes recorded expenses, completed fleet costs, Buyings, calculated salaries, and confirmed GRV totals under existing report rules. Production costs are excluded.",
-            "Owner-Defined Profit Margin = Actual Profit / Total Sales × 100; it is unavailable when Sales are zero or a required value is incomplete.",
+            "Total Expenses includes recorded business/fleet expenses, confirmed GRV totals, and calculated salaries. Buyings remain a separate register and are excluded to prevent duplicate Buying/GRV counting. Production costs are excluded.",
+            "OWNER PROFIT Margin = OWNER PROFIT / Total Sales × 100; it is unavailable when Sales are zero or a required value is incomplete.",
             "Chemical inventory value is reported separately in ZAR and is not included in estimated profit. No verified Chemical unit-cost basis is configured.",
             "Payments Received are reported separately from invoice Sales. Outstanding Balance may overlap with Sales because it represents unpaid invoice portions; this overlap is retained by owner instruction.",
             "Verified historical COGS is informational and is not deducted again.",
             "Confirmed GRVs without a valid Total Including VAT are excluded from monetary totals and listed for manual review; no amount is derived from line Value.",
+            "GRV payments are not stored as a separate ERP ledger and are not inferred from supplier balance adjustments.",
         ],
         "transactions": {
             "invoices": invoice_rows, "payments": payment_rows,
@@ -22198,11 +22299,22 @@ def build_financial_report(start, end, mode, *, invoices, payments, linked_payme
 async def get_financial_report(
     period: str = "weekly", value: str = "", mode: str = "expenses_only",
     company_id: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
     user=Depends(get_current_user),
 ):
     if mode not in ("expenses_only", "full_production_cost"):
         raise HTTPException(422, "Mode must be expenses_only or full_production_cost")
-    start, end = financial_period_range(period, value or today_str())
+    if period == "custom":
+        try:
+            start = date.fromisoformat(str(start_date or ""))
+            end = date.fromisoformat(str(end_date or ""))
+        except (TypeError, ValueError):
+            raise HTTPException(422, "Custom period requires valid YYYY-MM-DD start_date and end_date")
+        if start > end:
+            raise HTTPException(422, "Custom period start_date must be on or before end_date")
+    else:
+        start, end = financial_period_range(period, value or today_str())
     report_company_id = financial_report_company(user, company_id)
     company_context = active_company_id.set(report_company_id)
 
@@ -22227,6 +22339,15 @@ async def get_financial_report(
             financial_period_records("grvs", period_start, period_end, date_field="received_date"),
             salary_report(period_start.isoformat(), period_end.isoformat()),
         )
+        linked_grv_ids = list({
+            buying.get("transferred_to_grv_id")
+            for buying in buyings
+            if buying.get("transferred_to_grv_id")
+        })
+        linked_buying_grvs = await db.grvs.find(
+            {"id": {"$in": linked_grv_ids}},
+            {"_id": 0},
+        ).to_list(None) if linked_grv_ids else []
         vehicle_ids = {
             record.get("vehicle_id")
             for record in [*expenses, *vehicle_records]
@@ -22265,7 +22386,8 @@ async def get_financial_report(
             period_start, period_end, mode,
             invoices=invoices, payments=payments, linked_payments=linked_payments,
             expenses=expenses, vehicle_records=vehicle_records, buyings=buyings,
-            grvs=grvs, invoice_movements=invoice_movements,
+            grvs=grvs, linked_buying_grvs=linked_buying_grvs,
+            invoice_movements=invoice_movements,
             payment_invoices=payment_invoices,
             salary_rows=salary_data["employees"],
             vehicles_by_id=vehicles_by_id,
@@ -22301,6 +22423,66 @@ async def get_financial_report(
         "summary": previous["summary"],
     }
     return report
+
+
+@api.get("/reports/financial/export.xlsx")
+async def export_financial_report(
+    period: str = "monthly",
+    value: str = "",
+    mode: str = "full_production_cost",
+    company_id: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    user=Depends(get_current_user),
+):
+    report = await get_financial_report(
+        period=period,
+        value=value,
+        mode=mode,
+        company_id=company_id,
+        start_date=start_date,
+        end_date=end_date,
+        user=user,
+    )
+    selected_company_id = report["company_id"]
+    company_context = active_company_id.set(selected_company_id)
+    try:
+        suppliers = await listall("suppliers", sort=("name", 1), limit=None)
+    finally:
+        active_company_id.reset(company_context)
+    content = build_financial_intelligence_workbook(report, suppliers)
+    filename = f"financial-intelligence-{report['start']}-{report['end']}.xlsx"
+    return StreamingResponse(
+        io.BytesIO(content),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@api.post("/reports/financial/import-preview")
+async def preview_financial_report(
+    file: UploadFile = File(...),
+    company_id: Optional[str] = None,
+    user=Depends(get_current_user),
+):
+    selected_company_id = financial_report_company(user, company_id)
+    if not (file.filename or "").lower().endswith(".xlsx"):
+        await file.close()
+        raise HTTPException(415, "Upload an .xlsx Financial Intelligence workbook.")
+    try:
+        content = await file.read(10 * 1024 * 1024 + 1)
+    finally:
+        await file.close()
+    if len(content) > 10 * 1024 * 1024:
+        raise HTTPException(413, "Workbook exceeds the 10 MB import-preview limit.")
+    try:
+        preview = preview_financial_intelligence_workbook(content)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    if preview["company_id"] != selected_company_id:
+        raise HTTPException(409, "Workbook company does not match the selected company.")
+    return preview
+
 
 @api.post("/expenses")
 async def add_expense(body: ExpenseIn, user=Depends(get_current_user)):
@@ -22690,14 +22872,14 @@ def profit_from_records(
     grv_values = [grv_accepted_value(grv) for grv in confirmed_grvs]
     grv_total = dsum(value for value in grv_values if value is not None)
     grv_manual_review_count = sum(value is None for value in grv_values)
-    total_expenses = r2(expense_total + buying_total + grv_total + r2(salaries))
+    total_expenses = r2(expense_total + grv_total + r2(salaries))
     expenses_status = "incomplete" if expenses_unverified_count else "available"
     buyings_status = "incomplete" if buyings_unverified_count else "available"
     grv_status = "incomplete" if grv_manual_review_count else "available"
     total_expenses_status = (
         "incomplete"
         if any(status == "incomplete" for status in (
-            expenses_status, buyings_status, grv_status, salaries_status,
+            expenses_status, grv_status, salaries_status,
         ))
         else "available"
     )
@@ -22727,8 +22909,6 @@ def profit_from_records(
         expense_issues = []
         if expenses_unverified_count:
             expense_issues.append(f"{expenses_unverified_count} expense/fleet record(s) have invalid amounts")
-        if buyings_unverified_count:
-            expense_issues.append(f"{buyings_unverified_count} Buying record(s) have incomplete amounts")
         if grv_manual_review_count:
             expense_issues.append(f"{grv_manual_review_count} confirmed GRV record(s) require manual review")
         if salary_missing_rate_count:
@@ -22756,10 +22936,13 @@ def profit_from_records(
         and total_expenses_status == "available"
     ):
         actual_profit = owner_actual_profit(
-            sales,
-            outstanding,
-            zone2_stock,
-            total_expenses,
+            outstanding=outstanding,
+            payments_received=r2(revenue),
+            stock_value=zone2_stock,
+            sales=sales,
+            expenses=expense_total,
+            grv=grv_total,
+            salaries=r2(salaries),
         )
         profit_margin = owner_profit_margin(actual_profit, sales)
     else:
@@ -22790,8 +22973,8 @@ def profit_from_records(
         "total_expenses": total_expenses,
         "total_expenses_status": total_expenses_status,
         "total_expenses_unverified_count": (
-            expenses_unverified_count + buyings_unverified_count
-            + grv_manual_review_count + salary_missing_rate_count
+            expenses_unverified_count + grv_manual_review_count
+            + salary_missing_rate_count
             + salary_unmatched_attendance_count + salary_unmatched_piecework_count
         ),
         "sales": r2(sales) if sales is not None else None,
@@ -22806,6 +22989,7 @@ def profit_from_records(
         "profit": actual_profit,
         "actual_profit": actual_profit,
         "owner_actual_profit": actual_profit,
+        "owner_profit": actual_profit,
         "profit_status": (
             "available" if actual_profit is not None
             else "incomplete" if any(
@@ -22824,8 +23008,8 @@ def profit_from_records(
         ),
         "owner_profit_margin": profit_margin,
         "label": (
-            "Owner-defined Actual Profit — (Total Sales + month-end Outstanding Balance "
-            "+ Zone 2 Stock Value at Selling Price) - Total Expenses"
+            "OWNER PROFIT — Outstanding Balances + Payments Received + Stock Value "
+            "- Sales - Expenses - GRV - Salaries"
             if actual_profit is not None
             else "Owner-defined Actual Profit unavailable because one or more required values are incomplete"
         ),
