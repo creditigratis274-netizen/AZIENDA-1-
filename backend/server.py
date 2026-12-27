@@ -1901,15 +1901,50 @@ async def login(body: LoginIn, response: Response):
             raise HTTPException(403, "Worker must be assigned to exactly one company")
         identifier = user.get("username") or user.get("email") or ""
     else:
-        identifier = canonical_email(body.email or body.username)
+        raw_identifier = (body.email or body.username or "").strip()
+        identifier = canonical_email(raw_identifier)
         if not identifier:
             raise HTTPException(400, "Username or email is required")
-        username_pattern = {"$regex": f"^{re.escape(identifier)}$", "$options": "i"}
-        candidates = await base_db.users.find(
-            {"$or": [{"email": identifier}, {"username": username_pattern}]}, {"_id": 0},
-        ).to_list(20)
-        user = next((candidate for candidate in candidates
-                     if verify_pw(body.password, candidate.get("password_hash", ""))), None)
+        user = None
+        if "@" in identifier:
+            user = await base_db.users.find_one({"email": identifier}, {"_id": 0})
+            if not user:
+                user = await base_db.users.find_one(
+                    {"email": identifier}, {"_id": 0},
+                    collation=AUTH_IDENTIFIER_COLLATION,
+                )
+            if user and not await asyncio.to_thread(
+                verify_pw, body.password, user.get("password_hash", "")
+            ):
+                user = None
+        else:
+            company_id = body.company_id or DEFAULT_COMPANY_ID
+            candidates = []
+            for profile_login in ("owner", "admin", "user"):
+                candidate = await base_db.users.find_one({
+                    "username": raw_identifier,
+                    "profile_id": company_id,
+                    "profile_login": profile_login,
+                }, {"_id": 0})
+                if candidate:
+                    candidates.append(candidate)
+            if not candidates:
+                candidate = await base_db.users.find_one({"username": raw_identifier}, {"_id": 0})
+                if candidate:
+                    candidates.append(candidate)
+                if not candidate:
+                    candidate = await base_db.users.find_one(
+                        {"username": raw_identifier}, {"_id": 0},
+                        collation=AUTH_IDENTIFIER_COLLATION,
+                    )
+                    if candidate:
+                        candidates.append(candidate)
+            for candidate in candidates:
+                if await asyncio.to_thread(
+                    verify_pw, body.password, candidate.get("password_hash", "")
+                ):
+                    user = candidate
+                    break
         company_id = body.company_id or DEFAULT_COMPANY_ID
     if not user:
         raise HTTPException(401, "Invalid email or password")

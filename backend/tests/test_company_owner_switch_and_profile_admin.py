@@ -536,3 +536,66 @@ def test_profile_admin_password_creates_a_real_admin_login(monkeypatch):
         assert admin_counts.documents[0]["count"] == 1
 
     asyncio.run(verify())
+
+
+def test_profile_owner_and_admin_passwords_login_independently(monkeypatch):
+    monkeypatch.setenv("ADMIN_EMAIL", "owner@example.com")
+    owner_hash = server.hash_pw("owner-test-password")
+    admin_hash = server.hash_pw("admin-test-password")
+    users = Collection([
+        {
+            "id": "owner-account",
+            "username": "IQFOAM WHOLESALERS",
+            "name": "Owner",
+            "email": "",
+            "password_hash": owner_hash,
+            "role": "user",
+            "profile_id": "iqfoam-whole-sallers",
+            "profile_login": "owner",
+            "company_roles": {"iqfoam-whole-sallers": "owner"},
+            "company_ids": ["iqfoam-whole-sallers"],
+            "active": True,
+        },
+        {
+            "id": "admin-account",
+            "username": "IQFOAM WHOLESALERS",
+            "name": "Admin",
+            "email": "",
+            "password_hash": admin_hash,
+            "role": "user",
+            "profile_id": "iqfoam-whole-sallers",
+            "profile_login": "admin",
+            "company_roles": {"iqfoam-whole-sallers": "admin"},
+            "company_ids": ["iqfoam-whole-sallers"],
+            "active": True,
+        },
+    ])
+    sessions = Collection()
+    monkeypatch.setattr(server, "base_db", Database(users=users, user_sessions=sessions))
+
+    class Response:
+        def delete_cookie(self, *args, **kwargs):
+            return None
+
+    async def verify():
+        owner_result = await server.login(
+            server.LoginIn(
+                username="IQFOAM WHOLESALERS",
+                password="owner-test-password",
+                company_id="iqfoam-whole-sallers",
+            ),
+            Response(),
+        )
+        assert owner_result["user"]["id"] == "owner-account"
+
+        admin_result = await server.login(
+            server.LoginIn(
+                username="IQFOAM WHOLESALERS",
+                password="admin-test-password",
+                company_id="iqfoam-whole-sallers",
+            ),
+            Response(),
+        )
+        assert admin_result["user"]["id"] == "admin-account"
+
+    asyncio.run(verify())
