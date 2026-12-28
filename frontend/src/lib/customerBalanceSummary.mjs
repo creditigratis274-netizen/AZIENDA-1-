@@ -3,6 +3,17 @@ const toCents = (amount) => {
   return Number.isFinite(value) ? Math.round(value * 100) : 0;
 };
 
+export const calculateInvoicePaymentBreakdownCents = (paymentAmount, outstandingAmount) => {
+  const paidCents = Math.max(0, toCents(paymentAmount));
+  const outstandingCents = Math.max(0, toCents(outstandingAmount));
+  const appliedCents = Math.min(paidCents, outstandingCents);
+  return {
+    paidCents,
+    appliedCents,
+    overageCents: paidCents - appliedCents,
+  };
+};
+
 export const calculateCustomerCombinedBalanceCents = (
   customer,
   standardInvoices,
@@ -68,6 +79,9 @@ export const validateCustomerInvoiceAllocations = (paymentAmount, customerId, al
 
   if (totalCents > paymentCents) {
     return { valid: false, message: "Invoice allocations cannot exceed the payment amount" };
+  }
+  if (totalCents < paymentCents) {
+    return { valid: false, message: "Invoice allocations must equal the payment amount" };
   }
   return { valid: true, totalCents };
 };

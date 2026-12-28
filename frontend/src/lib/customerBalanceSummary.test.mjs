@@ -2,10 +2,24 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   buildCustomerBalanceRows,
+  calculateInvoicePaymentBreakdownCents,
   calculateCustomerCombinedBalanceCents,
   getPayableCustomerInvoices,
   validateCustomerInvoiceAllocations,
 } from "./customerBalanceSummary.mjs";
+
+test("invoice payment breakdown caps invoice allocation and exposes overpayment", () => {
+  assert.deepEqual(calculateInvoicePaymentBreakdownCents(1000, 855), {
+    paidCents: 100000,
+    appliedCents: 85500,
+    overageCents: 14500,
+  });
+  assert.deepEqual(calculateInvoicePaymentBreakdownCents(500, 855), {
+    paidCents: 50000,
+    appliedCents: 50000,
+    overageCents: 0,
+  });
+});
 
 test("customer combined balance includes standard and Express invoices and other balance once", () => {
   const total = calculateCustomerCombinedBalanceCents(
@@ -66,7 +80,7 @@ test("payable invoice choices are limited to issued invoices for the selected cu
   ]);
 });
 
-test("invoice allocations support partials without exceeding the receipt or invoice balance", () => {
+test("invoice allocations support partial invoices but must equal the receipt and stay within invoice balances", () => {
   const invoices = getPayableCustomerInvoices("customer-1", [
     { id: "standard-1", number: "100", customer_id: "customer-1", status: "issued", outstanding: 60 },
     { id: "standard-2", number: "102", customer_id: "customer-1", status: "issued", outstanding: 70 },
@@ -80,6 +94,10 @@ test("invoice allocations support partials without exceeding the receipt or invo
     { invoice_id: "standard-1", amount: 20 },
     { invoice_id: "standard-2", amount: 21 },
   ], invoices).message, "Invoice allocations cannot exceed the payment amount");
+  assert.equal(validateCustomerInvoiceAllocations(50, "customer-1", [
+    { invoice_id: "standard-1", amount: 20 },
+    { invoice_id: "standard-2", amount: 29.99 },
+  ], invoices).message, "Invoice allocations must equal the payment amount");
   assert.equal(validateCustomerInvoiceAllocations(50, "customer-1", [
     { invoice_id: "standard-1", amount: 60.01 },
   ], invoices).valid, false);

@@ -8,6 +8,7 @@ import { usesPriceZones } from "@/lib/company";
 import { downloadCustomerBalancePdf } from "@/lib/customerBalancePdf.mjs";
 import {
   calculateCustomerCombinedBalanceCents,
+  calculateInvoicePaymentBreakdownCents,
   getPayableCustomerInvoices,
   validateCustomerInvoiceAllocations,
 } from "@/lib/customerBalanceSummary.mjs";
@@ -50,6 +51,7 @@ export default function ClientPayments({ express = false }) {
   const [savingBankDeposit, setSavingBankDeposit] = useState(false);
   const [viewPayment, setViewPayment] = useState(null);
   const [saving, setSaving] = useState(false);
+  const [pendingPaymentOverage, setPendingPaymentOverage] = useState(null);
   const [pendingPaymentReverse, setPendingPaymentReverse] = useState(null);
   const [supervisorPassword, setSupervisorPassword] = useState("");
   const [authorizingReverse, setAuthorizingReverse] = useState(false);
@@ -249,14 +251,11 @@ export default function ClientPayments({ express = false }) {
     setPayment({
       profilePayment: true,
       customer_id: profile.customer.id,
-      amount: "",
       method: "Cash",
       receiving_on: "",
       date: today(),
       reference: "",
       notes: "",
-      apply_to_invoice: "NO",
-      express: false,
       selected_invoice_ids: [],
       allocation_amounts: {},
       allocation_idempotency_keys: {},
@@ -359,11 +358,15 @@ export default function ClientPayments({ express = false }) {
     }
   };
 
-  const recordPayment = async () => {
+  const recordPayment = async (overpaymentChoice = null) => {
     if (!payment || saving) return;
-    const amount = Number(payment.amount);
+    const amount = payment.profilePayment
+      ? profilePaymentAmountCents / 100
+      : Number(payment.amount);
     if (!(amount > 0)) {
-      toast.error("Amount must be greater than 0");
+      toast.error(payment.profilePayment
+        ? "Enter the amount paid for the selected invoice(s)"
+        : "Amount must be greater than 0");
       return;
     }
     if (payment.method !== "Cash" && !payment.receiving_on) {
@@ -376,37 +379,54 @@ export default function ClientPayments({ express = false }) {
         invoices,
         expressInvoices,
       );
-      const allocations = payment.apply_to_invoice === "YES"
-        ? payment.selected_invoice_ids.map((invoice_id) => ({
+      const allocations = payment.selected_invoice_ids.map((invoice_id) => {
+        const invoice = invoicesForPayment.find((item) => item.id === invoice_id);
+        const breakdown = calculateInvoicePaymentBreakdownCents(
+          payment.allocation_amounts[invoice_id],
+          invoice?.outstanding,
+        );
+        return {
           invoice_id,
-          amount: payment.allocation_amounts[invoice_id],
-        }))
-        : [];
-      const validation = payment.apply_to_invoice === "YES"
-        ? validateCustomerInvoiceAllocations(
-          amount,
-          payment.customer_id,
-          allocations,
-          invoicesForPayment,
-        )
-        : { valid: true };
+          amount: breakdown.appliedCents / 100,
+        };
+      });
+      const appliedCents = allocations.reduce((total, allocation) => total + toCents(allocation.amount), 0);
+      const validation = validateCustomerInvoiceAllocations(
+        appliedCents / 100,
+        payment.customer_id,
+        allocations,
+        invoicesForPayment,
+      );
       if (!validation.valid) {
         toast.error(validation.message);
         return;
       }
 
+      const overageCents = profilePaymentAmountCents - validation.totalCents;
+      if (overageCents > 0 && !overpaymentChoice) {
+        setPendingPaymentOverage({
+          overageCents,
+          paymentCents: profilePaymentAmountCents,
+          appliedCents: validation.totalCents,
+          overpayments: profilePaymentOverpayments,
+        });
+        return;
+      }
+
+      const receiptCents = overageCents > 0 && overpaymentChoice === "cap"
+        ? validation.totalCents
+        : profilePaymentAmountCents;
+      const receiptAmount = receiptCents / 100;
       const selectedInvoices = allocations.map(({ invoice_id }) =>
         invoicesForPayment.find((invoice) => invoice.id === invoice_id),
       );
-      const isExpressPayment = payment.apply_to_invoice === "YES"
-        ? selectedInvoices[0]?.invoice_type === "express"
-        : payment.express;
+      const isExpressPayment = selectedInvoices[0]?.invoice_type === "express";
       setSaving(true);
       let advanceRecorded = false;
       let appliedCount = 0;
       try {
         const advance = await api.post(`/customers/${payment.customer_id}/advance-payments`, {
-          amount,
+          amount: receiptAmount,
           method: payment.method,
           receiving_on: payment.receiving_on,
           date: payment.date,
@@ -420,7 +440,7 @@ export default function ClientPayments({ express = false }) {
           advance.customer_id !== payment.customer_id
           || !advance.advance_payment
           || Boolean(advance.express) !== Boolean(isExpressPayment)
-          || Math.round(Number(advance.amount) * 100) !== Math.round(amount * 100)
+          || Math.round(Number(advance.amount) * 100) !== receiptCents
         ) {
           throw new Error("This payment key belongs to a different advance payment. Check the customer's advance payment history.");
         }
@@ -438,21 +458,19 @@ export default function ClientPayments({ express = false }) {
         }
 
         setPayment(null);
-        const unallocatedCents = payment.apply_to_invoice === "YES"
-          ? Math.max(0, toCents(amount) - validation.totalCents)
-          : 0;
-        toast.success(payment.apply_to_invoice === "YES"
-          ? unallocatedCents
-            ? `Payment applied. ${fmtMoney(unallocatedCents / 100)} remains as available advance credit`
-            : "Payment recorded and applied to the selected invoices"
-          : "Payment recorded as available advance credit");
+        setPendingPaymentOverage(null);
+        toast.success(
+          overageCents > 0 && overpaymentChoice === "advance"
+            ? `Payment applied to invoices; ${fmtMoney(overageCents / 100)} added to advance payment`
+            : "Payment recorded and applied to the selected invoices",
+        );
         try {
           await Promise.all([refreshProfile(), loadCustomers()]);
         } catch (error) {
           toast.error(`Payment recorded, but balances could not be refreshed: ${apiError(error)}`);
         }
       } catch (error) {
-        if (advanceRecorded && payment.apply_to_invoice === "YES") {
+        if (advanceRecorded) {
           toast.error(
             `Payment recorded; ${appliedCount} of ${allocations.length} invoice allocations completed. `
             + `Any unapplied amount remains available as advance credit. ${apiError(error)}`,
@@ -547,12 +565,38 @@ export default function ClientPayments({ express = false }) {
       .filter(Boolean)
     : [];
   const firstSelectedProfilePaymentInvoice = selectedProfilePaymentInvoices[0];
-  const profilePaymentAllocationCents = payment?.profilePayment
-    ? payment.selected_invoice_ids.reduce(
-      (total, id) => total + toCents(payment.allocation_amounts[id]),
+  const profilePaymentAmountCents = payment?.profilePayment
+    ? selectedProfilePaymentInvoices.reduce(
+      (total, invoice) => total + toCents(payment.allocation_amounts[invoice.id]),
       0,
     )
     : 0;
+  const profilePaymentAppliedCents = payment?.profilePayment
+    ? selectedProfilePaymentInvoices.reduce(
+      (total, invoice) => total + calculateInvoicePaymentBreakdownCents(
+        payment.allocation_amounts[invoice.id],
+        invoice.outstanding,
+      ).appliedCents,
+      0,
+    )
+    : 0;
+  const profilePaymentOverpayments = payment?.profilePayment
+    ? selectedProfilePaymentInvoices
+      .map((invoice) => {
+        const breakdown = calculateInvoicePaymentBreakdownCents(
+          payment.allocation_amounts[invoice.id],
+          invoice.outstanding,
+        );
+        const outstandingCents = toCents(invoice.outstanding);
+        return {
+          invoiceNumber: invoice.number,
+          enteredCents: breakdown.paidCents,
+          outstandingCents,
+          overageCents: breakdown.overageCents,
+        };
+      })
+      .filter((overpayment) => overpayment.overageCents > 0)
+    : [];
 
   return (
     <div>
@@ -785,7 +829,7 @@ export default function ClientPayments({ express = false }) {
                         <th className="px-3 py-2 text-right">Total</th>
                         <th className="px-3 py-2 text-right">Outstanding</th>
                         <th className="px-3 py-2">Status</th>
-                        <th className="px-3 py-2 text-right">Action</th>
+                        {!combinedPaymentsMode && <th className="px-3 py-2 text-right">Action</th>}
                       </tr>
                     </thead>
                     <tbody>
@@ -796,7 +840,7 @@ export default function ClientPayments({ express = false }) {
                           <td className="px-3 py-2 text-right font-mono">{fmtMoney(invoice.total)}</td>
                           <td className="px-3 py-2 text-right font-mono text-red-600">{fmtMoney(invoice.outstanding)}</td>
                           <td className="px-3 py-2"><Badge cls={STATUS_META[invoice.status]?.cls}>{STATUS_META[invoice.status]?.label || invoice.status}</Badge></td>
-                          <td className="px-3 py-2 text-right">
+                          {!combinedPaymentsMode && <td className="px-3 py-2 text-right">
                             {invoice.outstanding > 0 && !["draft", "void"].includes(invoice.status) && (
                               <Btn
                                 variant="success"
@@ -807,7 +851,7 @@ export default function ClientPayments({ express = false }) {
                                 <CreditCard size={13} /> Make Payment
                               </Btn>
                             )}
-                          </td>
+                          </td>}
                         </tr>
                       ))}
                     </tbody>
@@ -1230,130 +1274,89 @@ export default function ClientPayments({ express = false }) {
           payment.profilePayment ? (
             <div className="space-y-4">
               <p className="text-sm font-semibold text-slate-600">{profile?.customer.name}</p>
-              <Select
-                label="Apply Payment on Invoice"
-                value={payment.apply_to_invoice}
-                disabled={saving || payment.submissionLocked}
-                onChange={(event) => setPayment({
-                  ...payment,
-                  apply_to_invoice: event.target.value,
-                  selected_invoice_ids: [],
-                  allocation_amounts: {},
-                })}
-                data-testid="apply-payment-on-invoice"
-              >
-                <option value="NO">NO</option>
-                <option value="YES">YES</option>
-              </Select>
-
-              {payment.apply_to_invoice === "NO" ? (
-                <>
-                  <p className="text-sm text-slate-500">
-                    The payment is recorded as available advance credit for this customer.
-                  </p>
-                  <Select
-                    label="Invoice type"
-                    value={payment.express ? "express" : "standard"}
+              <div className="space-y-3">
+                <p className="text-sm text-slate-600">
+                  Select invoice(s) and enter the payment amount for each. The payment total is calculated from these amounts.
+                  If an amount is above an invoice balance, Confirm Payment lets you add the extra to advance or cap it at the balance.
+                  Selected invoices must be the same type.
+                </p>
+                {profilePaymentInvoices.length === 0 ? (
+                  <Empty title="No issued invoices with an outstanding balance" />
+                ) : (
+                  <div className="max-h-72 overflow-auto rounded-lg border border-border">
+                    <table className="w-full text-sm">
+                      <thead className="sticky top-0 bg-slate-50 text-left text-xs text-slate-500">
+                        <tr>
+                          <th className="px-3 py-2">Select</th>
+                          <th className="px-3 py-2">Invoice Number</th>
+                          <th className="px-3 py-2">Invoice Date</th>
+                          <th className="px-3 py-2 text-right">Invoice Amount</th>
+                          <th className="px-3 py-2 text-right">Outstanding</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {profilePaymentInvoices.map((invoice) => {
+                          const checked = payment.selected_invoice_ids.includes(invoice.id);
+                          const invoiceType = invoice.invoice_type === "express" ? "express" : "standard";
+                          const firstSelectedType = firstSelectedProfilePaymentInvoice?.invoice_type === "express"
+                            ? "express"
+                            : "standard";
+                          const incompatible = firstSelectedProfilePaymentInvoice
+                            && invoiceType !== firstSelectedType;
+                          return (
+                            <tr key={invoice.id} className="border-t border-border/60">
+                              <td className="px-3 py-2">
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  disabled={saving || payment.submissionLocked || (!checked && incompatible)}
+                                  onChange={(event) => toggleProfilePaymentInvoice(invoice, event.target.checked)}
+                                  aria-label={`Select invoice ${invoice.number}`}
+                                  data-testid={`profile-payment-invoice-${invoice.id}`}
+                                />
+                              </td>
+                              <td className="px-3 py-2 font-mono font-semibold">{invoice.number}</td>
+                              <td className="px-3 py-2">{fmtDate(invoice.date) || "—"}</td>
+                              <td className="px-3 py-2 text-right font-mono">{fmtMoney(invoice.total)}</td>
+                              <td className="px-3 py-2 text-right font-mono text-red-600">{fmtMoney(invoice.outstanding)}</td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+                {selectedProfilePaymentInvoices.map((invoice) => (
+                  <Input
+                    key={invoice.id}
+                    label={`Amount paid · Invoice ${invoice.number} (balance ${fmtMoney(invoice.outstanding)})`}
+                    type="number"
+                    min="0.01"
+                    step="0.01"
                     disabled={saving || payment.submissionLocked}
-                    onChange={(event) => setPayment({ ...payment, express: event.target.value === "express" })}
-                    data-testid="profile-payment-invoice-type"
-                  >
-                    <option value="standard">Standard</option>
-                    <option value="express">Express Website</option>
-                  </Select>
-                </>
-              ) : (
-                <div className="space-y-3">
-                  <p className="text-sm text-slate-600">
-                    Select one or more issued invoices for this customer. The existing ledger requires selected invoices to be the same type.
-                  </p>
-                  {profilePaymentInvoices.length === 0 ? (
-                    <Empty title="No issued invoices with an outstanding balance" />
-                  ) : (
-                    <div className="max-h-72 overflow-auto rounded-lg border border-border">
-                      <table className="w-full text-sm">
-                        <thead className="sticky top-0 bg-slate-50 text-left text-xs text-slate-500">
-                          <tr>
-                            <th className="px-3 py-2">Select</th>
-                            <th className="px-3 py-2">Invoice Number</th>
-                            <th className="px-3 py-2">Invoice Date</th>
-                            <th className="px-3 py-2 text-right">Invoice Amount</th>
-                            <th className="px-3 py-2 text-right">Outstanding</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {profilePaymentInvoices.map((invoice) => {
-                            const checked = payment.selected_invoice_ids.includes(invoice.id);
-                            const invoiceType = invoice.invoice_type === "express" ? "express" : "standard";
-                            const firstSelectedType = firstSelectedProfilePaymentInvoice?.invoice_type === "express"
-                              ? "express"
-                              : "standard";
-                            const incompatible = firstSelectedProfilePaymentInvoice
-                              && invoiceType !== firstSelectedType;
-                            return (
-                              <tr key={invoice.id} className="border-t border-border/60">
-                                <td className="px-3 py-2">
-                                  <input
-                                    type="checkbox"
-                                    checked={checked}
-                                    disabled={saving || payment.submissionLocked || (!checked && incompatible)}
-                                    onChange={(event) => toggleProfilePaymentInvoice(invoice, event.target.checked)}
-                                    aria-label={`Select invoice ${invoice.number}`}
-                                    data-testid={`profile-payment-invoice-${invoice.id}`}
-                                  />
-                                </td>
-                                <td className="px-3 py-2 font-mono font-semibold">{invoice.number}</td>
-                                <td className="px-3 py-2">{fmtDate(invoice.date) || "—"}</td>
-                                <td className="px-3 py-2 text-right font-mono">{fmtMoney(invoice.total)}</td>
-                                <td className="px-3 py-2 text-right font-mono text-red-600">{fmtMoney(invoice.outstanding)}</td>
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
-                  {selectedProfilePaymentInvoices.map((invoice) => (
-                    <Input
-                      key={invoice.id}
-                      label={`Amount to apply · ${invoice.number} (max ${fmtMoney(invoice.outstanding)})`}
-                      type="number"
-                      min="0.01"
-                      max={invoice.outstanding}
-                      step="0.01"
-                      disabled={saving || payment.submissionLocked}
-                      value={payment.allocation_amounts[invoice.id]}
-                      onChange={(event) => setPayment({
-                        ...payment,
-                        allocation_amounts: {
-                          ...payment.allocation_amounts,
-                          [invoice.id]: event.target.value,
-                        },
-                      })}
-                      data-testid={`profile-payment-allocation-${invoice.id}`}
-                    />
-                  ))}
-                  <p
-                    className={`text-sm font-semibold ${
-                      profilePaymentAllocationCents > toCents(payment.amount) ? "text-red-600" : "text-slate-600"
-                    }`}
-                    data-testid="profile-payment-allocation-total"
-                  >
-                    Allocated: {fmtMoney(profilePaymentAllocationCents / 100)} · Payment: {fmtMoney(payment.amount || 0)}
-                  </p>
-                </div>
-              )}
+                    value={payment.allocation_amounts[invoice.id]}
+                    onChange={(event) => setPayment({
+                      ...payment,
+                      allocation_amounts: {
+                        ...payment.allocation_amounts,
+                        [invoice.id]: event.target.value,
+                      },
+                    })}
+                    data-testid={`profile-payment-allocation-${invoice.id}`}
+                  />
+                ))}
+                <p
+                  className={`text-sm font-semibold ${
+                    profilePaymentAmountCents > profilePaymentAppliedCents ? "text-amber-700" : "text-slate-600"
+                  }`}
+                  data-testid="profile-payment-allocation-total"
+                >
+                  Payment total: {fmtMoney(profilePaymentAmountCents / 100)} · Applied to invoices: {fmtMoney(profilePaymentAppliedCents / 100)}
+                  {profilePaymentAmountCents > profilePaymentAppliedCents
+                    && ` · Extra: ${fmtMoney((profilePaymentAmountCents - profilePaymentAppliedCents) / 100)}`}
+                </p>
+              </div>
 
-              <Input
-                label="Amount (R)"
-                type="number"
-                min="0.01"
-                step="0.01"
-                disabled={saving || payment.submissionLocked}
-                value={payment.amount}
-                onChange={(event) => setPayment({ ...payment, amount: event.target.value })}
-                data-testid="client-payment-amount"
-              />
               <div className="grid grid-cols-2 gap-3">
                 <Select
                   label="Payment Method"
@@ -1395,7 +1398,12 @@ export default function ClientPayments({ express = false }) {
               />
               <div className="flex justify-end gap-2">
                 <Btn variant="outline" disabled={saving} onClick={() => setPayment(null)}>Cancel</Btn>
-                <Btn variant="success" disabled={saving} onClick={recordPayment} data-testid="confirm-client-payment">
+                <Btn
+                  variant="success"
+                  disabled={saving || payment.submissionLocked || payment.selected_invoice_ids.length === 0}
+                  onClick={() => recordPayment()}
+                  data-testid="confirm-client-payment"
+                >
                   {saving ? "Saving..." : "Confirm Payment"}
                 </Btn>
               </div>
@@ -1428,12 +1436,59 @@ export default function ClientPayments({ express = false }) {
               <Textarea label="Notes (optional)" rows={2} value={payment.notes} onChange={(event) => setPayment({ ...payment, notes: event.target.value })} />
               <div className="flex justify-end gap-2">
                 <Btn variant="outline" onClick={() => setPayment(null)}>Cancel</Btn>
-                <Btn variant="success" disabled={saving} onClick={recordPayment} data-testid="confirm-client-payment">
+                <Btn variant="success" disabled={saving} onClick={() => recordPayment()} data-testid="confirm-client-payment">
                   {saving ? "Saving..." : "Confirm Payment"}
                 </Btn>
               </div>
             </div>
           )
+        )}
+      </Modal>
+
+      <Modal
+        open={!!pendingPaymentOverage}
+        onClose={() => setPendingPaymentOverage(null)}
+        title="Payment is higher than invoice balance"
+      >
+        {pendingPaymentOverage && (
+          <div className="space-y-4">
+            <p className="text-sm text-slate-600">
+              {profile?.customer.name} paid {fmtMoney(pendingPaymentOverage.paymentCents / 100)}.
+              The amount entered is {fmtMoney(pendingPaymentOverage.overageCents / 100)} more than the selected invoice balance(s):
+            </p>
+            <ul className="space-y-2 text-sm">
+              {pendingPaymentOverage.overpayments.map((overpayment) => (
+                <li key={overpayment.invoiceNumber} className="rounded-md bg-amber-50 px-3 py-2 text-amber-900">
+                  Invoice {overpayment.invoiceNumber}: paid {fmtMoney(overpayment.enteredCents / 100)},
+                  balance {fmtMoney(overpayment.outstandingCents / 100)},
+                  extra {fmtMoney(overpayment.overageCents / 100)}
+                </li>
+              ))}
+            </ul>
+            <p className="text-sm text-slate-600">Choose how to record the extra amount:</p>
+            <div className="flex flex-wrap justify-end gap-2">
+              <Btn
+                variant="outline"
+                disabled={saving}
+                onClick={() => {
+                  setPendingPaymentOverage(null);
+                  recordPayment("cap");
+                }}
+              >
+                Set payment to invoice balance(s) · {fmtMoney(pendingPaymentOverage.appliedCents / 100)}
+              </Btn>
+              <Btn
+                variant="success"
+                disabled={saving}
+                onClick={() => {
+                  setPendingPaymentOverage(null);
+                  recordPayment("advance");
+                }}
+              >
+                Add {fmtMoney(pendingPaymentOverage.overageCents / 100)} to Advance Payment
+              </Btn>
+            </div>
+          </div>
         )}
       </Modal>
     </div>
