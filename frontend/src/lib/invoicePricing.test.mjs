@@ -5,7 +5,6 @@ import {
   canonicalInvoiceSize,
   canonicalInvoiceCategory,
   invoiceCategoriesFor,
-  matchAssistantInvoiceCategory,
   invoicePriceCategory,
   invoiceStockLinesChanged,
   invoiceSizesFor,
@@ -32,19 +31,6 @@ test("known aliases and case variations use canonical category labels", () => {
   assert.equal(invoicePriceCategory(" SIMPLE/MIX COLOR ", true), "Simple");
   assert.equal(invoicePriceCategory(" simple ", false), "Standard");
   assert.equal(canonicalInvoiceCategory("Uncovered Blue 16 Density"), "Uncovered Blue 16 Density");
-});
-
-test("assistant product matching ignores punctuation and accents without fuzzy guessing", () => {
-  const categories = ["Simple/Mix color", "Ribbon Black"];
-  assert.equal(
-    matchAssistantInvoiceCategory(categories, "simple mix color", false),
-    "Simple/Mix color",
-  );
-  assert.equal(
-    matchAssistantInvoiceCategory(categories, "ribbon blàck", false),
-    "Ribbon Black",
-  );
-  assert.equal(matchAssistantInvoiceCategory(categories, "ribbon blue", false), null);
 });
 
 test("numeric dimension formats match while other size labels remain literal", () => {

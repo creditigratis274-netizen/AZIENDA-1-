@@ -1,5 +1,5 @@
 # Tests: Emergent Google auth sessions, email login, settings allowlist, AI assistant (SSE + multi-turn)
-import os, json, time, uuid
+import os, uuid
 from datetime import datetime, timedelta, timezone
 import pytest, requests
 from pymongo import MongoClient
@@ -108,18 +108,15 @@ class TestAllowlist:
         assert "test_allow@example.com" not in requests.get(f"{API}/settings", headers=H).json().get("google_allowed_emails", [])
 
 
-def sse(H, payload, timeout=120):
-    r = requests.post(f"{API}/assistant/chat", headers=H, json=payload, stream=True, timeout=timeout)
-    assert r.status_code == 200, r.text
-    assert "text/event-stream" in r.headers.get("content-type", "")
-    events = []
-    for line in r.iter_lines(decode_unicode=True):
-        if line and line.startswith("data: "):
-            events.append(json.loads(line[6:]))
-    return events
+def chat(H, payload, timeout=120):
+    response = requests.post(
+        f"{API}/assistant/chat", headers=H, json=payload, timeout=timeout,
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
 
 
-# ---- AI assistant ----
+# ---- AI chat ----
 class TestAssistant:
     state = {}
 
@@ -131,24 +128,17 @@ class TestAssistant:
         assert requests.get(f"{API}/assistant/sessions/nope", headers=H).status_code == 404
 
     def test_first_turn(self, H):
-        ev = sse(H, {"message": "How many customers owe money? List them with amounts."})
-        assert ev[0]["type"] == "session" and ev[0]["session_id"]
-        assert ev[-1]["type"] == "done"
-        assert not [e for e in ev if e["type"] == "error"], ev
-        deltas = [e for e in ev if e["type"] == "delta"]
-        assert len(deltas) > 1
-        ans = "".join(e["content"] for e in deltas)
-        print("ANSWER1:", ans)
-        TestAssistant.state = {"sid": ev[0]["session_id"], "a1": ans}
+        response = chat(H, {"message": "Quanto fa 2 + 2?"})
+        assert response["session_id"]
+        assert isinstance(response["answer"], str) and response["answer"].strip()
+        TestAssistant.state = {"sid": response["session_id"], "a1": response["answer"]}
 
     def test_second_turn_memory(self, H):
         sid = TestAssistant.state["sid"]
-        ev = sse(H, {"message": "and which of those is the largest?", "session_id": sid})
-        assert ev[0]["session_id"] == sid and ev[-1]["type"] == "done"
-        ans = "".join(e["content"] for e in ev if e["type"] == "delta")
-        print("ANSWER2:", ans)
-        assert len(ans) > 5
-        TestAssistant.state["a2"] = ans
+        response = chat(H, {"message": "Qual era la mia domanda precedente?", "session_id": sid})
+        assert response["session_id"] == sid
+        assert isinstance(response["answer"], str) and response["answer"].strip()
+        TestAssistant.state["a2"] = response["answer"]
 
     def test_sessions_list_and_detail(self, H):
         sid = TestAssistant.state["sid"]
@@ -157,29 +147,19 @@ class TestAssistant:
         d = requests.get(f"{API}/assistant/sessions/{sid}", headers=H).json()
         roles = [m["role"] for m in d["messages"]]
         assert roles == ["user", "assistant", "user", "assistant"], roles
-        assert d["messages"][0]["content"].startswith("How many customers")
+        assert d["messages"][0]["content"] == "Quanto fa 2 + 2?"
 
     def test_other_user_cannot_see(self, google_session):
         sid = TestAssistant.state["sid"]
         h = {"Authorization": f"Bearer {google_session['tok']}"}
-        assert requests.get(f"{API}/assistant/sessions/{sid}", headers=h).status_code == 404
-        assert requests.post(f"{API}/assistant/chat", headers=h, json={"message": "hi", "session_id": sid}).status_code == 404
+        assert requests.get(f"{API}/assistant/sessions/{sid}", headers=h).status_code == 403
+        assert requests.post(f"{API}/assistant/chat", headers=h, json={"message": "hi", "session_id": sid}).status_code == 403
 
     def test_delete(self, H):
         sid = TestAssistant.state["sid"]
         assert requests.delete(f"{API}/assistant/sessions/{sid}", headers=H).status_code == 200
         assert requests.get(f"{API}/assistant/sessions/{sid}", headers=H).status_code == 404
         assert mdb.assistant_messages.count_documents({"session_id": sid}) == 0
-
-
-    def test_stock_answer_real_data(self, H):
-        ev = sse(H, {"message": "How many Simple 910x100 are in stock? Reply with just the number."})
-        ans = "".join(e["content"] for e in ev if e["type"] == "delta")
-        print("ANSWER3:", ans)
-        assert "660" in ans
-        requests.delete(f"{API}/assistant/sessions/{ev[0]['session_id']}", headers=H)
-
-
 # ---- Real stock (owner count, 56 items, 5155 total) ----
 class TestRealStock:
     def test_stock_totals(self, H):

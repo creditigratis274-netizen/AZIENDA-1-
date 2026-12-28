@@ -130,11 +130,17 @@ def test_admin_can_delete_invoice_by_archiving_it(monkeypatch):
     assert fields["archived_by"] == "admin-1"
 
 
-def test_admin_cannot_permanently_delete_archived_invoice():
+@pytest.mark.parametrize("user", [
+    {"_active_role": "admin"},
+    {"role": "owner", "_active_role": "owner", "email": "company-owner@example.test"},
+    {"role": "owner", "_active_role": "owner", "email": "global-owner@example.test", "is_worker": True},
+])
+def test_non_global_owner_cannot_permanently_delete_archived_invoice(monkeypatch, user):
+    monkeypatch.setenv("ADMIN_EMAIL", "global-owner@example.test")
     with pytest.raises(HTTPException) as error:
         asyncio.run(server.permanently_delete_invoice(
             "invoice-1",
-            user={"_active_role": "admin"},
+            user=user,
         ))
     assert error.value.status_code == 403
 
@@ -208,9 +214,10 @@ def test_bulk_permanent_invoice_delete_can_preserve_payment_history(monkeypatch)
         audits.append((args, kwargs))
 
     monkeypatch.setattr(server, "log_audit", log_audit)
+    monkeypatch.setenv("ADMIN_EMAIL", "global-owner@example.test")
     result = asyncio.run(server.bulk_permanently_delete_invoices(
         server.BulkPermanentDeleteIn(ids=["archived-1", "archived-2", "archived-1"]),
-        {"_active_role": "owner"},
+        {"role": "owner", "_active_role": "owner", "email": "global-owner@example.test"},
     ))
 
     assert result == {"deleted": 2, "payments_reversed": 0}
@@ -277,9 +284,10 @@ def test_bulk_permanent_invoice_delete_can_reverse_payment_history(monkeypatch):
 
     monkeypatch.setattr(server, "log_audit", log_audit)
     monkeypatch.setattr(server, "emit_workflow_event", emit_workflow_event)
+    monkeypatch.setenv("ADMIN_EMAIL", "owner@example.test")
     result = asyncio.run(server.bulk_permanently_delete_invoices(
         server.BulkPermanentDeleteIn(ids=["archived-1"], reverse_payments=True),
-        {"_active_role": "owner", "email": "owner@example.test"},
+        {"role": "owner", "_active_role": "owner", "email": "owner@example.test"},
     ))
 
     assert result == {"deleted": 1, "payments_reversed": 1}
@@ -309,21 +317,28 @@ def test_bulk_permanent_invoice_delete_validates_all_records_before_deleting(mon
             return 0
 
     monkeypatch.setattr(server, "db", SimpleNamespace(invoices=invoices, payments=Payments()))
+    monkeypatch.setenv("ADMIN_EMAIL", "global-owner@example.test")
     with pytest.raises(HTTPException) as error:
         asyncio.run(server.bulk_permanently_delete_invoices(
             server.BulkPermanentDeleteIn(ids=["archived-1", "active-1"]),
-            {"_active_role": "owner"},
+            {"role": "owner", "_active_role": "owner", "email": "global-owner@example.test"},
         ))
 
     assert error.value.status_code == 409
     assert len(invoices.documents) == 2
 
 
-def test_bulk_permanent_invoice_delete_is_owner_only():
+@pytest.mark.parametrize("user", [
+    {"_active_role": "admin"},
+    {"role": "owner", "_active_role": "owner", "email": "company-owner@example.test"},
+    {"role": "owner", "_active_role": "owner", "email": "global-owner@example.test", "is_worker": True},
+])
+def test_bulk_permanent_invoice_delete_is_global_owner_only(monkeypatch, user):
+    monkeypatch.setenv("ADMIN_EMAIL", "global-owner@example.test")
     with pytest.raises(HTTPException) as error:
         asyncio.run(server.bulk_permanently_delete_invoices(
             server.BulkPermanentDeleteIn(ids=["invoice-1"]),
-            {"_active_role": "admin"},
+            user,
         ))
     assert error.value.status_code == 403
 

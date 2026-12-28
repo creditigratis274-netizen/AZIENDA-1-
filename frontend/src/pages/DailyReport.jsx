@@ -247,8 +247,8 @@ const MONEY_LABELS = [
   ["expenses", "Expenses", "expense_count", "expenses"],
   ["salaries", "Calculated salaries", "salary_count", "salaries"],
   ["grv", "GRV received", "grv_count", "grvs"],
-  ["profit_margin", "Profit margin", null, "profit_reconciliation"],
-  ["final_profit", "Owner-defined Actual Profit", null, "profit_reconciliation"],
+  ["profit_margin", "OWNER PROFIT Margin", null, "profit_reconciliation"],
+  ["final_profit", "OWNER PROFIT", null, "profit_reconciliation"],
 ];
 
 function InvoicePaymentsDetails({ invoice }) {

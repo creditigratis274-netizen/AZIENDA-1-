@@ -30,7 +30,19 @@ test("monthly production and chemical balance export as a non-empty PDF", async 
       quantity_kg: 400,
     }],
   });
-  const pdf = await createMonthlyChemicalSheetPdf(sheet, calculateMonthlySheet(sheet));
+  const pdf = await createMonthlyChemicalSheetPdf(sheet, calculateMonthlySheet(sheet), {
+    rows: [{
+      date: "2026-11-01",
+      stock_received: 70,
+      pcs_out: 30,
+      total_production: 100,
+    }],
+    totals: {
+      stock_received: 70,
+      pcs_out: 30,
+      total_production: 100,
+    },
+  });
   const output = pdf.output("arraybuffer");
   const pdfText = pdf.output();
 
@@ -40,6 +52,10 @@ test("monthly production and chemical balance export as a non-empty PDF", async 
   assert.ok(pdfText.includes("Actually used \\(kg\\)"));
   assert.ok(pdfText.includes("CHEMICAL AND CONTAINER BALANCE"));
   assert.ok(pdfText.includes("DAILY PRODUCTION"));
+  assert.ok(pdfText.includes("FINISHED-PIECE PRODUCTION"));
+  assert.ok(pdfText.includes("Stock Received \\(PCS\\)"));
+  assert.ok(pdfText.includes("PCS OUT"));
+  assert.ok(pdfText.includes("100"));
   assert.ok(pdfText.includes("2026-11-01"));
   assert.ok(pdfText.includes("GRV-001"));
   assert.ok(pdfText.includes("RE-ORDER AS SOON AS POSSIBLE"));

@@ -84,7 +84,7 @@ export const InvoiceDocument = forwardRef(function InvoiceDocument({
       fontSize: `${activePrintTemplate?.font_size || 14}px`,
       lineHeight: activePrintTemplate?.spacing || undefined,
       textAlign: activePrintTemplate?.alignment || undefined,
-    }} data-testid="invoice-document">
+    }} data-testid="invoice-document" data-native-pdf-compatible={activePrintTemplate ? "false" : "true"}>
       {activePrintTemplate?.header_text && <p className="mb-2 whitespace-pre-line font-semibold" style={{ textAlign: activePrintTemplate.alignment || "left" }}>{activePrintTemplate.header_text}</p>}
       <div className="flex items-center gap-2">
         {activePrintTemplate?.logo_data_url

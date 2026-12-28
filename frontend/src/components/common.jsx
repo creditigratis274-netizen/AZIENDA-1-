@@ -87,7 +87,7 @@ export function Modal({ open, onClose, title, children, wide = false }) {
       {open && (
         <motion.div
           key={titleId}
-          className="dialog-backdrop fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-slate-900/50 p-3 sm:p-8"
+          className={`dialog-backdrop fixed inset-0 z-50 flex items-start justify-center ${wide === "portrait" ? "overflow-hidden" : "overflow-y-auto"} bg-slate-900/50 p-3 sm:p-8`}
           style={{
             paddingTop: "max(0.75rem, env(safe-area-inset-top))",
             paddingRight: "max(0.75rem, env(safe-area-inset-right))",
@@ -104,7 +104,7 @@ export function Modal({ open, onClose, title, children, wide = false }) {
             role="dialog"
             aria-modal="true"
             aria-labelledby={titleId}
-            className={`liquid-glass-surface my-0 flex w-full flex-col overflow-hidden rounded-2xl border border-white/70 shadow-2xl sm:my-4 ${wide === "xl" ? "max-w-5xl" : wide ? "max-w-3xl" : "max-w-lg"}`}
+            className={`liquid-glass-surface my-0 flex w-full flex-col overflow-hidden rounded-2xl border border-white/70 shadow-2xl ${wide === "portrait" ? "sm:my-0 max-w-2xl" : `sm:my-4 ${wide === "xl" ? "max-w-5xl" : wide ? "max-w-3xl" : "max-w-lg"}`}`}
             onClick={(e) => e.stopPropagation()}
             style={{ maxHeight: "calc(100dvh - 1.5rem - env(safe-area-inset-top) - env(safe-area-inset-bottom))" }}
             initial={reduceMotion ? false : { opacity: 0, y: 12, scale: 0.975 }}

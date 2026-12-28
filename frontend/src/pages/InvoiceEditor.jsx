@@ -22,10 +22,6 @@ import { availableAdvancePayment } from "@/lib/advancePayments.mjs";
 import { canReinstateInvoicePayment, invoicePaymentActionPath } from "@/lib/paymentActions.mjs";
 import { invoiceOrderIdsFromSource } from "@/lib/invoiceSource.mjs";
 import {
-  findAssistantInvoiceCustomer,
-  getAssistantInvoiceDraftReadiness,
-} from "@/lib/assistantInvoiceDraft.mjs";
-import {
   QUOTATION_STATUS_META,
   quotationAvailabilityStatus,
   quotationValidUntil,
@@ -36,7 +32,6 @@ import { Copy, Download, Save, Send, CreditCard, Plus, Trash2, ArrowLeft, Ban, P
 import {
   canonicalInvoiceCategory,
   canonicalInvoiceSize,
-  matchAssistantInvoiceCategory,
   sameInvoicePriceCategory,
   invoiceCategoriesFor,
   invoicePriceCategory,
@@ -115,18 +110,6 @@ const isIntercompanyNotificationFailure = (error) =>
 
 export default function InvoiceEditor({
   express = false,
-  embedded = false,
-  initialAssistantDraft = null,
-  assistantDraftCommand = null,
-  assistantReviewMode = false,
-  assistantSubmitRequest = 0,
-  assistantVoiceFlow = false,
-  onAssistantDraftChange,
-  onAssistantDraftReadinessChange,
-  onAssistantDraftSubmitRequest,
-  onAssistantDraftSubmitState,
-  onAssistantDraftSubmitted,
-  onAssistantReviewEdit,
 }) {
   const { user } = useAuth();
   const isGlobalOwner = !!(user?.is_primary_owner && user?.is_owner && !user?.is_worker);
@@ -157,12 +140,6 @@ export default function InvoiceEditor({
   const [customerInvoicePrices, setCustomerInvoicePrices] = useState([]);
   const [stockItems, setStockItems] = useState([]);
   const [settings, setSettings] = useState({});
-  const [assistantDraftCatalogReady, setAssistantDraftCatalogReady] = useState(false);
-  const [assistantDraftCustomerPricesReady, setAssistantDraftCustomerPricesReady] = useState(!initialAssistantDraft?.customer_id);
-  const [pendingAssistantDraftUpdate, setPendingAssistantDraftUpdate] = useState(null);
-  const assistantDraftProcessedRef = useRef(0);
-  const assistantSubmitProcessedRef = useRef(0);
-  const initialAssistantCustomerIdRef = useRef(initialAssistantDraft?.customer_id || "");
   const [intercompanyRecipientId, setIntercompanyRecipientId] = useState("");
   const [inv, setInv] = useState(() => ({
     customer_id: "", customer_name: "", customer_phone: "", customer_city: "", date: initialDate,
@@ -173,10 +150,6 @@ export default function InvoiceEditor({
     client_number: "", assigned_driver_id: "", assigned_driver_name: "",
     idempotency_key: newKey(), tax_enabled: false, tax_rate: 15, status: "draft",
     amount_paid: 0, number: null, include_previous_balance: includePreviousInvoiceBalanceByDefault(user?.company_id),
-    ...(initialAssistantDraft || {}),
-    items: initialAssistantDraft?.items?.length
-      ? initialAssistantDraft.items.map((item) => ({ ...item }))
-      : [makeEmptyItem()],
   }));
   const [payRecords, setPayRecords] = useState([]);
   const [invoiceAudit, setInvoiceAudit] = useState([]);
@@ -222,50 +195,6 @@ export default function InvoiceEditor({
     }
   }, [id, user?.email, user?.is_worker, user?.name, user?.username]);
 
-  useEffect(() => {
-    if (!embedded || id || !onAssistantDraftChange) return;
-    onAssistantDraftChange({
-      customer_id: inv.customer_id || "",
-      customer_name: inv.customer_name || "",
-      customer_phone: inv.customer_phone || "",
-      customer_city: inv.customer_city || "",
-      date: inv.date,
-      due_date: inv.due_date,
-      zone: inv.zone,
-      payment_terms: inv.payment_terms,
-      reference: inv.reference || "",
-      notes: inv.notes || "",
-      destination: inv.destination || "",
-      items: (inv.items || []).map((item) => ({ ...item })),
-      discount: inv.discount || 0,
-      extra_charges: inv.extra_charges || 0,
-      delivery_fee: inv.delivery_fee || 0,
-      made_by: inv.made_by || "",
-      client_number: inv.client_number || "",
-      assigned_driver_id: inv.assigned_driver_id || "",
-      assigned_driver_name: inv.assigned_driver_name || "",
-      tax_enabled: !!inv.tax_enabled,
-      tax_rate: Number(inv.tax_rate) || 0,
-    });
-  }, [embedded, id, inv, onAssistantDraftChange]);
-
-  useEffect(() => {
-    if (!embedded || !initialAssistantCustomerIdRef.current) return undefined;
-    let active = true;
-    setAssistantDraftCustomerPricesReady(false);
-    api.getUncached(`/invoices/customer-prices/${initialAssistantCustomerIdRef.current}`)
-      .then((savedPrices) => {
-        if (active) setCustomerInvoicePrices(savedPrices || []);
-      })
-      .catch((error) => {
-        if (active) toast.error(`Could not load customer-specific prices: ${apiError(error)}`);
-      })
-      .finally(() => {
-        if (active) setAssistantDraftCustomerPricesReady(true);
-      });
-    return () => { active = false; };
-  }, [embedded]);
-
   const prepareForEdit = (invoice) => invoice.opening_balance
     ? { ...invoice, opening_balance: false, reference: "", notes: "", items: [makeEmptyItem()] }
     : invoice;
@@ -278,11 +207,10 @@ export default function InvoiceEditor({
   };
 
   useEffect(() => {
-    setAssistantDraftCatalogReady(false);
     api.get("/customers")
       .then(setCustomers)
       .catch((error) => toast.error(`Could not load customers: ${apiError(error)}`));
-    const invoiceDataRequest = Promise.all([api.getUncached("/prices"), api.getUncached("/settings"), api.get("/drivers")])
+    Promise.all([api.getUncached("/prices"), api.getUncached("/settings"), api.get("/drivers")])
       .then(([p, s, d]) => {
         setPrices(p); setSettings(s); setDrivers(d.filter((driver) => driver.active !== false));
         if (!id) setInv((prev) => ({
@@ -292,10 +220,9 @@ export default function InvoiceEditor({
         }));
       })
       .catch((error) => toast.error(apiError(error)));
-    const stockRequest = api.getUncached("/stock")
+    api.getUncached("/stock")
       .then(setStockItems)
       .catch((error) => toast.error(`Could not load stock products for invoices: ${apiError(error)}`));
-    Promise.all([invoiceDataRequest, stockRequest]).then(() => setAssistantDraftCatalogReady(true));
     setEditing(false);
     if (id && isInvoiceOwner) {
       setInvoiceAudit([]);
@@ -761,6 +688,31 @@ export default function InvoiceEditor({
     if (!c.city && !isQuotation) toast.info("This customer has no saved city. Please confirm the delivery destination.");
   };
 
+  const setCustomerName = (name) => {
+    const normalizedName = name.trim().toLocaleLowerCase("it-IT");
+    const matchingCustomer = customers.find((customer) =>
+      customer.active !== false
+      && customer.name.trim().toLocaleLowerCase("it-IT") === normalizedName
+    );
+    if (matchingCustomer) {
+      void selectCustomer(matchingCustomer.id);
+      return;
+    }
+
+    zoneLookupRef.current += 1;
+    setZoneFromLastInvoice(false);
+    setCustomerInvoicePrices([]);
+    setInv((current) => ({
+      ...current,
+      customer_id: "",
+      customer_name: name,
+      customer_phone: "",
+      customer_city: "",
+      client_number: "",
+      destination: "",
+    }));
+  };
+
   const loadSourceDocument = async (sourceKey) => {
     const lookupId = ++zoneLookupRef.current;
     setZoneFromLastInvoice(false);
@@ -821,156 +773,6 @@ export default function InvoiceEditor({
     setZoneFromLastInvoice(priceZonesEnabled && lastZone.fromLastInvoice);
     toast.success(`Loaded customer and products from ${sourceLabel} ${isQuotationSource ? order.number || "draft" : order.reference}`);
   };
-
-  const setCustomerName = (name) => {
-    const resolution = findAssistantInvoiceCustomer(name, customers);
-    if (resolution.customer) {
-      selectCustomer(resolution.customer.id);
-      return;
-    }
-    zoneLookupRef.current += 1;
-    setZoneFromLastInvoice(false);
-    setCustomerInvoicePrices([]);
-    setInv((prev) => ({ ...prev, customer_id: "", customer_name: name, customer_phone: "", customer_city: "", client_number: "", destination: "" }));
-  };
-
-  useEffect(() => {
-    if (!embedded || !assistantDraftCommand || !assistantDraftCatalogReady || !assistantDraftCustomerPricesReady) return;
-    const { revision, update } = assistantDraftCommand;
-    if (!revision || revision <= assistantDraftProcessedRef.current) return;
-    assistantDraftProcessedRef.current = revision;
-
-    let customerId = inv.customer_id || "";
-    let customerToSelect = null;
-    if (update.customer_name) {
-      const resolution = findAssistantInvoiceCustomer(update.customer_name, customers);
-      if (resolution.matches.length > 1) {
-        toast.error(`Ho trovato più clienti simili a "${update.customer_name}": ${resolution.matches.slice(0, 5).map((customer) => customer.name).join(", ")}. Seleziona quello corretto.`);
-      } else if (resolution.customer) {
-        customerToSelect = resolution.customer;
-        customerId = customerToSelect.id;
-      } else {
-        toast.error(`Non trovo "${update.customer_name}" tra i clienti attivi. Seleziona il cliente corretto dal campo Cliente.`);
-      }
-    }
-
-    setPendingAssistantDraftUpdate({ revision, update, customerId });
-    if (customerToSelect && customerToSelect.id !== inv.customer_id) {
-      void selectCustomer(customerToSelect.id, { confirmPriceChange: false });
-    }
-  }, [embedded, assistantDraftCommand, assistantDraftCatalogReady, assistantDraftCustomerPricesReady, customers, inv.customer_id, selectCustomer]);
-
-  useEffect(() => {
-    if (!pendingAssistantDraftUpdate) return;
-    if (pendingAssistantDraftUpdate.customerId && inv.customer_id !== pendingAssistantDraftUpdate.customerId) return;
-
-    const { update } = pendingAssistantDraftUpdate;
-    const zone = priceZonesEnabled && (update.zone === 1 || update.zone === 2)
-      ? update.zone
-      : inv.zone;
-    let invalidItems = 0;
-    let updatedItems = null;
-    if (Array.isArray(update.items)) {
-      updatedItems = update.items.flatMap((item) => {
-        const qty = Number(item.qty) || 1;
-        if (qty <= 0) {
-          invalidItems += 1;
-          return [];
-        }
-        if (freeformInvoiceItems) {
-          const description = String(item.description || [item.category, item.size].filter(Boolean).join(" ")).trim();
-          if (!description) {
-            invalidItems += 1;
-            return [];
-          }
-          const unitPrice = Number(item.unit_price);
-          return [{
-            ...makeEmptyItem(),
-            qty,
-            description,
-            ...(unitPrice > 0 ? {
-              unit_price: unitPrice,
-              price_override: true,
-              _manualPriceEdited: true,
-            } : {}),
-          }];
-        }
-        const category = matchAssistantInvoiceCategory(
-          categoriesFor(zone),
-          item.category,
-          unifiedPriceList,
-        );
-        const requestedSize = String(item.size || "").trim();
-        const size = requestedSize && category && sizesFor(zone, category).find((candidate) =>
-          canonicalInvoiceSize(candidate) === canonicalInvoiceSize(requestedSize)
-        );
-        if (!category || (requestedSize && !size)) {
-          invalidItems += 1;
-          const description = !category
-            ? [item.description, item.size].filter(Boolean).join(" ").trim()
-            : String(item.description || "").trim();
-          return [{
-            ...makeEmptyItem(),
-            category: category || "",
-            size: size || requestedSize,
-            description,
-            qty,
-            _assistantUnmatchedProduct: true,
-          }];
-        }
-        const unitPrice = Number(item.unit_price);
-        return [{
-          ...makeEmptyItem(),
-          category,
-          size: size || "",
-          qty,
-          ...(unitPrice > 0 ? {
-            unit_price: unitPrice,
-            price_override: true,
-            _manualPriceEdited: true,
-          } : {}),
-        }];
-      });
-    }
-
-    setInv((current) => {
-      const currentZone = priceZonesEnabled && (update.zone === 1 || update.zone === 2)
-        ? update.zone
-        : current.zone;
-      const items = updatedItems
-        ? (updatedItems.length
-          ? repriceItems(updatedItems, currentZone)
-          : update.items.length === 0
-            ? [makeEmptyItem()]
-            : current.items)
-        : currentZone !== current.zone
-          ? repriceItems(current.items, currentZone)
-          : current.items;
-      return {
-        ...current,
-        ...(update.customer_name && !current.customer_id ? { customer_name: update.customer_name } : {}),
-        ...(typeof update.made_by === "string" ? { made_by: update.made_by } : {}),
-        zone: currentZone,
-        ...(typeof update.destination === "string" ? { destination: update.destination } : {}),
-        ...(typeof update.notes === "string" ? { notes: update.notes } : {}),
-        items,
-      };
-    });
-    if (invalidItems) {
-      toast.error(`${invalidItems} prodotto/i non corrispondono al listino o alle misure disponibili. Li ho mantenuti nella bozza per la revisione: correggi categoria o misura prima dell'invio.`);
-    }
-    setPendingAssistantDraftUpdate(null);
-  }, [
-    pendingAssistantDraftUpdate,
-    inv.customer_id,
-    inv.zone,
-    priceZonesEnabled,
-    freeformInvoiceItems,
-    unifiedPriceList,
-    prices,
-    stockItems,
-    customerInvoicePrices,
-  ]);
 
   const chooseIntercompanyRecipient = (recipientId) => {
     setIntercompanyRecipientId(recipientId);
@@ -1056,37 +858,6 @@ export default function InvoiceEditor({
   const hasConfigIssue = inv.items.some((item) =>
     resolveInvoiceLineForIssue(item, inv.zone, unifiedPriceList, prices).needsConfig
   );
-  const assistantDraftReadiness = getAssistantInvoiceDraftReadiness({
-    customerName: inv.customer_name,
-    madeBy: inv.made_by,
-    items: inv.items,
-    freeformInvoiceItems,
-    hasConfigIssue,
-    catalogReady: assistantDraftCatalogReady && assistantDraftCustomerPricesReady,
-    updatePending: !!pendingAssistantDraftUpdate,
-  });
-  const assistantDraftMissingKey = assistantDraftReadiness.missing.join("|");
-  useEffect(() => {
-    if (
-      !embedded
-      || !onAssistantDraftReadinessChange
-      || !assistantDraftCatalogReady
-      || !assistantDraftCustomerPricesReady
-      || pendingAssistantDraftUpdate
-    ) return;
-    onAssistantDraftReadinessChange({
-      ready: assistantDraftReadiness.ready,
-      missing: assistantDraftReadiness.missing,
-    });
-  }, [
-    embedded,
-    assistantDraftCatalogReady,
-    assistantDraftCustomerPricesReady,
-    pendingAssistantDraftUpdate,
-    assistantDraftReadiness.ready,
-    assistantDraftMissingKey,
-    onAssistantDraftReadinessChange,
-  ]);
   const [busy, setBusy] = useState(false);
 
   const buildPayload = (status) => ({
@@ -1197,17 +968,11 @@ export default function InvoiceEditor({
     }
     if (!validate(status) || busy || saveLockRef.current) return false;
     if (freeformInvoiceItems) deductStock = false;
-    const matchedCustomer = embedded
-      ? findAssistantInvoiceCustomer(inv.customer_name, customers).customer
-      : customers.find((customer) =>
-        customer.active !== false
-        && customer.name.trim().toLocaleLowerCase("it-IT")
-          === inv.customer_name.trim().toLocaleLowerCase("it-IT")
-      );
-    if (embedded && !resolvedCustomerId && !inv.customer_id && !matchedCustomer) {
-      toast.error("Seleziona un cliente esistente dal campo Cliente prima di inviare la fattura.");
-      return false;
-    }
+    const matchedCustomer = customers.find((customer) =>
+      customer.active !== false
+      && customer.name.trim().toLocaleLowerCase("it-IT")
+        === inv.customer_name.trim().toLocaleLowerCase("it-IT")
+    );
     if (status !== "draft" && deductStock === null) {
       setPendingStockSubmit({ action: "save", status, downloadAfterSave, downloadDeliveryNoteAfterSave });
       return "additional_confirmation";
@@ -1336,11 +1101,7 @@ export default function InvoiceEditor({
         );
       }
       setPendingSave(null);
-      if (submitted && embedded && assistantVoiceFlow && onAssistantDraftSubmitted) {
-        setInv(res);
-        setPayRecords(res.payment_records || []);
-        await onAssistantDraftSubmitted(res);
-      } else if (downloadDeliveryNoteAfterSave && submitted) {
+      if (downloadDeliveryNoteAfterSave && submitted) {
         nav(`${invoicesPath}/${res.id}?delivery-note=1&return-to-invoices=1`);
       } else if (downloadAfterSave && (submitted || isQuotation)) {
         setInv(res);
@@ -1369,22 +1130,6 @@ export default function InvoiceEditor({
         : false;
     } finally { saveLockRef.current = false; setBusy(false); }
   };
-
-  useEffect(() => {
-    if (!embedded || !assistantSubmitRequest || assistantSubmitRequest <= assistantSubmitProcessedRef.current) return;
-    assistantSubmitProcessedRef.current = assistantSubmitRequest;
-    onAssistantDraftSubmitState?.("submitting");
-    void save("issued").then((result) => {
-      if (result === "additional_confirmation") {
-        onAssistantDraftSubmitState?.("additional_confirmation");
-      } else if (!result) {
-        onAssistantDraftSubmitState?.("blocked");
-      }
-    }).catch((error) => {
-      toast.error(`Could not submit the invoice: ${apiError(error)}`);
-      onAssistantDraftSubmitState?.("blocked");
-    });
-  }, [assistantSubmitRequest, embedded]);
 
   const continuePendingCustomerPriceSave = (savePrices) => {
     const pending = pendingCustomerPriceSave;
@@ -1945,31 +1690,10 @@ export default function InvoiceEditor({
   return (
     <div className={pdfAutoDownload ? "invoice-auto-download" : ""} aria-busy={pdfAutoDownload}>
       {pdfAutoDownload && <p className="invoice-auto-download-status" role="status" data-testid="invoice-auto-download-status">Preparing invoice download…</p>}
-      {embedded && assistantReviewMode && (
-        <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-cyan-200 bg-cyan-50 px-4 py-3" data-testid="assistant-invoice-review">
-          <div>
-            <p className="font-semibold text-slate-800">Controlla la fattura</p>
-            <p className="text-sm text-slate-600">Verifica cliente, prodotti, prezzi e totale. Dì “conferma” per inviare oppure scegli “Modifica”.</p>
-          </div>
-          <div className="flex shrink-0 gap-2">
-            <Btn type="button" variant="outline" onClick={onAssistantReviewEdit} data-testid="assistant-invoice-edit">
-              Modifica
-            </Btn>
-            <Btn
-              type="button"
-              disabled={busy}
-              onClick={onAssistantDraftSubmitRequest || (() => save("issued"))}
-              data-testid="assistant-invoice-confirm"
-            >
-              <Send size={15} /> {busy ? "Invio..." : "Conferma e invia"}
-            </Btn>
-          </div>
-        </div>
-      )}
       <div className="flex items-center justify-between mb-5 no-print">
-      {!embedded && <button onClick={() => nav(invoicesPath)} className="flex items-center gap-2 text-sm font-semibold text-slate-500 hover:text-slate-800">
+      <button onClick={() => nav(invoicesPath)} className="flex items-center gap-2 text-sm font-semibold text-slate-500 hover:text-slate-800">
         <ArrowLeft size={16} /> Back to {isQuotation ? "Quotations" : "Invoices"}
-      </button>}
+      </button>
         <div className="flex flex-wrap items-center justify-end gap-2">
           <Btn variant="outline" onClick={downloadDeliveryNote} disabled={busy || pdfBusy || editing || !inv.customer_name || !invoiceDeliveryNote.items.length} data-testid="download-delivery-note-btn">
             <Download size={15} /> {busy ? "Submitting invoice..." : pdfBusy ? "Generating PDF..." : "Download Delivery Note PDF"}
@@ -2009,8 +1733,8 @@ export default function InvoiceEditor({
         </div>
       )}
 
-      <div className={`grid gap-6 ${embedded ? "grid-cols-1" : compactPreview ? "grid-cols-1 xl:grid-cols-[1fr_420px]" : "grid-cols-1 xl:grid-cols-5"}`}>
-        {!compactPreview && !assistantReviewMode && (
+      <div className={`grid gap-6 ${compactPreview ? "grid-cols-1 xl:grid-cols-[1fr_420px]" : "grid-cols-1 xl:grid-cols-5"}`}>
+        {!compactPreview && (
           <div className="xl:col-span-3 space-y-6 min-w-0">          <fieldset disabled={locked} className="space-y-6 min-w-0" data-testid="invoice-form">
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
               <Card className="p-5"><h3 className="font-bold text-slate-800 font-display mb-4 flex items-center gap-2">1. Customer Information</h3>
@@ -2378,7 +2102,6 @@ export default function InvoiceEditor({
       </Modal>
       <Modal open={!!pendingSave} onClose={() => {
         setPendingSave(null);
-        if (assistantVoiceFlow) onAssistantDraftSubmitState?.("blocked");
       }} title="Save new customer or products?">
         {pendingSave && <div className="space-y-4">
           <p className="text-sm text-slate-600">It seems like you've added new information that does not exist in your lists. Do you want to save it?</p>
@@ -2412,7 +2135,6 @@ export default function InvoiceEditor({
       </Modal>
       <Modal open={!!pendingStockSubmit} onClose={() => {
         setPendingStockSubmit(null);
-        if (assistantVoiceFlow) onAssistantDraftSubmitState?.("blocked");
       }}
         title={pendingStockSubmit?.action === "edit" ? "Update stock for edited invoice?" : "Deduct invoice items from stock?"}>
         {pendingStockSubmit && <div className="space-y-4">
@@ -2444,7 +2166,6 @@ export default function InvoiceEditor({
       </Modal>
       <Modal open={!!pendingNegativeStock} onClose={() => {
         setPendingNegativeStock(null);
-        if (assistantVoiceFlow) onAssistantDraftSubmitState?.("blocked");
       }} title="Insufficient stock">
         {pendingNegativeStock && <div className="space-y-4">
           <p className="text-sm text-slate-700">
@@ -2476,7 +2197,6 @@ export default function InvoiceEditor({
       </Modal>
       <Modal open={!!pendingUnmatchedStock} onClose={() => {
         setPendingUnmatchedStock(null);
-        if (assistantVoiceFlow) onAssistantDraftSubmitState?.("blocked");
       }} title="Invoice item not linked to stock">
         {pendingUnmatchedStock && <div className="space-y-4">
           {!pendingUnmatchedStock.confirmed ? <>

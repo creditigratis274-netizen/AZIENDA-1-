@@ -300,6 +300,28 @@ def test_pdf_draft_endpoint_is_not_registered():
     assert response.status_code == 404
 
 
+def test_assistant_order_category_corrects_only_unambiguous_typo():
+    assert server._assistant_order_resolve_category("Simpple", ["Simple"]) == "Simple"
+    assert server._assistant_order_resolve_category(
+        "Foam Bloe",
+        ["Foam Blue", "Foam Bluo"],
+    ) == "Foam Bloe"
+
+
+def test_assistant_order_customer_resolution_handles_typo_without_guessing():
+    assert server._assistant_order_resolve_customer(
+        "Mario Rosii",
+        [{"id": "customer-1", "name": "Mario Rossi"}],
+    ) == {"id": "customer-1", "name": "Mario Rossi"}
+    assert server._assistant_order_resolve_customer(
+        "Mario",
+        [
+            {"id": "customer-1", "name": "Mario Rossi"},
+            {"id": "customer-2", "name": "Mario Bianchi"},
+        ],
+    ) is None
+
+
 def test_chat_rejects_empty_messages_and_unknown_sessions(monkeypatch):
     configure_gateway(monkeypatch)
     monkeypatch.setattr(server, "require_global_owner", lambda _user: None)
@@ -407,9 +429,10 @@ def test_order_draft_previews_order_without_creating_it(monkeypatch):
         }],
     }
     assert result["missing_fields"] == []
-    assert result["session_id"]
+    assert result["session_id"] is None
     assert orders.rows == []
-    assert [message["role"] for message in messages.rows] == ["user", "assistant"]
+    assert sessions.rows == []
+    assert messages.rows == []
 
 
 def test_order_draft_edits_requested_item_and_preserves_other_rows(monkeypatch):
@@ -525,12 +548,18 @@ def test_order_draft_can_remove_last_item_from_preview(monkeypatch):
     [
         (None, "910x100", "Mario Rossi 910x100 5", "Simple"),
         ("910x100", None, "Mario Rossi 910x100 5", "Simple"),
+        ("Simpple", "910x100", "Mario Rossi Simpple 910x100 5", "Simple"),
         ("mix", "910x100", "Mario Rossi mix 910x100 5", "Simple"),
         ("mix color", "910x100", "Mario Rossi mix color 910x100 5", "Simple"),
         ("ribbon", "910x100", "Mario Rossi ribbon 910x100 5", "Ribbon Pink"),
         ("pink", "910x100", "Mario Rossi 910x100 pink 5", "Ribbon Pink"),
         ("pink 910x100", None, "Mario Rossi pink 910x100 5", "Ribbon Pink"),
         ("black", "910x100", "Mario Rossi 910x100 black 5", "Ribbon Black"),
+        ("pink black", "910x100", "Mario Rossi pink black 910x100 5", "Ribbon Black"),
+        ("blue", "910x100", "Mario Rossi blue 910x100 5", "Uncovered"),
+        ("unc.", "910x100", "Mario Rossi unc. 910x100 5", "Uncovered"),
+        ("st.", "910x125", "Mario Rossi st. 910x125 5", "Strong Boy"),
+        ("st.boy", "910x125", "Mario Rossi st.boy 910x125 5", "Strong Boy"),
         ("Simple", "910x100", "Mario Rossi 910x100 pink 5", "Ribbon Pink"),
         ("Simple", "910x100", "Mario Rossi 910x100 black 5", "Ribbon Black"),
     ],
@@ -554,7 +583,7 @@ def test_order_draft_infers_simple_and_ribbon_variants(
     async def catalog():
         return (
             [{"id": "customer-1", "name": "Mario Rossi", "city": "Milano"}],
-            ["Simple", "Ribbon", "Ribbon Pink", "Ribbon Black"],
+            ["Simple", "Ribbon", "Ribbon Pink", "Ribbon Black", "Uncovered", "Strong Boy"],
         )
 
     monkeypatch.setattr(server, "_assistant_order_catalog", catalog)
@@ -580,10 +609,138 @@ def test_order_draft_infers_simple_and_ribbon_variants(
 
     assert result["draft"]["items"] == [{
         "category": expected_category,
-        "size": "910x100",
+        "size": extracted_size or "910x100",
         "qty": 5.0,
         "product_valid": True,
     }]
+
+
+def test_order_draft_normalizes_star_size_and_separate_black_row(monkeypatch):
+    configure_gateway(monkeypatch)
+    monkeypatch.setattr(server, "require_global_owner", lambda _user: None)
+    monkeypatch.setattr(server, "db", SimpleNamespace(
+        assistant_sessions=Collection(),
+        assistant_messages=Collection(),
+    ))
+
+    async def catalog():
+        return (
+            [{"id": "customer-1", "name": "China Pick n Pay", "city": "Johannesburg"}],
+            ["Simple", "Ribbon Pink", "Ribbon Black"],
+        )
+
+    monkeypatch.setattr(server, "_assistant_order_catalog", catalog)
+
+    async def stream(_request_messages):
+        yield {
+            "type": "delta",
+            "content": json.dumps({
+                "customer_name": "China Pick n Pay",
+                "items": [
+                    {"category": None, "size": "910*100", "qty": 5},
+                    {"category": "black", "size": "910*100", "qty": 5},
+                ],
+            }),
+        }
+
+    monkeypatch.setattr(server, "_assistant_gateway_chat_stream", stream)
+
+    result = asyncio.run(server.assistant_order_draft(
+        server.AssistantOrderDraftIn(
+            message="910*100..5\n910*100.. black 5\nChina Pick n Pay",
+        ),
+        {"id": "owner-1"},
+    ))
+
+    assert result["draft"]["customer_name"] == "China Pick n Pay"
+    assert result["draft"]["destination"] == "Johannesburg"
+    assert result["draft"]["items"] == [
+        {"category": "Simple", "size": "910x100", "qty": 5.0, "product_valid": True},
+        {"category": "Ribbon Black", "size": "910x100", "qty": 5.0, "product_valid": True},
+    ]
+    assert result["missing_fields"] == []
+
+
+def test_order_draft_accepts_unregistered_customer_name(monkeypatch):
+    configure_gateway(monkeypatch)
+    monkeypatch.setattr(server, "require_global_owner", lambda _user: None)
+    monkeypatch.setattr(server, "db", SimpleNamespace(
+        assistant_sessions=Collection(),
+        assistant_messages=Collection(),
+    ))
+
+    async def catalog():
+        return (
+            [{"id": "customer-1", "name": "Mario Rossi", "city": "Milano"}],
+            ["Simple"],
+        )
+
+    monkeypatch.setattr(server, "_assistant_order_catalog", catalog)
+
+    async def stream(_request_messages):
+        yield {
+            "type": "delta",
+            "content": '{"customer_name":"Nuovo Cliente","destination":"Roma","items":[{"category":"Simple","size":"910x100","qty":2}]}',
+        }
+
+    monkeypatch.setattr(server, "_assistant_gateway_chat_stream", stream)
+
+    result = asyncio.run(server.assistant_order_draft(
+        server.AssistantOrderDraftIn(message="Nuovo Cliente Roma 2 Simple 910x100"),
+        {"id": "owner-1"},
+    ))
+
+    assert result["draft"]["customer_id"] is None
+    assert result["draft"]["customer_name"] == "Nuovo Cliente"
+    assert result["missing_fields"] == []
+
+
+def test_order_draft_resolves_unique_partial_customer_name(monkeypatch):
+    configure_gateway(monkeypatch)
+    monkeypatch.setattr(server, "require_global_owner", lambda _user: None)
+    monkeypatch.setattr(server, "db", SimpleNamespace(
+        assistant_sessions=Collection(),
+        assistant_messages=Collection(),
+    ))
+
+    async def catalog():
+        return (
+            [
+                {"id": "customer-1", "name": "Mario Rossi", "city": "Milano"},
+                {"id": "customer-2", "name": "Giulia Bianchi", "city": "Roma"},
+            ],
+            ["Simple"],
+        )
+
+    monkeypatch.setattr(server, "_assistant_order_catalog", catalog)
+
+    async def stream(request_messages):
+        assert "Italian" in request_messages[0]["content"]
+        assert "minor spelling mistakes" in request_messages[0]["content"]
+        yield {
+            "type": "delta",
+            "content": '{"customer_name":"Mario","items":[{"category":"Simple","size":"910x100","qty":3}]}',
+        }
+
+    monkeypatch.setattr(server, "_assistant_gateway_chat_stream", stream)
+    result = asyncio.run(server.assistant_order_draft(
+        server.AssistantOrderDraftIn(message="Per Mario tre Simple 910x100, consegna Milano"),
+        {"id": "owner-1"},
+    ))
+
+    assert result["draft"]["customer_id"] == "customer-1"
+    assert result["draft"]["customer_name"] == "Mario Rossi"
+    assert result["draft"]["destination"] == "Milano"
+    assert result["missing_fields"] == []
+
+
+def test_order_draft_does_not_guess_ambiguous_partial_customer_name():
+    customers = [
+        {"id": "customer-1", "name": "Mario Rossi"},
+        {"id": "customer-2", "name": "Mario Bianchi"},
+    ]
+
+    assert server._assistant_order_resolve_customer("Mario", customers) is None
 
 
 def test_assistant_order_submit_validates_before_creating(monkeypatch):
@@ -638,11 +795,29 @@ def test_assistant_order_submit_validates_before_creating(monkeypatch):
     result = asyncio.run(valid_request())
 
     assert result["order"]["reference"] == "ORD-2026-0001"
-    assert result["answer"] == "Ordine ORD-2026-0001 creato."
+    assert result["answer"] == "Order ORD-2026-0001 created."
     assert created[0][0].items == [{
         "qty": 3.0,
         "category": "Simple",
         "size": "910x100",
     }]
     assert created[0][0].products == "3 x Simple 910x100"
+
+    async def unregistered_request():
+        return await server.assistant_submit_order(
+            server.AssistantOrderSubmitIn(
+                session_id="session-1",
+                customer_name="Nuovo Cliente",
+                destination="Roma",
+                items=[{"category": "Simple", "size": "910x100", "qty": 2}],
+            ),
+            {"id": "owner-1"},
+        )
+
+    unregistered_result = asyncio.run(unregistered_request())
+
+    assert unregistered_result["order"]["reference"] == "ORD-2026-0001"
+    assert created[1][0].customer_id == ""
+    assert created[1][0].customer_name == "Nuovo Cliente"
+    assert created[1][0].products == "2 x Simple 910x100"
     assert messages.rows == []

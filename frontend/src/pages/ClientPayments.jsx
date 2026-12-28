@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
-import { CreditCard, Download, Eye, ReceiptText, Search, Wallet } from "lucide-react";
+import { CreditCard, Download, Eye, Landmark, ReceiptText, Search, Wallet } from "lucide-react";
 import { api, apiError } from "@/lib/api";
 import { fmtDate, fmtMoney, newKey, STATUS_META, today } from "@/lib/format";
 import { Badge, Btn, Card, Empty, Input, Modal, PageHeader, Select, Textarea } from "@/components/common";
@@ -40,6 +40,8 @@ export default function ClientPayments({ express = false }) {
   const [profile, setProfile] = useState(null);
   const [profileLoading, setProfileLoading] = useState(false);
   const [payment, setPayment] = useState(null);
+  const [bankDeposit, setBankDeposit] = useState(null);
+  const [savingBankDeposit, setSavingBankDeposit] = useState(false);
   const [viewPayment, setViewPayment] = useState(null);
   const [saving, setSaving] = useState(false);
   const [pendingPaymentReverse, setPendingPaymentReverse] = useState(null);
@@ -342,6 +344,35 @@ export default function ClientPayments({ express = false }) {
     }
   };
 
+  const openBankDeposit = () => {
+    setBankDeposit({
+      amount: "",
+      date: today(),
+      bank_name: "",
+      reference: "",
+      notes: "",
+      idempotency_key: newKey(),
+    });
+  };
+
+  const recordBankDeposit = async (event) => {
+    event.preventDefault();
+    if (!bankDeposit || savingBankDeposit) return;
+    setSavingBankDeposit(true);
+    try {
+      await api.post("/bank-deposits", {
+        ...bankDeposit,
+        amount: Number(bankDeposit.amount),
+      });
+      setBankDeposit(null);
+      toast.success(`Bank deposit recorded for ${fmtDate(bankDeposit.date)}. It will appear separately in the Daily Report.`);
+    } catch (error) {
+      toast.error(apiError(error));
+    } finally {
+      setSavingBankDeposit(false);
+    }
+  };
+
   const mostUsedZone = (invoices, fallback) => {
     const counts = (invoices || []).reduce((result, invoice) => {
       if (!["void", "draft"].includes(invoice.status)) {
@@ -357,6 +388,19 @@ export default function ClientPayments({ express = false }) {
   return (
     <div>
       <PageHeader title={express ? "Express Website Payments and Balances" : "Clients Payments and Balances"} subtitle={loading ? "Loading clients..." : `${customers.length} clients`}>
+        {!express
+          && user?.company_id === "superiqfoam"
+          && user?.is_primary_owner
+          && user?.is_owner
+          && !user?.is_worker && (
+            <Btn
+              variant="outline"
+              onClick={openBankDeposit}
+              data-testid="record-bank-deposit-btn"
+            >
+              <Landmark size={16} /> Record Bank Deposit
+            </Btn>
+        )}
         {user?.company_id === "superiqfoam" && (
           <Btn
             variant="outline"
@@ -901,6 +945,65 @@ export default function ClientPayments({ express = false }) {
               ))}
             </div>
           </div>
+        )}
+      </Modal>
+
+      <Modal open={!!bankDeposit} onClose={() => setBankDeposit(null)} title="Record Bank Deposit">
+        {bankDeposit && (
+          <form onSubmit={recordBankDeposit} className="space-y-4" data-testid="bank-deposit-form">
+            <p className="rounded-md border border-blue-200 bg-blue-50 px-3 py-2 text-sm text-blue-800">
+              Internal transfer from cash to bank. It is listed separately in the Daily Report and does not change client payments, expenses, or profit.
+            </p>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Input
+                label="Amount (R)"
+                type="number"
+                min="0.01"
+                step="0.01"
+                required
+                value={bankDeposit.amount}
+                onChange={(event) => setBankDeposit({ ...bankDeposit, amount: event.target.value })}
+                data-testid="bank-deposit-amount"
+              />
+              <Input
+                label="Deposit date"
+                type="date"
+                required
+                value={bankDeposit.date}
+                onChange={(event) => setBankDeposit({ ...bankDeposit, date: event.target.value })}
+                data-testid="bank-deposit-date"
+              />
+            </div>
+            <Input
+              label="Bank / account"
+              required
+              maxLength={120}
+              value={bankDeposit.bank_name}
+              onChange={(event) => setBankDeposit({ ...bankDeposit, bank_name: event.target.value })}
+              data-testid="bank-deposit-bank"
+            />
+            <Input
+              label="Bank reference (optional)"
+              maxLength={200}
+              value={bankDeposit.reference}
+              onChange={(event) => setBankDeposit({ ...bankDeposit, reference: event.target.value })}
+              data-testid="bank-deposit-reference"
+            />
+            <Textarea
+              label="Notes (optional)"
+              rows={2}
+              maxLength={1000}
+              value={bankDeposit.notes}
+              onChange={(event) => setBankDeposit({ ...bankDeposit, notes: event.target.value })}
+              data-testid="bank-deposit-notes"
+            />
+            <div className="flex justify-end gap-2">
+              <Btn type="button" variant="outline" onClick={() => setBankDeposit(null)}>Cancel</Btn>
+              <Btn type="submit" variant="success" disabled={savingBankDeposit} data-testid="confirm-bank-deposit">
+                {savingBankDeposit ? "Saving..." : "Record Deposit"}
+              </Btn>
+            </div>
+          </form>
         )}
       </Modal>
 

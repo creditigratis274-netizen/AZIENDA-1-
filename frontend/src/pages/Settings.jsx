@@ -319,9 +319,13 @@ function BackupSummary({ status, info }) {
 export default function Settings() {
   const { user } = useAuth();
   const canManageCompanySettings = Boolean(user?.is_owner || user?.is_company_owner);
+  const isPrimaryGlobalOwner = Boolean(user?.is_primary_owner && user?.is_owner && !user?.is_worker);
   const unifiedPriceList = usesUnifiedPriceList(user?.company_id);
   const freeformInvoiceItems = usesFreeformInvoiceItems(user?.company_id);
-  const [tab, setTab] = useState("company");
+  const [tab, setTab] = useState(() => {
+    const requestedTab = new URLSearchParams(window.location.search).get("tab");
+    return TABS.some((item) => item.k === requestedTab) ? requestedTab : "company";
+  });
   const [s, setS] = useState(null);
   const [dieselPrice, setDieselPrice] = useState("");
   const [dieselSaving, setDieselSaving] = useState(false);
@@ -357,6 +361,7 @@ export default function Settings() {
 
   const visibleTabs = TABS.filter((item) =>
     (canManageCompanySettings || !["company", "invoice", "profiles"].includes(item.k))
+    && !(isPrimaryGlobalOwner && ["prices", "online-users"].includes(item.k))
     && (item.k !== "prices" || !freeformInvoiceItems)
     && (item.k !== "online-users" || (user?.is_primary_owner && user?.is_owner && !user?.is_worker))
     && (item.k !== "print-templates" || (user?.is_primary_owner && user?.is_owner && !user?.is_worker))

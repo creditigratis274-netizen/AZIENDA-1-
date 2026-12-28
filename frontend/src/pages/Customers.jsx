@@ -6,7 +6,7 @@ import { fmtMoney, fmtDate, newKey, STATUS_META, today } from "@/lib/format";
 import { Card, Btn, Input, Select, Badge, Modal, PageHeader, Empty, Textarea } from "@/components/common";
 import { useAuth } from "@/context/AuthContext";
 import { usesPriceZones } from "@/lib/company";
-import { Users, Search, Plus, Pencil, Eye, Trash2, Wallet, Download, FileText } from "lucide-react";
+import { Users, Search, Plus, Pencil, Eye, Trash2, Wallet, Download, FileText, ChevronDown } from "lucide-react";
 import { PAYMENT_METHODS, RECEIVING_OPTIONS } from "@/lib/paymentMethods";
 import { buildCustomerBalanceRows } from "@/lib/customerBalanceSummary.mjs";
 import { downloadCustomerBalancePdf } from "@/lib/customerBalancePdf.mjs";
@@ -23,7 +23,44 @@ const mostUsedZone = (invoices, fallback) => {
     return result;
   }, {});
   const zones = Object.keys(counts).sort((a, b) => counts[b] - counts[a] || Number(a) - Number(b));
-  return zones.length ? `Zone ${zones[0]}` : (fallback ? `Zone ${fallback}` : "—");
+  return zones.length ? zones[0] : String(fallback || 1);
+};
+
+const profileActivity = (profile) => {
+  const events = [];
+  (profile.invoices || []).forEach((invoice) => {
+    const quotation = invoice.document_type === "quotation";
+    const date = quotation
+      ? invoice.sent_at || invoice.created_at || invoice.date
+      : invoice.issued_at || invoice.created_at || invoice.date;
+    if (quotation && invoice.sent_at) {
+      events.push({ id: invoice.id, type: "Quotation sent", date });
+    } else if (quotation) {
+      events.push({ id: invoice.id, type: "Quotation created", date });
+    } else if (!["draft", "void"].includes(invoice.status)) {
+      events.push({ id: invoice.id, type: "Invoice created", date });
+    }
+  });
+  (profile.payments || []).forEach((payment) => {
+    events.push({
+      id: payment.id,
+      type: payment.reversed ? "Payment reversed" : "Payment received",
+      date: payment.date || payment.created_at,
+    });
+  });
+  (profile.orders || []).forEach((order) => {
+    if (order.status === "Delivered") {
+      events.push({
+        id: order.id,
+        type: "Order delivered",
+        date: order.completed_at || order.updated_at || order.created_at,
+      });
+    }
+  });
+  return events
+    .filter((event) => event.date)
+    .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
+    .slice(0, 8);
 };
 
 export default function Customers() {
@@ -42,6 +79,10 @@ export default function Customers() {
   const [advanceForm, setAdvanceForm] = useState(null);
   const [advanceAllocation, setAdvanceAllocation] = useState(null);
   const [advanceSaving, setAdvanceSaving] = useState(false);
+  const [editingOtherBalance, setEditingOtherBalance] = useState(false);
+  const [activityOpen, setActivityOpen] = useState(false);
+  const [invoiceHistoryOpen, setInvoiceHistoryOpen] = useState(false);
+  const [paymentsOpen, setPaymentsOpen] = useState(false);
   const [statementsOpen, setStatementsOpen] = useState(false);
   const [allBalancesOpen, setAllBalancesOpen] = useState(false);
   const [allBalancesLoading, setAllBalancesLoading] = useState(false);
@@ -186,6 +227,7 @@ export default function Customers() {
         other_balance_express: true,
       });
       setProfile({ ...profile, c: updated, other_balance: value });
+      setEditingOtherBalance(false);
       toast.success("Other balance saved");
       load();
     } catch (e) { toast.error(apiError(e)); }
@@ -209,6 +251,10 @@ export default function Customers() {
       const s = await api.get(`/customers/${c.id}/summary`);
       if (profileRequest.current !== requestId) return;
       setOtherBalance(s.other_balance ? String(s.other_balance) : "");
+      setEditingOtherBalance(false);
+      setActivityOpen(false);
+      setInvoiceHistoryOpen(false);
+      setPaymentsOpen(false);
       setProfile({ c, ...s });
     } catch (error) {
       if (profileRequest.current === requestId) toast.error(apiError(error));
@@ -304,6 +350,16 @@ export default function Customers() {
       setAdvanceSaving(false);
     }
   };
+
+  const customerEvents = profile ? profileActivity(profile) : [];
+  const profileMostUsedZone = profile
+    ? mostUsedZone(profile.invoices, profile.c.default_zone)
+    : null;
+  const validInvoices = profile?.invoices?.filter((invoice) => !["draft", "void"].includes(invoice.status)) || [];
+  const lastPurchase = validInvoices
+    .map((invoice) => invoice.issued_at || invoice.date || invoice.created_at)
+    .filter(Boolean)
+    .sort((a, b) => new Date(b).getTime() - new Date(a).getTime())[0];
 
   return (
     <div>
@@ -551,40 +607,87 @@ export default function Customers() {
         )}
       </Modal>
 
-      <Modal open={!!profile && !advanceForm && !advanceAllocation} onClose={() => setProfile(null)} title={profile?.c.name} wide>
+      <Modal open={!!profile && !advanceForm && !advanceAllocation} onClose={() => setProfile(null)} title="CRM – Customer Profile" wide="portrait">
         {profile && (
           <div className="space-y-5">
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-              {priceZonesEnabled && <><div className="rounded-lg bg-slate-50 p-3"><p className="text-xs text-slate-400">Zone</p><p className="font-bold text-slate-800">Zone {profile.c.default_zone}</p></div>
-              <div className="rounded-lg bg-slate-50 p-3"><p className="text-xs text-slate-400">Most Used Zone</p><p className="font-bold text-slate-800">{mostUsedZone(profile.invoices, profile.c.default_zone)}</p></div></>}
-              <div className="rounded-lg bg-blue-50 p-3"><p className="text-xs text-slate-400">Total Invoiced</p><p className="font-mono font-bold text-slate-800">{fmtMoney(profile.total_invoiced)}</p></div>
-              <div className="rounded-lg bg-red-50 p-3"><p className="text-xs text-slate-400">Outstanding</p><p className="font-mono font-bold text-red-600" data-testid="customer-outstanding">{fmtMoney(profile.invoices_outstanding)}</p></div>
-              <div className="rounded-lg bg-orange-50 p-3"><p className="break-words text-xs text-slate-400">BLN FROM EXPRESS WEBSITE</p><p className="font-mono font-bold text-orange-700">{fmtMoney(profile.other_balance)}</p></div>
-              <div className="rounded-lg bg-emerald-50 p-3"><p className="text-xs text-slate-400">Payments Received</p><p className="font-mono font-bold text-emerald-700">{fmtMoney(profile.payments_received)}</p></div>
-            </div>
-            <Card className="p-4">
-              <h4 className="mb-3 text-sm font-bold text-slate-700">Edit client balances</h4>
-              <div className="grid grid-cols-1 gap-3">
-                <Input label="BLN FROM EXPRESS WEBSITE" type="number" min="0" step="0.01" value={otherBalance} onChange={(e) => setOtherBalance(e.target.value)} data-testid="customer-other-balance" />
+            <Card className="space-y-4 p-5">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="text-xl font-bold text-slate-900">{profile.c.name}</h2>
+                    {isSuperIqFoam && (
+                      <Badge cls="border-blue-200 bg-blue-50 text-blue-700">Zone {profileMostUsedZone}</Badge>
+                    )}
+                  </div>
+                  <p className="mt-1 text-sm text-slate-500">{[profile.c.email, profile.c.phone].filter(Boolean).join(" · ") || "No contact details"}</p>
+                </div>
+                <Badge cls={profile.c.active === false ? "border-slate-200 bg-slate-100 text-slate-600" : "border-emerald-200 bg-emerald-50 text-emerald-700"}>
+                  {profile.c.active === false ? "Inactive Customer" : "Active Customer"}
+                </Badge>
               </div>
-              <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-                <button type="button" className="text-xs text-slate-500 hover:text-primary hover:underline" onClick={toggleExpressBalance} data-testid="toggle-express-balance-btn">
-                  {profile.c.other_balance_express ? "Remove from Express Balances and Payments" : "Express Balances and Payments"}
-                </button>
-                <Btn variant="success" onClick={saveOtherBalance} data-testid="save-other-balance-btn">Save balances</Btn>
+              <div className="grid grid-cols-2 gap-3">
+                <div className="rounded-lg border border-emerald-100 bg-emerald-50/70 p-3"><p className="text-xs text-slate-500">Total purchases</p><p className="mt-1 font-mono font-bold text-emerald-700">{fmtMoney(profile.total_invoiced)}</p></div>
+                <div className="rounded-lg border border-rose-100 bg-rose-50/70 p-3"><p className="text-xs text-slate-500">Total Outstanding Balance (Standard + Express)</p><p className="mt-1 font-mono font-bold text-rose-800" data-testid="customer-outstanding">{fmtMoney(profile.invoices_outstanding)}</p></div>
+                <div className="rounded-lg bg-violet-50 p-3"><p className="text-xs text-slate-500">Total orders</p><p className="mt-1 font-bold text-slate-800">{(profile.orders || []).length.toLocaleString()}</p></div>
+                <div className="rounded-lg border border-sky-100 bg-sky-50/70 p-3"><p className="text-xs text-slate-500">Last purchase</p><p className="mt-1 font-semibold text-sky-700">{lastPurchase ? fmtDate(lastPurchase) : "—"}</p></div>
               </div>
             </Card>
-            <Card className="space-y-3 p-4" data-testid="customer-advance-payments">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h4 className="text-sm font-bold text-slate-700">Advance payments</h4>
-                  <p className="text-xs text-slate-500">Available credit: <b>{fmtMoney(availableAdvancePayments.reduce((total, payment) => total + Number(payment.available_amount || 0), 0))}</b></p>
-                </div>
-                <Btn variant="success" onClick={openAdvancePayment} data-testid="record-advance-payment">
-                  <Plus size={15} /> Record advance payment
-                </Btn>
-              </div>
-              {availableAdvancePayments.length > 0 ? (
+            <div className="grid gap-4">
+              <Card className="p-4">
+                <button
+                  type="button"
+                  className="flex w-full items-center justify-between text-left"
+                  aria-expanded={activityOpen}
+                  onClick={() => setActivityOpen((open) => !open)}
+                  data-testid="toggle-customer-activity"
+                >
+                  <span className="text-sm font-bold text-slate-800">Customer activity</span>
+                  <ChevronDown size={18} className={`text-slate-500 transition-transform ${activityOpen ? "rotate-180" : ""}`} />
+                </button>
+                {activityOpen && (
+                  <div className="mt-3">
+                    {customerEvents.length ? (
+                      <ol className="space-y-3">
+                        {customerEvents.map((event) => (
+                          <li key={`${event.type}-${event.id}`} className="flex items-start justify-between gap-3 border-l-2 border-primary/30 pl-3">
+                            <span className="text-sm font-medium text-slate-700">{event.type}</span>
+                            <time className="shrink-0 text-xs text-slate-500">{fmtDate(event.date)}</time>
+                          </li>
+                        ))}
+                      </ol>
+                    ) : <p className="text-sm text-slate-500">No customer activity recorded.</p>}
+                  </div>
+                )}
+              </Card>
+              <Card className="p-4">
+                <h3 className="mb-3 text-sm font-bold text-slate-800">OPERATIONS:</h3>
+                {editingOtherBalance ? (
+                  <div className="space-y-3">
+                    <Input label="BLN FROM EXPRESS WEBSITE" type="number" min="0" step="0.01" value={otherBalance} onChange={(e) => setOtherBalance(e.target.value)} data-testid="customer-other-balance" />
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <button type="button" className="text-xs text-slate-500 hover:text-primary hover:underline" onClick={toggleExpressBalance} data-testid="toggle-express-balance-btn">
+                        {profile.c.other_balance_express ? "Remove from Express Balances and Payments" : "Express Balances and Payments"}
+                      </button>
+                      <div className="flex gap-2">
+                        <Btn variant="outline" onClick={() => setEditingOtherBalance(false)}>Cancel</Btn>
+                        <Btn variant="success" onClick={saveOtherBalance} data-testid="save-other-balance-btn">Save balance</Btn>
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    <Btn variant="outline" className="w-full justify-start" onClick={openAdvancePayment} data-testid="record-advance-payment">
+                      <Plus size={15} className="text-emerald-700" /> <span className="text-emerald-700">ADD ADVANCE PAYMENT</span>
+                    </Btn>
+                    <Btn variant="outline" className="w-full justify-start" onClick={() => setEditingOtherBalance(true)} data-testid="edit-customer-balance">
+                      <Pencil size={15} className="text-blue-700" /> <span className="text-blue-700">ADD/EDIT CLIENT BALANCE</span>
+                    </Btn>
+                  </div>
+                )}
+              </Card>
+            </div>
+            {availableAdvancePayments.length > 0 && (
+              <Card className="space-y-3 p-4" data-testid="customer-advance-payments">
                 <div className="space-y-2">
                   {availableAdvancePayments.map((payment) => (
                     <div key={payment.id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border px-3 py-2 text-sm">
@@ -603,10 +706,10 @@ export default function Customers() {
                     </div>
                   ))}
                 </div>
-              ) : <p className="text-sm text-slate-400">No advance credit available.</p>}
-              {!profile.invoices.some((invoice) => !["draft", "void"].includes(invoice.status) && Number(invoice.outstanding) > 0)
-                && <p className="text-xs text-slate-500">The customer needs an issued invoice with an outstanding balance before credit can be applied.</p>}
-            </Card>
+                {!profile.invoices.some((invoice) => !["draft", "void"].includes(invoice.status) && Number(invoice.outstanding) > 0)
+                  && <p className="text-xs text-slate-500">The customer needs an issued invoice with an outstanding balance before credit can be applied.</p>}
+              </Card>
+            )}
             {otherBalancePayments.length > 0 && (
               <section>
                 <h4 className="mb-1.5 text-xs font-bold text-slate-700">Other Balance Payments</h4>
@@ -625,31 +728,53 @@ export default function Customers() {
               </section>
             )}
             <div>
-              <h4 className="font-bold text-slate-700 mb-2 text-sm">Invoice History</h4>
-              {profile.invoices.length === 0 ? <p className="text-sm text-slate-400">No invoices.</p> : (
-                <div className="space-y-1.5">{profile.invoices.map((i) => (
-                  <div key={i.id} className="flex items-center justify-between text-sm border border-border rounded-lg px-3 py-2 cursor-pointer hover:bg-slate-50" onClick={() => nav(`/invoices/${i.id}`)}>
-                    <span className="font-mono font-semibold">{i.number || "DRAFT"}{i.opening_balance && <span className="ml-2 rounded-full border border-violet-200 bg-violet-50 px-2 py-0.5 text-[10px] font-semibold text-violet-700 font-sans">Opening Balance</span>}</span>
-                    <span className="text-slate-500">{fmtDate(i.date)}</span>
-                    <span className="font-mono">{fmtMoney(i.total)}</span>
-                    <Badge cls={STATUS_META[i.status]?.cls}>{STATUS_META[i.status]?.label}</Badge>
-                  </div>))}</div>
+              <button
+                type="button"
+                className="mb-2 flex w-full items-center justify-between text-left"
+                aria-expanded={invoiceHistoryOpen}
+                onClick={() => setInvoiceHistoryOpen((open) => !open)}
+                data-testid="toggle-invoice-history"
+              >
+                <span className="text-sm font-bold text-slate-700">Invoice History</span>
+                <ChevronDown size={18} className={`text-slate-500 transition-transform ${invoiceHistoryOpen ? "rotate-180" : ""}`} />
+              </button>
+              {invoiceHistoryOpen && (
+                profile.invoices.length === 0 ? <p className="text-sm text-slate-400">No invoices.</p> : (
+                  <div className="space-y-1.5">{profile.invoices.map((i) => (
+                    <div key={i.id} className="flex items-center justify-between text-sm border border-border rounded-lg px-3 py-2 cursor-pointer hover:bg-slate-50" onClick={() => nav(`/invoices/${i.id}`)}>
+                      <span className="font-mono font-semibold">{i.number || "DRAFT"}{i.opening_balance && <span className="ml-2 rounded-full border border-violet-200 bg-violet-50 px-2 py-0.5 text-[10px] font-semibold text-violet-700 font-sans">Opening Balance</span>}</span>
+                      <span className="text-slate-500">{fmtDate(i.date)}</span>
+                      <span className="font-mono">{fmtMoney(i.total)}</span>
+                      <Badge cls={STATUS_META[i.status]?.cls}>{STATUS_META[i.status]?.label}</Badge>
+                    </div>))}</div>
+                )
               )}
             </div>
             <div>
-              <h4 className="font-bold text-slate-700 mb-2 text-sm">Payments</h4>
-              {profile.payments.length === 0 ? <p className="text-sm text-slate-400">No payments.</p> : (
-                <div className="space-y-1.5">{profile.payments.map((p) => (
-                  <div key={p.id} className="flex items-center justify-between text-sm border border-border rounded-lg px-3 py-2">
-                    <span>
-                      {fmtDate(p.date)} · {p.method}
-                      {p.advance_payment && <span className="ml-1 text-slate-500">· Advance payment</span>}
-                      {p.advance_allocation && <span className="ml-1 text-slate-500">· Applied to invoice {p.invoice_number || ""}</span>}
-                      {p.reversed && <span className="ml-2 font-semibold text-red-600">Reversed</span>}
-                      {p.archived && <span className="ml-2 font-semibold text-slate-500">Archived invoice</span>}
-                    </span>
-                    <span className={`font-mono font-semibold ${p.reversed ? "line-through text-slate-400" : "text-emerald-600"}`}>{fmtMoney(p.amount)}</span>
-                  </div>))}</div>
+              <button
+                type="button"
+                className="mb-2 flex w-full items-center justify-between text-left"
+                aria-expanded={paymentsOpen}
+                onClick={() => setPaymentsOpen((open) => !open)}
+                data-testid="toggle-customer-payments"
+              >
+                <span className="text-sm font-bold text-slate-700">Payments</span>
+                <ChevronDown size={18} className={`text-slate-500 transition-transform ${paymentsOpen ? "rotate-180" : ""}`} />
+              </button>
+              {paymentsOpen && (
+                profile.payments.length === 0 ? <p className="text-sm text-slate-400">No payments.</p> : (
+                  <div className="space-y-1.5">{profile.payments.map((p) => (
+                    <div key={p.id} className="flex items-center justify-between text-sm border border-border rounded-lg px-3 py-2">
+                      <span>
+                        {fmtDate(p.date)} · {p.method}
+                        {p.advance_payment && <span className="ml-1 text-slate-500">· Advance payment</span>}
+                        {p.advance_allocation && <span className="ml-1 text-slate-500">· Applied to invoice {p.invoice_number || ""}</span>}
+                        {p.reversed && <span className="ml-2 font-semibold text-red-600">Reversed</span>}
+                        {p.archived && <span className="ml-2 font-semibold text-slate-500">Archived invoice</span>}
+                      </span>
+                      <span className={`font-mono font-semibold ${p.reversed ? "line-through text-slate-400" : "text-emerald-600"}`}>{fmtMoney(p.amount)}</span>
+                    </div>))}</div>
+                )
               )}
             </div>
             <div className="flex justify-end"><Btn onClick={() => nav("/invoices/new")}><Plus size={16} /> New Invoice</Btn></div>

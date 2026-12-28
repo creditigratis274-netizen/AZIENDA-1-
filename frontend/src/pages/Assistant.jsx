@@ -1,8 +1,17 @@
 import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
-import { CalendarPlus, ClipboardList, Download, MessageSquare, Plus, Send, Trash2, X } from "lucide-react";
+import {
+  ClipboardList,
+  Download,
+  MessageSquare,
+  Plus,
+  ArrowUp,
+  Send,
+  Trash2,
+  X,
+} from "lucide-react";
 import { api, apiError } from "@/lib/api";
-import { Btn, Card, PageHeader, Textarea } from "@/components/common";
+import { Btn, Card, PageHeader, Select, Textarea } from "@/components/common";
 import { downloadOrderDraftThenSubmit } from "@/lib/orderSubmission.mjs";
 
 async function downloadAssistantOrderDraftPdf(draft) {
@@ -48,6 +57,33 @@ async function downloadAssistantOrderDraftPdf(draft) {
   pdf.save(`order-draft-${customerFileName}-${new Date().toISOString().slice(0, 10)}.pdf`);
 }
 
+function assistantMessageText(value, fallback = "Response received.") {
+  if (typeof value === "string") return value;
+  if (value == null) return fallback;
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return fallback;
+  }
+}
+
+function normalizeAssistantOrderDraft(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  return {
+    customer_id: typeof value.customer_id === "string" ? value.customer_id : null,
+    customer_name: typeof value.customer_name === "string" ? value.customer_name : "",
+    destination: typeof value.destination === "string" ? value.destination : "",
+    items: Array.isArray(value.items)
+      ? value.items.filter((item) => item && typeof item === "object").map((item) => ({
+        category: typeof item.category === "string" ? item.category : "",
+        size: typeof item.size === "string" ? item.size : "",
+        qty: typeof item.qty === "number" && Number.isFinite(item.qty) ? item.qty : null,
+        product_valid: item.product_valid === true,
+      }))
+      : [],
+  };
+}
+
 export default function Assistant() {
   const [sessions, setSessions] = useState([]);
   const [sessionsLoading, setSessionsLoading] = useState(true);
@@ -61,16 +97,24 @@ export default function Assistant() {
   const [orderDraft, setOrderDraft] = useState(null);
   const [orderMissing, setOrderMissing] = useState([]);
   const [orderSubmittingAction, setOrderSubmittingAction] = useState(null);
-  const [reminderMode, setReminderMode] = useState(false);
-  const [reminderDraft, setReminderDraft] = useState(null);
-  const [reminderDraftId, setReminderDraftId] = useState(null);
+  const messageInputRef = useRef(null);
   const endRef = useRef(null);
 
   const loadSessions = async () => {
     setSessionsLoading(true);
     setSessionsError("");
     try {
-      setSessions(await api.getUncached("/assistant/sessions"));
+      const response = await api.getUncached("/assistant/sessions");
+      if (!Array.isArray(response)) {
+        throw new Error("Il server ha restituito un elenco conversazioni non valido.");
+      }
+      setSessions(response
+        .filter((session) => session && typeof session === "object" && session.id != null)
+        .map((session) => ({
+          ...session,
+          id: String(session.id),
+          title: assistantMessageText(session.title, "Conversazione"),
+        })));
     } catch (error) {
       setSessionsError(apiError(error));
     } finally {
@@ -86,6 +130,13 @@ export default function Assistant() {
     endRef.current?.scrollIntoView({ behavior: busy ? "auto" : "smooth" });
   }, [messages, busy]);
 
+  useEffect(() => {
+    const textarea = messageInputRef.current;
+    if (!textarea) return;
+    textarea.style.height = "auto";
+    textarea.style.height = `${Math.max(36, Math.min(textarea.scrollHeight, 160))}px`;
+  }, [input]);
+
   const startNewChat = () => {
     setSessionId(null);
     setMessages([]);
@@ -94,9 +145,6 @@ export default function Assistant() {
     setOrderDraft(null);
     setOrderMissing([]);
     setOrderSubmittingAction(null);
-    setReminderMode(false);
-    setReminderDraft(null);
-    setReminderDraftId(null);
   };
 
   const startNewOrder = () => {
@@ -107,22 +155,6 @@ export default function Assistant() {
     setOrderDraft(null);
     setOrderMissing([]);
     setOrderSubmittingAction(null);
-    setReminderMode(false);
-    setReminderDraft(null);
-    setReminderDraftId(null);
-  };
-
-  const startNewReminder = () => {
-    setSessionId(null);
-    setMessages([]);
-    setInput("");
-    setOrderMode(false);
-    setOrderDraft(null);
-    setOrderMissing([]);
-    setOrderSubmittingAction(null);
-    setReminderMode(true);
-    setReminderDraft(null);
-    setReminderDraftId(null);
   };
 
   const openSession = async (id) => {
@@ -131,7 +163,10 @@ export default function Assistant() {
     try {
       const session = await api.getUncached(`/assistant/sessions/${id}`);
       setSessionId(id);
-      setMessages(session.messages || []);
+      setMessages((Array.isArray(session.messages) ? session.messages : []).map((message) => ({
+        ...message,
+        content: assistantMessageText(message?.content, ""),
+      })));
       setOrderMode(false);
       setOrderDraft(null);
       setOrderMissing([]);
@@ -139,7 +174,12 @@ export default function Assistant() {
       setReminderDraft(null);
       setReminderDraftId(null);
     } catch (error) {
-      toast.error(apiError(error));
+      const detail = apiError(error);
+      setMessages((current) => [
+        ...current,
+        { role: "assistant", content: `Error: ${detail}. Please try a new message.` },
+      ]);
+      toast.error(detail);
     } finally {
       setMessagesLoading(false);
     }
@@ -165,7 +205,7 @@ export default function Assistant() {
     setBusy(true);
     try {
       let result;
-      if (!reminderMode && !orderMode) {
+      if (!orderMode) {
         let streamedAnswer = "";
         let streamedSessionId = null;
         const streamingMessageId = `assistant-stream-${Date.now()}`;
@@ -198,36 +238,49 @@ export default function Assistant() {
           item.id === streamingMessageId ? { ...item, content: result.answer } : item
         )));
       } else {
-        result = reminderMode
-          ? await api.post("/assistant/reminder-draft", { message })
-          : await api.post("/assistant/order-draft", {
+        result = await api.postUncached("/assistant/order-draft", {
             message,
             session_id: sessionId,
             current_draft: orderDraft || {},
           });
       }
-      if (!reminderMode) setSessionId(result.session_id);
-      if (reminderMode || orderMode) {
-        setMessages((current) => [...current, { role: "assistant", content: result.answer }]);
+      if (!orderMode) setSessionId(result.session_id);
+      if (orderMode) {
+        setMessages((current) => [...current, {
+          role: "assistant",
+          content: assistantMessageText(result.answer),
+        }]);
       }
       if (orderMode) {
-        setOrderDraft(result.draft);
-        setOrderMissing(result.missing_fields || []);
+        const normalizedDraft = normalizeAssistantOrderDraft(result.draft);
+        if (!normalizedDraft) {
+          throw new Error("La skill ordine ha restituito dati non validi.");
+        }
+        setOrderDraft(normalizedDraft);
+        setOrderMissing(Array.isArray(result.missing_fields)
+          ? result.missing_fields.filter((field) => typeof field === "string")
+          : []);
       }
-      if (reminderMode) {
-        setReminderDraft(result.draft);
-        setReminderDraftId(result.draft_id);
-      }
-      if (!reminderMode && !orderMode) void loadSessions();
+      if (!orderMode) void loadSessions();
     } catch (error) {
-      toast.error(apiError(error));
+      const detail = apiError(error);
+      setMessages((current) => [
+        ...current,
+        {
+          role: "assistant",
+          content: orderMode
+            ? `Non sono riuscito ad aggiornare l’anteprima: ${detail}. Riprova a descrivere o correggere l’ordine.`
+            : `Error: ${detail}. Please try a new message.`,
+        },
+      ]);
+      toast.error(detail);
     } finally {
       setBusy(false);
     }
   };
 
   const submitOrder = async ({ downloadPdf = false } = {}) => {
-    if (!orderDraft || !sessionId || busy) return;
+    if (!orderDraft || busy) return;
     setBusy(true);
     setOrderSubmittingAction(downloadPdf ? "download-submit" : "create");
     let downloadError = null;
@@ -235,8 +288,10 @@ export default function Assistant() {
       const createOrderRequest = () => api.post("/assistant/orders", {
         session_id: sessionId,
         customer_id: orderDraft.customer_id,
+        customer_name: orderDraft.customer_name,
         destination: orderDraft.destination,
-        items: orderDraft.items.map(({ category, size, qty }) => ({ category, size, qty })),
+        items: (Array.isArray(orderDraft.items) ? orderDraft.items : [])
+          .map(({ category, size, qty }) => ({ category, size, qty })),
       });
       const result = downloadPdf
         ? await downloadOrderDraftThenSubmit(
@@ -245,13 +300,16 @@ export default function Assistant() {
           (error) => { downloadError = error; },
         )
         : await createOrderRequest();
-      setMessages((current) => [...current, { role: "assistant", content: result.answer }]);
+      setMessages((current) => [...current, {
+        role: "assistant",
+        content: assistantMessageText(result.answer),
+      }]);
       setOrderMode(false);
       setOrderDraft(null);
       setOrderMissing([]);
       if (downloadError) {
-        const detail = downloadError instanceof Error ? downloadError.message : "errore sconosciuto";
-        toast.error(`Ordine ${result.order.reference} creato, ma il PDF non è stato scaricato: ${detail}`);
+        const detail = downloadError instanceof Error ? downloadError.message : "unknown error";
+        toast.error(`Ordine ${result.order.reference} creato, ma non è stato possibile scaricare il PDF: ${detail}`);
       } else {
         toast.success(`Ordine ${result.order.reference} creato`);
       }
@@ -259,8 +317,8 @@ export default function Assistant() {
     } catch (error) {
       const createError = apiError(error);
       if (downloadError) {
-        const downloadDetail = downloadError instanceof Error ? downloadError.message : "errore sconosciuto";
-        toast.error(`Ordine non creato: ${createError}. Anche il download PDF è fallito: ${downloadDetail}`);
+        const downloadDetail = downloadError instanceof Error ? downloadError.message : "unknown error";
+        toast.error(`Ordine non creato: ${createError}. Anche il download del PDF non è riuscito: ${downloadDetail}`);
       } else {
         toast.error(createError);
       }
@@ -277,47 +335,28 @@ export default function Assistant() {
     toast("Bozza ordine annullata; nessun ordine creato");
   };
 
-  const submitReminder = async () => {
-    if (!reminderDraft || !reminderDraftId || busy) return;
-    setBusy(true);
-    try {
-      await api.post("/assistant/reminders", reminderDraft, {
-        headers: { "Idempotency-Key": reminderDraftId },
-      });
-      setMessages((current) => [
-        ...current,
-        {
-          role: "assistant",
-          content: `Promemoria salvato per Manus: ${reminderDraft.message} (${reminderDraft.target_date}).`,
-        },
-      ]);
-      setReminderDraft(null);
-      setReminderDraftId(null);
-      window.dispatchEvent(new Event("erp:manus-reminders-updated"));
-      toast.success("Promemoria salvato per Manus");
-    } catch (error) {
-      toast.error(apiError(error));
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const orderCanSubmit = Boolean(
-    orderDraft?.customer_id
-    && orderDraft.destination?.trim()
-    && orderDraft.items?.length
-    && orderDraft.items.every((item) => item.product_valid && item.category?.trim() && Number(item.qty) > 0),
+    typeof orderDraft?.customer_name === "string"
+    && orderDraft.customer_name.trim()
+    && typeof orderDraft?.destination === "string"
+    && orderDraft.destination.trim()
+    && Array.isArray(orderDraft.items)
+    && orderDraft.items.length
+    && orderDraft.items.every((item) => item
+      && item.product_valid
+      && typeof item.category === "string"
+      && item.category.trim()
+      && Number(item.qty) > 0),
   );
   const showOrderPreview = orderMode && Boolean(orderDraft);
-  const showReminderPreview = reminderMode && Boolean(reminderDraft);
-  const showDraftPreview = showOrderPreview || showReminderPreview;
+  const showDraftPreview = showOrderPreview;
 
   return (
     <div>
-      <PageHeader title="AI Chat" subtitle="Chat testuale, ordini e promemoria per Manus." />
+      <PageHeader title="AI Chat" subtitle="Chat testuale e ordini." />
       <div className={`grid min-h-[65vh] gap-4 ${showDraftPreview
         ? "lg:grid-cols-[220px_minmax(0,1.5fr)_minmax(280px,0.85fr)]"
-        : orderMode || reminderMode
+        : orderMode
           ? "lg:grid-cols-[220px_minmax(0,1fr)]"
         : "lg:grid-cols-[260px_minmax(0,1fr)]"}`}>
         <Card className="flex min-h-48 flex-col p-3">
@@ -326,9 +365,6 @@ export default function Assistant() {
           </Btn>
           <Btn type="button" variant="outline" className="mb-3 w-full" onClick={startNewOrder} data-testid="new-order-chat-btn">
             <ClipboardList size={16} /> Nuovo ordine
-          </Btn>
-          <Btn type="button" variant="outline" className="mb-3 w-full" onClick={startNewReminder} data-testid="new-reminder-chat-btn">
-            <CalendarPlus size={16} /> Nuovo promemoria Manus
           </Btn>
           <div className="flex-1 space-y-1 overflow-y-auto">
             {sessionsLoading && <p className="px-2 py-3 text-xs text-slate-400">Caricamento conversazioni…</p>}
@@ -357,7 +393,7 @@ export default function Assistant() {
                 }`}
               >
                 <MessageSquare size={14} className="shrink-0" />
-                <span className="min-w-0 flex-1 truncate">{session.title}</span>
+                <span className="min-w-0 flex-1 truncate">{assistantMessageText(session.title, "Conversazione")}</span>
                 <button
                   type="button"
                   aria-label="Elimina conversazione"
@@ -380,7 +416,21 @@ export default function Assistant() {
             <div className="space-y-3 text-sm">
               <div>
                 <p className="text-xs font-medium uppercase tracking-wide text-slate-400">Cliente</p>
-                <p className="mt-1 text-base font-semibold text-slate-800">{orderDraft?.customer_name || "Da indicare in chat"}</p>
+                <input
+                  value={orderDraft?.customer_name || ""}
+                  onChange={(event) => {
+                    const customerName = event.target.value;
+                    setOrderDraft((current) => current ? {
+                      ...current,
+                      customer_id: null,
+                      customer_name: customerName,
+                    } : current);
+                    setOrderMissing((current) => current.filter((field) => field !== "il nome del cliente"));
+                  }}
+                  placeholder="Nome cliente"
+                  className="mt-1 w-full rounded-lg border border-input px-3 py-2 text-base font-semibold text-slate-800 outline-none focus:border-primary"
+                  data-testid="assistant-order-customer"
+                />
               </div>
               <div>
                 <p className="text-xs font-medium uppercase tracking-wide text-slate-400">Prodotti e quantità</p>
@@ -427,7 +477,7 @@ export default function Assistant() {
                   value={orderDraft?.destination || ""}
                   onChange={(event) => {
                     setOrderDraft((current) => current ? { ...current, destination: event.target.value } : current);
-                    setOrderMissing((current) => current.filter((field) => field !== "la città o destinazione del cliente"));
+                    setOrderMissing((current) => current.filter((field) => field !== "la città o destinazione"));
                   }}
                   placeholder="Città o destinazione"
                   className="mt-1 w-full rounded-lg border border-input px-3 py-2 text-sm outline-none focus:border-primary"
@@ -448,7 +498,7 @@ export default function Assistant() {
                 disabled={busy}
                 data-testid="assistant-cancel-order-btn"
               >
-                <X size={15} /> Cancel
+                <X size={15} /> Annulla
               </Btn>
               <Btn
                 type="button"
@@ -456,7 +506,7 @@ export default function Assistant() {
                 disabled={!orderCanSubmit || busy}
                 data-testid="assistant-submit-order-btn"
               >
-                <Send size={15} /> {orderSubmittingAction === "create" ? "Creating..." : "Create Order"}
+                <Send size={15} /> {orderSubmittingAction === "create" ? "Creazione..." : "Crea ordine"}
               </Btn>
               <Btn
                 type="button"
@@ -467,77 +517,28 @@ export default function Assistant() {
                 data-testid="assistant-download-submit-order-btn"
               >
                 <Download size={15} />
-                {orderSubmittingAction === "download-submit" ? "Downloading and creating..." : "Download and Submit"}
+                {orderSubmittingAction === "download-submit" ? "Download e creazione..." : "Scarica PDF e crea ordine"}
               </Btn>
             </div>
           </Card>
         )}
 
-        {showReminderPreview && (
-          <Card className="order-3 flex min-h-48 flex-col p-4 lg:col-start-3" data-testid="assistant-reminder-preview">
-            <div className="mb-4 flex items-center gap-2">
-              <CalendarPlus size={18} className="text-primary" />
-              <h2 className="font-semibold text-slate-800">Anteprima promemoria Manus</h2>
-            </div>
-            <div className="space-y-3">
-              <label htmlFor="assistant-reminder-message" className="block text-xs font-medium uppercase tracking-wide text-slate-400">
-                Testo
-              </label>
-              <Textarea
-                id="assistant-reminder-message"
-                value={reminderDraft.message}
-                onChange={(event) => setReminderDraft((current) => current
-                  ? { ...current, message: event.target.value }
-                  : current)}
-                rows={4}
-                maxLength={2000}
-                data-testid="assistant-reminder-message"
-              />
-              <label htmlFor="assistant-reminder-date" className="block text-xs font-medium uppercase tracking-wide text-slate-400">
-                Data
-              </label>
-              <input
-                id="assistant-reminder-date"
-                type="date"
-                value={reminderDraft.target_date}
-                onChange={(event) => setReminderDraft((current) => current
-                  ? { ...current, target_date: event.target.value }
-                  : current)}
-                className="w-full rounded-lg border border-input px-3 py-2 text-sm outline-none focus:border-primary"
-                data-testid="assistant-reminder-date"
-              />
-              <p className="text-xs text-slate-500">Verrà salvato nell’ERP per Manus solo dopo la conferma.</p>
-            </div>
-            <Btn
-              type="button"
-              className="mt-4 w-full"
-              onClick={() => void submitReminder()}
-              disabled={!reminderDraft.message.trim() || !reminderDraft.target_date || busy}
-              data-testid="assistant-submit-reminder-btn"
-            >
-              <Send size={15} /> Conferma e salva per Manus
-            </Btn>
-          </Card>
-        )}
-
-        <Card className={`flex min-h-[65vh] min-w-0 flex-col overflow-hidden ${orderMode || reminderMode ? "order-2 lg:col-start-2" : ""}`}>
-          <div className="flex-1 space-y-4 overflow-y-auto p-4 sm:p-6" role="log" aria-live="polite">
+        <Card className={`flex h-[65vh] min-h-[28rem] min-w-0 flex-col overflow-hidden ${orderMode ? "order-2 lg:col-start-2" : ""}`}>
+          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4 sm:p-6" role="log" aria-live="polite">
             {messagesLoading && <p className="text-sm text-slate-500">Caricamento conversazione…</p>}
             {!messagesLoading && messages.length === 0 && (
               <div className="flex h-full min-h-64 flex-col items-center justify-center text-center">
                 {orderMode
                   ? <ClipboardList size={34} className="mb-3 text-slate-300" />
-                  : reminderMode
-                    ? <CalendarPlus size={34} className="mb-3 text-slate-300" />
-                    : <MessageSquare size={34} className="mb-3 text-slate-300" />}
+                  : <MessageSquare size={34} className="mb-3 text-slate-300" />}
                 <h2 className="font-semibold text-slate-700">
-                  {orderMode ? "Crea un ordine" : reminderMode ? "Crea un promemoria per Manus" : "Come posso aiutarti?"}
+                  {orderMode
+                    ? "Crea un ordine"
+                    : "Come posso aiutarti?"}
                 </h2>
                 <p className="mt-1 text-sm text-slate-500">
                   {orderMode
-                    ? "Scrivi cliente, prodotti e quantità. L’ordine verrà creato solo dopo la conferma."
-                    : reminderMode
-                      ? "Descrivi il promemoria; controllerai testo e data prima di salvarlo."
+                    ? "Descrivi l’ordine con parole tue: cliente, prodotti, quantità e destinazione. Puoi correggere i dettagli prima di confermare."
                     : "Scrivi una domanda per iniziare una conversazione."}
                 </p>
               </div>
@@ -549,39 +550,55 @@ export default function Assistant() {
                     ? "rounded-br-sm bg-primary text-white"
                     : "rounded-bl-sm border border-border bg-white text-slate-700"
                 }`}>
-                  {message.content}
+                  {assistantMessageText(message.content, "")}
                 </p>
               </div>
             ))}
-            {busy && <p className="text-sm text-slate-400" role="status">
-              {orderMode ? "Sto preparando la bozza dell’ordine…" : reminderMode ? "Sto preparando la bozza del promemoria…" : "Sto preparando la risposta…"}
-            </p>}
+            {busy && (
+              <div className="flex justify-start" role="status" aria-label="Preparing a response">
+                <div className="flex h-10 items-center gap-1 rounded-2xl rounded-bl-sm border border-border bg-white px-4 shadow-sm">
+                  <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-slate-400" />
+                  <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-slate-400 [animation-delay:120ms]" />
+                  <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-slate-400 [animation-delay:240ms]" />
+                </div>
+              </div>
+            )}
             <div ref={endRef} />
           </div>
-          <form onSubmit={sendMessage} className="flex items-end gap-3 border-t border-border p-3 sm:p-4">
-            <Textarea
-              aria-label="Messaggio"
-              placeholder={orderMode
-                ? "Es. Mario Rossi, 3 Simple 910x100… oppure cambia la quantità della riga 1 a 10"
-                : reminderMode
-                  ? "Es. Richiamare Mario Rossi il 15 dicembre 2026"
-                  : "Scrivi un messaggio…"}
-              rows={2}
-              className="resize-y"
-              value={input}
-              disabled={busy}
-              onChange={(event) => setInput(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" && !event.shiftKey) {
-                  event.preventDefault();
-                  event.currentTarget.form?.requestSubmit();
-                }
-              }}
-              data-testid="assistant-message-input"
-            />
-            <Btn type="submit" className="shrink-0" disabled={busy || !input.trim()} data-testid="assistant-send-btn">
-              <Send size={16} /> Invia
-            </Btn>
+          <form onSubmit={sendMessage} className="relative shrink-0 p-3 sm:p-4">
+            <div className="flex w-full min-w-0 items-end gap-2 rounded-[1.75rem] border border-border bg-white px-2 py-1.5 shadow-sm transition-colors focus-within:border-slate-400 focus-within:shadow-md sm:px-3">
+              <div className="min-w-0 flex-1">
+                <Textarea
+                  ref={messageInputRef}
+                  aria-label="Messaggio"
+                  placeholder={orderMode
+                    ? "Es. Per Mario Rossi: tre Simple 910x100, consegna a Milano. Puoi anche correggere una riga già inserita."
+                    : "Scrivi un messaggio..."}
+                  rows={1}
+                  className="block min-h-9 max-h-[160px] resize-none overflow-y-auto border-0 bg-transparent px-1 py-1.5 text-[15px] leading-6 shadow-none focus:border-0 focus:ring-0"
+                  value={input}
+                  disabled={busy}
+                  onChange={(event) => setInput(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" && !event.shiftKey) {
+                      event.preventDefault();
+                      event.currentTarget.form?.requestSubmit();
+                    }
+                  }}
+                  data-testid="assistant-message-input"
+                />
+              </div>
+              <button
+                type="submit"
+                aria-label="Invia messaggio"
+                title="Invia messaggio"
+                disabled={busy || !input.trim()}
+                className="mb-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-slate-900 text-white transition-colors hover:bg-slate-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-700 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-500"
+                data-testid="assistant-send-btn"
+              >
+                <ArrowUp size={19} strokeWidth={2.5} />
+              </button>
+            </div>
           </form>
         </Card>
       </div>

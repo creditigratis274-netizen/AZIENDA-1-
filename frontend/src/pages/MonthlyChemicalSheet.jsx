@@ -113,6 +113,9 @@ export default function MonthlyChemicalSheet() {
   const [loadError, setLoadError] = useState("");
   const [section, setSection] = useState("production");
   const [selectedProductionWeek, setSelectedProductionWeek] = useState(0);
+  const [pieceReport, setPieceReport] = useState(null);
+  const [pieceReportLoading, setPieceReportLoading] = useState(false);
+  const [pieceReportError, setPieceReportError] = useState("");
   const [grvs, setGrvs] = useState([]);
   const [grvLoading, setGrvLoading] = useState(false);
   const [grvError, setGrvError] = useState("");
@@ -136,6 +139,31 @@ export default function MonthlyChemicalSheet() {
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
   }, [month, apiPath]);
+
+  useEffect(() => {
+    if (isManufacturing) {
+      setPieceReport(null);
+      return undefined;
+    }
+    let active = true;
+    const [year, monthNumber] = month.split("-").map(Number);
+    const lastDay = new Date(year, monthNumber, 0).getDate();
+    setPieceReportLoading(true);
+    setPieceReportError("");
+    api.getUncached("/production/pieces", {
+      start_date: `${month}-01`,
+      end_date: `${month}-${String(lastDay).padStart(2, "0")}`,
+    })
+      .then((report) => { if (active) setPieceReport(report); })
+      .catch((error) => {
+        if (!active) return;
+        setPieceReport(null);
+        setPieceReportError(apiError(error));
+        toast.error(`Could not load finished-piece production: ${apiError(error)}`);
+      })
+      .finally(() => { if (active) setPieceReportLoading(false); });
+    return () => { active = false; };
+  }, [month, isManufacturing, companyId]);
 
   useEffect(() => {
     let active = true;
@@ -194,6 +222,14 @@ export default function MonthlyChemicalSheet() {
   );
   const weekIndex = Math.min(selectedProductionWeek, sheet.weeks.length - 1);
   const selectedWeekDays = sheet.production_days.filter((day) => day.week_index === weekIndex);
+  const pieceRowsByDate = new Map((pieceReport?.rows || []).map((row) => [row.date, row]));
+  const selectedWeekPieceTotals = selectedWeekDays.reduce((totalsForWeek, day) => {
+    const pieces = pieceRowsByDate.get(day.date) || {};
+    totalsForWeek.stock_received += Number(pieces.stock_received || 0);
+    totalsForWeek.pcs_out += Number(pieces.pcs_out || 0);
+    totalsForWeek.total_production += Number(pieces.total_production || 0);
+    return totalsForWeek;
+  }, { stock_received: 0, pcs_out: 0, total_production: 0 });
   const selectedLegacyWeek = sheet.weeks[weekIndex];
   const selectedWeekHasDailyEntries = selectedWeekDays.some((day) =>
     MONTHLY_SHEET_BLOCKS.some(({ key }) =>
@@ -301,8 +337,12 @@ export default function MonthlyChemicalSheet() {
   };
 
   const exportPdf = async () => {
+    if (!isManufacturing && !pieceReport) {
+      toast.error("Finished-piece production must load before creating the monthly PDF.");
+      return;
+    }
     try {
-      await downloadMonthlyChemicalSheetPdf(sheet, totals);
+      await downloadMonthlyChemicalSheetPdf(sheet, totals, isManufacturing ? undefined : pieceReport);
     } catch (error) {
       toast.error(`Could not create monthly sheet PDF: ${apiError(error)}`);
     }
@@ -334,7 +374,9 @@ export default function MonthlyChemicalSheet() {
           <Input label="Month" type="month" value={month} onChange={(event) => setMonth(event.target.value)}
             className="min-w-[170px] border-slate-400 bg-white font-semibold text-slate-900"
             data-testid="monthly-sheet-month" />
-          <Btn variant="outline" onClick={exportPdf} disabled={loading || !!loadError} data-testid="monthly-sheet-pdf">
+          <Btn variant="outline" onClick={exportPdf}
+            disabled={loading || !!loadError || (!isManufacturing && (pieceReportLoading || !!pieceReportError || !pieceReport))}
+            data-testid="monthly-sheet-pdf">
             <Download size={16} /> Download PDF
           </Btn>
           <Btn variant="danger" onClick={resetMonth} disabled={loading || saving || !canEdit || !!loadError} data-testid="monthly-sheet-reset">
@@ -668,6 +710,62 @@ export default function MonthlyChemicalSheet() {
           </table>
         </div>
       </Card>
+
+      {!isManufacturing && <Card className="overflow-hidden" hidden={section !== "production"} data-testid="monthly-finished-piece-production">
+        <h2 className="bg-[#171812] px-4 py-3 text-sm font-bold uppercase text-white">
+          Finished-piece production · separate from blocks and stock balance
+        </h2>
+        <p className="border-b border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-900">
+          Total production PCS = Stock Received + PCS OUT. PCS OUT is reported by production date and does not change warehouse stock or block/chemical totals.
+        </p>
+        {pieceReportError ? (
+          <p className="p-4 text-sm text-red-700" role="alert">Could not load finished-piece production: {pieceReportError}</p>
+        ) : pieceReportLoading ? (
+          <p className="p-4 text-sm text-slate-500">Loading finished-piece production…</p>
+        ) : (
+          <>
+            <div className="grid gap-3 p-4 sm:grid-cols-3">
+              <div className="rounded-lg border border-slate-200 p-3">
+                <p className="text-xs font-semibold uppercase text-slate-500">Monthly Stock Received</p>
+                <p className="mt-1 text-lg font-bold tabular-nums">{displayQty(pieceReport?.totals?.stock_received || 0)} PCS</p>
+              </div>
+              <div className="rounded-lg border border-slate-200 p-3">
+                <p className="text-xs font-semibold uppercase text-slate-500">Monthly PCS OUT</p>
+                <p className="mt-1 text-lg font-bold tabular-nums">{displayQty(pieceReport?.totals?.pcs_out || 0)} PCS</p>
+              </div>
+              <div className="rounded-lg border border-slate-200 p-3">
+                <p className="text-xs font-semibold uppercase text-slate-500">Monthly Total Production</p>
+                <p className="mt-1 text-lg font-bold tabular-nums">{displayQty(pieceReport?.totals?.total_production || 0)} PCS</p>
+              </div>
+            </div>
+            <div className="overflow-x-auto px-4 pb-4">
+              <table className="w-full min-w-[600px] border-collapse text-sm">
+                <thead><tr>
+                  <th className="border bg-[#f7ead1] p-2 text-left">Production date</th>
+                  <th className="border bg-[#f7ead1] p-2 text-right">Stock Received (PCS)</th>
+                  <th className="border bg-[#f7ead1] p-2 text-right">PCS OUT</th>
+                  <th className="border bg-[#f7ead1] p-2 text-right">Total Production (PCS)</th>
+                </tr></thead>
+                <tbody>{selectedWeekDays.map((day) => {
+                  const pieces = pieceRowsByDate.get(day.date) || {};
+                  return <tr key={day.date} data-testid={`monthly-piece-production-${day.date}`}>
+                    <th className="border bg-slate-50 p-2 text-left">{day.date}</th>
+                    <td className="border p-2 text-right tabular-nums">{displayQty(pieces.stock_received || 0)}</td>
+                    <td className="border p-2 text-right tabular-nums">{displayQty(pieces.pcs_out || 0)}</td>
+                    <td className="border p-2 text-right font-semibold tabular-nums">{displayQty(pieces.total_production || 0)}</td>
+                  </tr>;
+                })}</tbody>
+                <tfoot><tr className="bg-[#f8ecd5] font-bold">
+                  <th className="border p-2 text-left">WEEK {weekIndex + 1} TOTAL</th>
+                  <td className="border p-2 text-right">{displayQty(selectedWeekPieceTotals.stock_received)}</td>
+                  <td className="border p-2 text-right">{displayQty(selectedWeekPieceTotals.pcs_out)}</td>
+                  <td className="border p-2 text-right">{displayQty(selectedWeekPieceTotals.total_production)}</td>
+                </tr></tfoot>
+              </table>
+            </div>
+          </>
+        )}
+      </Card>}
 
       <Card className="overflow-hidden" hidden={section !== "production"}>
         <div className="bg-[#171812] px-4 py-3 text-sm font-bold uppercase text-white">3. {companyLabel} chemical formula (kg per block)</div>

@@ -4,7 +4,7 @@ import {
   Activity, ArrowLeft, ArrowUpRight, BadgeDollarSign, Bell, BellRing, BookOpen, Building2,
   CalendarDays, Check, CheckCircle2, Circle, ClipboardList, Clock3, Copy, ExternalLink, Files,
   Factory, FilePlus2, Gauge, LayoutDashboard, Lightbulb, Package, Plus, RefreshCw,
-  Search, Settings2, Sparkles, Target, Trash2, Users, X,
+  Search, Settings2, Sparkles, Target, Trash2, Users, X, ChartNoAxesCombined,
 } from "lucide-react";
 import { toast } from "sonner";
 import { useAuth } from "@/context/AuthContext";
@@ -27,7 +27,8 @@ import SalesProfit from "@/pages/SalesProfit";
 import Projects from "@/pages/Projects";
 const Calendar = lazy(() => import("@/pages/Calendar"));
 const DocumentVault = lazy(() => import("@/pages/DocumentVault"));
-const NEXUS_TABS = new Set(["overview", "sales-profit", "business", "projects", "ai", "personal", "calendar", "documents"]);
+const FinancialIntelligence = lazy(() => import("@/pages/FinancialIntelligence"));
+const NEXUS_TABS = new Set(["financial-intelligence"]);
 
 const PERIODS = [
   ["today", "Today"],
@@ -295,7 +296,7 @@ export default function Nexus() {
   const [dashboardProjectsError, setDashboardProjectsError] = useState("");
   const [activeTab, setActiveTab] = useState(() => {
     const requestedTab = new URLSearchParams(window.location.search).get("tab");
-    return NEXUS_TABS.has(requestedTab) ? requestedTab : "overview";
+    return NEXUS_TABS.has(requestedTab) ? requestedTab : "financial-intelligence";
   });
   const [query, setQuery] = useState("");
   const [clock, setClock] = useState(() => new Date());
@@ -331,13 +332,13 @@ export default function Nexus() {
   const lastRefreshAt = useRef(0);
 
   const goToTab = useCallback((tab) => {
-    const nextTab = NEXUS_TABS.has(tab) ? tab : "overview";
+    const nextTab = NEXUS_TABS.has(tab) ? tab : "financial-intelligence";
     setActiveTab(nextTab);
-    setSearchParams(nextTab === "overview" ? {} : { tab: nextTab }, { replace: true });
+    setSearchParams({ tab: nextTab }, { replace: true });
   }, [setSearchParams]);
   useEffect(() => {
     const requestedTab = searchParams.get("tab");
-    const nextTab = NEXUS_TABS.has(requestedTab) ? requestedTab : "overview";
+    const nextTab = NEXUS_TABS.has(requestedTab) ? requestedTab : "financial-intelligence";
     setActiveTab((current) => current === nextTab ? current : nextTab);
   }, [searchParams]);
 
@@ -478,7 +479,13 @@ export default function Nexus() {
             : decorate("Low stock alerts", Array.isArray(dashboard.low_stock) ? dashboard.low_stock.length : null, "Items requiring attention", undefined, updatedAt, "", { warning: Boolean(dashboard.low_stock?.length) }),
           production: productionResult.error
             ? decorate("Production this month", null, "Reported production blocks", undefined, null, apiError(productionResult.error))
-            : decorate("Production this month", Number(productionResult.value.month?.total_blocks ?? 0).toLocaleString(), "Reported production blocks", undefined, updatedAt),
+            : decorate(
+              "Production this month",
+              Number(productionResult.value.month?.total_blocks ?? 0).toLocaleString(),
+              `Reported blocks · ${Number(productionResult.value.pieces?.month?.total_production || 0).toLocaleString()} finished PCS (${Number(productionResult.value.pieces?.month?.stock_received || 0).toLocaleString()} Stock Received + ${Number(productionResult.value.pieces?.month?.pcs_out || 0).toLocaleString()} PCS OUT)`,
+              undefined,
+              updatedAt,
+            ),
           grvs: grvResult.error
             ? decorate("Goods received", null, PERIODS.find(([id]) => id === period)?.[1], undefined, null, apiError(grvResult.error))
             : decorate("Goods received", grvResult.value.total_grvs ?? null, PERIODS.find(([id]) => id === period)?.[1], undefined, updatedAt),
@@ -540,7 +547,14 @@ export default function Nexus() {
             next.lowStock = decorate("Low stock alerts", lowStock, "Items requiring attention", undefined, updatedAt, "", { warning: lowStock > 0 });
           } else if (key === "production") {
             const month = resultData.month || {};
-            next.production = decorate("Production this month", Number(month.total_blocks ?? month.blocks ?? 0).toLocaleString(), "Reported production blocks", undefined, updatedAt);
+            const pieces = resultData.pieces?.month || {};
+            next.production = decorate(
+              "Production this month",
+              Number(month.total_blocks ?? month.blocks ?? 0).toLocaleString(),
+              `Reported blocks · ${Number(pieces.total_production || 0).toLocaleString()} finished PCS (${Number(pieces.stock_received || 0).toLocaleString()} Stock Received + ${Number(pieces.pcs_out || 0).toLocaleString()} PCS OUT)`,
+              undefined,
+              updatedAt,
+            );
           } else if (key === "grvs") {
             next.grvs = decorate("Goods received", resultData.total_grvs ?? 0, PERIODS.find(([id]) => id === period)?.[1], undefined, updatedAt);
           }
@@ -1300,6 +1314,7 @@ export default function Nexus() {
     ["overview", "Dashboard", LayoutDashboard],
     ["documents", "Doc", Files],
     ["sales-profit", "Sales & Profit", BadgeDollarSign],
+    ["financial-intelligence", "Financial Intelligence", ChartNoAxesCombined],
     ["business", "Business intelligence", Activity],
     ["projects", "Projects", Circle],
     ["ai", "AI Hub", Sparkles],
@@ -1336,8 +1351,8 @@ export default function Nexus() {
   };
 
   return (
-    <main className="nexus-page">
-      <div className="nexus-layout">
+    <main className={`nexus-page ${activeTab === "financial-intelligence" ? "is-financial-intelligence" : ""}`}>
+      <div className={`nexus-layout ${activeTab === "financial-intelligence" ? "is-financial-intelligence" : ""}`}>
         <aside className="nexus-sidebar">
           <button type="button" className="nexus-brand" onClick={() => goToTab("overview")} aria-label="NEXUS Command Center home">
             <span className="nexus-brand-mark"><Sparkles size={23} /></span>
@@ -1443,7 +1458,17 @@ export default function Nexus() {
           {activeTab === "projects" && <section className="nexus-tab-content"><Projects /></section>}
           {activeTab === "ai" && <section className="nexus-tab-content">{renderAIHub()}</section>}
           {activeTab === "business" && <section className="nexus-tab-content">{renderBusiness()}</section>}
-          {activeTab === "sales-profit" && <section className="nexus-tab-content">{<SalesProfit />}</section>}
+          {activeTab === "sales-profit" && <section className="nexus-tab-content"><SalesProfit /></section>}
+          {activeTab === "financial-intelligence" && (
+            <Suspense fallback={<div className="nexus-calendar-status">Loading Financial Intelligence…</div>}>
+              <FinancialIntelligence
+                companyId={companyId}
+                companyProfiles={authorizedProfiles}
+                onCompanyChange={changeCompany}
+                switchingCompany={switchingCompany}
+              />
+            </Suspense>
+          )}
 
           <footer className="nexus-footer">
             <span><i /> ERP connected <b>·</b> {companyProfileName(companyId)}</span>

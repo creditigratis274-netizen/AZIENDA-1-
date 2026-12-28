@@ -316,8 +316,11 @@ export default function Orders() {
   const [batchPrintOpen, setBatchPrintOpen] = useState(false);
   const [batchPrintOrders, setBatchPrintOrders] = useState([]);
   const [batchPrintLoading, setBatchPrintLoading] = useState(false);
+  const [bulkDeletingOrders, setBulkDeletingOrders] = useState(false);
   const batchPrintRefs = useRef(new Map());
   const detailRequest = useRef(0);
+  const canPermanentlyDeleteOrders = !user?.is_worker
+    && (user?.is_owner || user?.is_company_owner || user?.role === "owner" || user?._active_role === "owner");
   const products = useMemo(() => {
     const byName = new Map();
     stock.forEach(({ product }) => {
@@ -432,6 +435,42 @@ export default function Orders() {
       }
       return next;
     });
+  };
+
+  const permanentlyDeleteSelectedOrders = async () => {
+    if (!canPermanentlyDeleteOrders || !printSelectedOrderList.length || bulkDeletingOrders) return;
+    const references = printSelectedOrderList.map((order) => order.reference).join(", ");
+    if (!window.confirm(
+      `PERMANENTLY delete ${printSelectedOrderList.length} selected order(s): ${references}? This cannot be undone.`,
+    )) return;
+
+    setBulkDeletingOrders(true);
+    const deletedIds = [];
+    const failures = [];
+    try {
+      for (const order of printSelectedOrderList) {
+        try {
+          await api.del(`/orders/${order.id}?permanent=true`);
+          deletedIds.push(order.id);
+        } catch (error) {
+          failures.push(`${order.reference}: ${apiError(error)}`);
+        }
+      }
+
+      if (deletedIds.length) {
+        const deletedIdSet = new Set(deletedIds);
+        setPrintSelectedOrders((current) => Object.fromEntries(
+          Object.entries(current).filter(([id]) => !deletedIdSet.has(id)),
+        ));
+        load();
+        toast.success(`${deletedIds.length} order(s) permanently deleted`);
+      }
+      if (failures.length) {
+        toast.error(`Could not delete ${failures.length} order(s): ${failures.slice(0, 3).join("; ")}`);
+      }
+    } finally {
+      setBulkDeletingOrders(false);
+    }
   };
 
   const prepareBatchOrderPrint = async () => {
@@ -665,20 +704,29 @@ export default function Orders() {
             className="h-5 w-5 accent-primary"
             checked={shown.length > 0 && shown.every((order) => !!printSelectedOrders[order.id])}
             onChange={(event) => toggleVisiblePrintSelection(event.target.checked)}
-            disabled={!shown.length || loading}
-            aria-label="Select all visible orders for printing"
+            disabled={!shown.length || loading || bulkDeletingOrders}
+            aria-label="Select all visible orders"
             data-testid="select-visible-orders-for-print"
           />
-          Select all visible orders for printing
+          Select all visible orders
         </label>
       </Card>
       {printSelectedOrderList.length > 0 && <Card className="flex flex-wrap items-center justify-between gap-3 border-blue-200 bg-blue-50 p-3">
-        <span className="text-sm font-semibold text-blue-900">{printSelectedOrderList.length} order(s) selected for printing</span>
+        <span className="text-sm font-semibold text-blue-900">{printSelectedOrderList.length} order(s) selected</span>
         <div className="flex gap-2">
           <Btn variant="outline" onClick={() => setPrintSelectedOrders({})} data-testid="clear-print-order-selection">Clear</Btn>
           <Btn onClick={prepareBatchOrderPrint} disabled={batchPrintLoading} data-testid="print-selected-orders">
             <Printer size={15} /> {batchPrintLoading ? "Preparing..." : "Print Selected"}
           </Btn>
+          {canPermanentlyDeleteOrders && <Btn
+            variant="outline"
+            className="border-red-300 text-red-700 hover:bg-red-50"
+            onClick={() => void permanentlyDeleteSelectedOrders()}
+            disabled={bulkDeletingOrders}
+            data-testid="delete-selected-orders"
+          >
+            <Trash2 size={15} /> {bulkDeletingOrders ? "Deleting..." : "Delete Selected"}
+          </Btn>}
         </div>
       </Card>}
       <Card className="p-4">
@@ -702,10 +750,11 @@ export default function Orders() {
                           className="h-5 w-5 accent-primary"
                           checked={!!printSelectedOrders[o.id]}
                           onChange={(event) => togglePrintOrderSelection(o, event.target.checked)}
+                          disabled={bulkDeletingOrders}
                           data-testid={`select-order-print-${o.id}`}
-                          aria-label={`Select ${o.reference} for printing`}
+                          aria-label={`Select order ${o.reference}`}
                         />
-                        Print delivery note
+                        Select order
                       </label>
                       <p className="break-all font-mono text-sm font-bold text-slate-800">{o.reference}</p>
                       {o.invoice_number && <p className="mt-0.5 text-xs text-slate-500">Invoice {o.invoice_number}</p>}
@@ -754,12 +803,12 @@ export default function Orders() {
             <div className="hidden overflow-x-auto sm:block">
             <table className="w-full text-sm min-w-[960px]">
               <thead><tr className="text-left text-xs text-slate-400 bg-slate-50 border-b border-border">
-                <th className="w-10 px-3 py-3"><input type="checkbox" className="h-5 w-5 accent-primary" checked={shown.length > 0 && shown.every((order) => !!printSelectedOrders[order.id])} onChange={(event) => toggleVisiblePrintSelection(event.target.checked)} disabled={!shown.length || loading} aria-label="Select all visible orders for printing" data-testid="select-visible-orders-for-print-table" /></th>
+                <th className="w-10 px-3 py-3"><input type="checkbox" className="h-5 w-5 accent-primary" checked={shown.length > 0 && shown.every((order) => !!printSelectedOrders[order.id])} onChange={(event) => toggleVisiblePrintSelection(event.target.checked)} disabled={!shown.length || loading || bulkDeletingOrders} aria-label="Select all visible orders" data-testid="select-visible-orders-for-print-table" /></th>
                 <th className="px-4 py-3 font-semibold">Ref</th><th className="px-4 font-semibold">Customer</th><th className="px-4 font-semibold">City</th><th className="px-4 font-semibold">Products</th><th className="px-4 font-semibold">Priority</th><th className="px-4 font-semibold">Status</th><th className="px-4 font-semibold">Ship Date</th><th className="px-4 font-semibold">Vehicle</th><th className="px-4 font-semibold text-right">Actions</th>
               </tr></thead>
               <tbody>{shown.map((o) => (
                 <tr key={o.id} className="border-b border-border/60 hover:bg-slate-50 align-top" data-testid={`order-row-${o.id}`}>
-                  <td className="px-3 py-3"><input type="checkbox" className="h-5 w-5 accent-primary" checked={!!printSelectedOrders[o.id]} onChange={(event) => togglePrintOrderSelection(o, event.target.checked)} aria-label={`Select ${o.reference} for printing`} data-testid={`select-order-print-table-${o.id}`} /></td>
+                  <td className="px-3 py-3"><input type="checkbox" className="h-5 w-5 accent-primary" checked={!!printSelectedOrders[o.id]} onChange={(event) => togglePrintOrderSelection(o, event.target.checked)} disabled={bulkDeletingOrders} aria-label={`Select order ${o.reference}`} data-testid={`select-order-print-table-${o.id}`} /></td>
                   <td className="px-4 py-3 font-mono font-semibold text-slate-800 whitespace-nowrap">{o.reference}{o.invoice_number && <span className="block font-sans text-[10px] font-medium text-slate-400">Invoice {o.invoice_number}</span>}</td>
                   <td className="px-4 py-3 font-semibold text-slate-700">{o.customer_name || "-"}</td>
                   <td className="px-4 py-3 text-slate-500">{o.destination}</td>

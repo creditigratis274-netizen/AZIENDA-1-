@@ -8,6 +8,7 @@ import {
 
 test("dashboard financial values distinguish verified zero from incomplete data", () => {
   assert.equal(formatDashboardAmount(0, "available"), "R 0.00");
+  assert.equal(formatDashboardAmount(12.5, "partial"), "R 12.50");
   assert.equal(formatDashboardAmount(null, "incomplete"), "Incomplete");
   assert.equal(formatDashboardAmount(null, "available"), "Unavailable");
   assert.equal(formatDashboardAmount(25, "restricted"), "Unavailable");
@@ -24,6 +25,10 @@ test("dashboard comparisons are unavailable unless both periods are complete", (
   );
   assert.equal(
     compareDashboardAmounts(500, null, "available", "incomplete"),
+    "Comparison unavailable",
+  );
+  assert.equal(
+    compareDashboardAmounts(500, 300, "partial", "available"),
     "Comparison unavailable",
   );
 });

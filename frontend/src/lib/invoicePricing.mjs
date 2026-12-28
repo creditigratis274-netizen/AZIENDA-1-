@@ -59,22 +59,6 @@ export const sameInvoicePriceCategory = (left, right, unifiedPriceList) => {
   return Boolean(leftKey) && leftKey === invoicePriceCategoryKey(right, unifiedPriceList);
 };
 
-export const matchAssistantInvoiceCategory = (categories, requested, unifiedPriceList) => {
-  const normalize = (category) => canonicalInvoiceCategory(category)
-    .toLocaleLowerCase("it-IT")
-    .normalize("NFD")
-    .replace(/\p{Diacritic}/gu, "")
-    .replace(/[^\p{L}\p{N}]+/gu, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-  const requestedKey = normalize(requested);
-  if (!requestedKey) return null;
-  return categories.find((candidate) =>
-    normalize(candidate) === requestedKey
-    || sameInvoicePriceCategory(candidate, requested, unifiedPriceList)
-  ) || null;
-};
-
 export const canonicalInvoiceSize = (size) => {
   const value = String(size || "").trim();
   if (!/^\d+(?:\.\d+)?(?:\s*[x×]\s*\d+(?:\.\d+)?){1,2}$/i.test(value)) return value;

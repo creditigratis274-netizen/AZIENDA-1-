@@ -1,13 +1,12 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { toast } from "sonner";
-import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import { api, apiError } from "@/lib/api";
-import { fmtDateTime, fmtMoney } from "@/lib/format";
+import { fmtDateTime, fmtMoney, today } from "@/lib/format";
 import { companyProfileName, usesPriceZones, usesUnifiedPriceList } from "@/lib/company";
 import { useAuth } from "@/context/AuthContext";
-import { Card, Btn, Input, Select, Badge, Modal, PageHeader, Empty } from "@/components/common";
-import { Boxes, Plus, ArrowUpDown, History, Undo2, Trash2, Search, X, ChevronDown, ChevronUp, Download, Pencil } from "lucide-react";
+import { Card, Btn, Input, Select, Badge, Modal, Empty } from "@/components/common";
+import { Boxes, Plus, ArrowUpDown, History, Undo2, Trash2, Search, X, ChevronDown, Download, Pencil } from "lucide-react";
 import { listViewState, loadListRequest } from "@/lib/listRequest.mjs";
 import { PRODUCT_RANGE_SECTIONS, REPORT_PRODUCT_NAMES, normalizeReportValue } from "@/lib/stockRangeReport.mjs";
 import { drawStockRangeReportPdf } from "@/lib/stockRangeReportPdf.mjs";
@@ -30,13 +29,13 @@ const STOCK_CATEGORY = {
 };
 export default function Stock() {
   const { user } = useAuth();
+  const selectedCompanyId = user?._active_company_id || user?.company_id;
   const canViewStockCosts = user?.is_owner || user?.is_company_owner || user?.role === "owner";
   const canEditSellingPrices = user?.is_primary_owner && user?.is_owner && !user?.is_worker;
-  const isSuperIqFoam = user?.company_id === "superiqfoam";
-  const isImraanPlastics = user?.company_id === "imraan-plastics";
-  const reduceMotion = useReducedMotion();
-  const unifiedPriceList = usesUnifiedPriceList(user?.company_id);
-  const priceZonesEnabled = usesPriceZones(user?.company_id);
+  const isSuperIqFoam = selectedCompanyId === "superiqfoam";
+  const isImraanPlastics = selectedCompanyId === "imraan-plastics";
+  const unifiedPriceList = usesUnifiedPriceList(selectedCompanyId);
+  const priceZonesEnabled = usesPriceZones(selectedCompanyId);
   const [list, setList] = useState(null);
   const [prices, setPrices] = useState([]);
   const [costDrafts, setCostDrafts] = useState({});
@@ -44,7 +43,6 @@ export default function Stock() {
   const [category, setCategory] = useState("");
   const [stockSearch, setStockSearch] = useState("");
   const [showStockSearch, setShowStockSearch] = useState(false);
-  const [showStockTotals, setShowStockTotals] = useState(true);
   const [movementRequest, setMovementRequest] = useState({ items: [], loading: true, error: "" });
   const [addModal, setAddModal] = useState(null);
   const [moveModal, setMoveModal] = useState(null);
@@ -55,9 +53,12 @@ export default function Stock() {
   const [dailyCountSheet, setDailyCountSheet] = useState(null);
   const [dailyCountCategory, setDailyCountCategory] = useState("");
   const [loadingDailyCount, setLoadingDailyCount] = useState(false);
+  const [pcsOutDraft, setPcsOutDraft] = useState({ production_date: today(), quantity: "" });
   const [pcsOutRecords, setPcsOutRecords] = useState([]);
-  const [pcsOutDraft, setPcsOutDraft] = useState({ product: "", size: "", quantity: "" });
+  const [pcsOutModalOpen, setPcsOutModalOpen] = useState(false);
   const [savingPcsOut, setSavingPcsOut] = useState(false);
+  const [loadingPcsOut, setLoadingPcsOut] = useState(false);
+  const [pcsOutLoadError, setPcsOutLoadError] = useState("");
   const [downloadingRangeReport, setDownloadingRangeReport] = useState(false);
   const [stockUpdatesMenu, setStockUpdatesMenu] = useState(null);
   const [reportsMenu, setReportsMenu] = useState(null);
@@ -65,7 +66,7 @@ export default function Stock() {
   const reportsTriggerRef = useRef(null);
   const stockUpdatesMenuRef = useRef(null);
   const reportsMenuRef = useRef(null);
-  const canManagePcsOut = isSuperIqFoam && user?.is_primary_owner && user?.is_owner;
+  const canManagePcsOut = user?.is_primary_owner && user?.is_owner;
 
   const loadMovements = () => loadListRequest({
     request: () => api.get("/stock/movements"),
@@ -107,11 +108,28 @@ export default function Stock() {
   };
 
   useEffect(() => {
-    if (!canManagePcsOut) return;
-    api.get("/stock/pcs-out")
-      .then(setPcsOutRecords)
-      .catch((error) => toast.error(`Could not load today's Pcs Out entries: ${apiError(error)}`));
-  }, [canManagePcsOut]);
+    if (!canManagePcsOut || !pcsOutModalOpen || !pcsOutDraft.production_date) return undefined;
+    let active = true;
+    setLoadingPcsOut(true);
+    setPcsOutLoadError("");
+    api.getUncached("/stock/pcs-out", { production_date: pcsOutDraft.production_date })
+      .then((record) => {
+        if (active) {
+          setPcsOutRecords(Array.isArray(record.records) ? record.records.filter((item) => item.record_type !== "daily_aggregate") : []);
+          setPcsOutDraft((current) => current.production_date === record.production_date
+            ? { ...current, quantity: record.quantity ? String(record.quantity) : "" }
+            : current);
+        }
+      })
+      .catch((error) => {
+        if (active) {
+          setPcsOutLoadError(apiError(error));
+          toast.error(`Could not load PCS OUT for the selected date: ${apiError(error)}`);
+        }
+      })
+      .finally(() => { if (active) setLoadingPcsOut(false); });
+    return () => { active = false; };
+  }, [canManagePcsOut, selectedCompanyId, pcsOutModalOpen, pcsOutDraft.production_date]);
 
   const run = async (fn, ok) => {
     if (busy) return; setBusy(true);
@@ -170,7 +188,7 @@ export default function Stock() {
         ...report,
         rows: report.rows.map((row) => ({
           ...row,
-          made_today_input: row.made_today == null ? "" : String(row.made_today),
+          made_today_input: row.compile_made_today == null ? "" : String(row.compile_made_today),
           physical_count: row.quantity == null ? "" : String(row.quantity),
         })),
       });
@@ -193,7 +211,6 @@ export default function Stock() {
         .map((row) => ({
           ...row,
           made_today_value: Number(row.made_today || 0),
-          pcs_out_value: Number(row.pcs_out || 0),
         }))
         .sort((first, second) => {
           const productDifference = String(first.product).localeCompare(String(second.product));
@@ -220,9 +237,11 @@ export default function Stock() {
         });
       };
       const madeRows = aggregateRows(rows, "made_today_value");
-      const pcsOutRows = aggregateRows(rows, "pcs_out_value");
       const madeTotal = madeRows.reduce((sum, row) => sum + row.made_today_value, 0);
-      const pcsOutTotal = pcsOutRows.reduce((sum, row) => sum + row.pcs_out_value, 0);
+      const pcsOutTotal = Number(report.activity.pcs_out || 0);
+      const pcsOutRows = pcsOutTotal > 0
+        ? [{ product: "PCS OUT", size: "—", pcs_out_value: pcsOutTotal }]
+        : [];
 
       const { jsPDF } = await import("jspdf");
       const pdf = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
@@ -313,7 +332,7 @@ export default function Stock() {
         }
       };
 
-      drawTable("1. PIECES MADE TO STOCK TODAY", madeRows, "made_today_value", madeTotal);
+      drawTable("1. STOCK RECEIVED TODAY", madeRows, "made_today_value", madeTotal);
       drawTable("2. PCS OUT TODAY", pcsOutRows, "pcs_out_value", pcsOutTotal);
       y += 3;
       pdf.setFillColor(254, 242, 242);
@@ -363,7 +382,7 @@ export default function Stock() {
         ...report,
         rows: report.rows.map((row) => ({
           ...row,
-          made_today_input: row.made_today == null ? "" : String(row.made_today),
+          made_today_input: row.compile_made_today == null ? "" : String(row.compile_made_today),
           physical_count: row.quantity == null ? "" : String(row.quantity),
         })),
       });
@@ -373,15 +392,6 @@ export default function Stock() {
       toast.error(`Could not reconcile today's stock: ${apiError(error)}`);
     }
     finally { setUpdatingRightStock(false); }
-  };
-
-  const getTotalsByCategory = () => {
-    const totals = {};
-    getCanonicalStock().forEach((s) => {
-      const key = normalizeStockLabel(canonicalStockProduct(s.product));
-      totals[key] = (totals[key] || 0) + Number(s.current || 0);
-    });
-    return totals;
   };
 
   const getTotalStock = () => getCanonicalStock().reduce((sum, s) => sum + Number(s.current || 0), 0);
@@ -404,17 +414,6 @@ export default function Stock() {
       const productDifference = String(first.product).localeCompare(String(second.product));
       return productDifference || compareStockSize(first.size, second.size);
     });
-
-  const getStockValueTotal = (zone) => {
-    let total = 0;
-    let unpriced = 0;
-    getCanonicalStock().forEach((stock) => {
-      const price = findSellingPrice(stock, zone);
-      if (price?.price != null && price.confirmed) total += Number(stock.current || 0) * Number(price.price);
-      else if (Number(stock.current || 0) !== 0) unpriced += 1;
-    });
-    return { total: fmtMoney(total), unpriced };
-  };
 
   const saveStock = async () => {
     if (!addModal.product.trim() || !addModal.size.trim()) return toast.error("Product and size are required");
@@ -521,24 +520,40 @@ export default function Stock() {
     }
   };
 
-  const savePcsOut = async () => {
-    const quantity = Number(pcsOutDraft.quantity);
-    if (!pcsOutDraft.product.trim() || !pcsOutDraft.size.trim()) {
-      return toast.error("Product and size are required");
+  const saveAutomaticPcsOut = async (record) => {
+    try {
+      await api.put(`/stock/pcs-out/${encodeURIComponent(record.id)}`, {
+        quantity: Number(record.quantity),
+        product: record.product || "",
+        size: record.size || "",
+        category: record.category || "",
+        stock_id: record.stock_id || null,
+      });
+      toast.success("Automatic PCS OUT updated");
+      setPcsOutRecords((current) => current.map((item) => item.id === record.id ? record : item));
+    } catch (error) {
+      toast.error(`Could not update PCS OUT: ${apiError(error)}`);
     }
+  };
+
+  const savePcsOut = async () => {
+    if (pcsOutLoadError) return toast.error("Reload PCS OUT for the selected date before saving.");
+    const quantity = Number(pcsOutDraft.quantity);
     if (!Number.isInteger(quantity) || quantity <= 0) {
       return toast.error("Enter a whole number of pieces greater than zero");
     }
     setSavingPcsOut(true);
     try {
       const record = await api.post("/stock/pcs-out", {
-        product: pcsOutDraft.product.trim(),
-        size: pcsOutDraft.size.trim(),
+        production_date: pcsOutDraft.production_date,
         quantity,
       });
-      setPcsOutRecords((current) => [record, ...current]);
-      setPcsOutDraft({ product: "", size: "", quantity: "" });
-      toast.success("Pcs Out saved and included in today's pieces-made report");
+      setPcsOutDraft((current) => ({
+        ...current,
+        quantity: String(record.quantity),
+      }));
+      setPcsOutModalOpen(false);
+      toast.success(`PCS OUT saved for ${record.production_date} production`);
     } catch (error) {
       toast.error(`Could not save Pcs Out: ${apiError(error)}`);
     } finally {
@@ -628,34 +643,69 @@ export default function Stock() {
   );
   const productIdsAction = <Btn variant="outline" onClick={() => setShowProductIds(true)} data-testid="product-identification-btn"><Boxes size={16} /> Product IDs</Btn>;
   const ledgerAction = <Btn variant="outline" onClick={() => { setShowHist(true); void loadMovements(); }} data-testid="stock-history-btn"><History size={16} /> Ledger</Btn>;
-  const addProductAction = <Btn onClick={() => setAddModal({ product: "", category: "", size: "", opening: 0, threshold: 5, selling_price: "", zone: 1 })} data-testid="add-stock-btn"><Plus size={16} /> Add Product</Btn>;
-
+  const addProductAction = <Btn className="h-11 w-full justify-start" onClick={() => setAddModal({ product: "", category: "", size: "", opening: 0, threshold: 5, selling_price: "", zone: 1 })} data-testid="add-stock-btn"><Plus size={16} /> Add Product</Btn>;
+  const lowStockCount = canonicalStock.filter((item) => Number(item.current || 0) < Number(item.threshold || 0)).length;
   return (
-    <div>
-      <PageHeader title="Finished Stock" subtitle="Calculated from the stock movement ledger" />
-
-      <div className="no-print relative z-40 mb-5 flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 pb-4" data-testid="stock-update-actions">
-        <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap">
-          {addProductAction}
-          {searchAction}
-          {productIdsAction}
-          {ledgerAction}
+    <div className="space-y-5">
+      <section className="relative isolate overflow-visible rounded-2xl bg-gradient-to-br from-slate-950 via-slate-900 to-emerald-950 p-5 text-white shadow-sm sm:p-7">
+        <div className="pointer-events-none absolute inset-0 -z-10 overflow-hidden rounded-2xl">
+          <div className="absolute -right-16 -top-28 h-72 w-72 rounded-full bg-emerald-400/10 blur-3xl" />
+          <div className="absolute -bottom-32 right-1/3 h-56 w-56 rounded-full bg-blue-400/10 blur-3xl" />
         </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          {isSuperIqFoam && user?.is_primary_owner && user?.is_owner && (
-            <>
-              <button
-                ref={stockUpdatesTriggerRef}
-                type="button"
-                onClick={(event) => openFixedMenu(event, setStockUpdatesMenu)}
-                className="inline-flex cursor-pointer list-none items-center gap-2 rounded-md border border-border bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 transition-colors hover:bg-secondary/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/20"
-                aria-expanded={!!stockUpdatesMenu}
-              >
-                <ArrowUpDown size={16} /> Stock updates <ChevronDown size={15} />
-              </button>
-              {stockUpdatesMenu && createPortal(
-              <div ref={stockUpdatesMenuRef} style={{ left: stockUpdatesMenu.left, top: stockUpdatesMenu.top, width: 256, zIndex: 1000 }} className="fixed flex flex-col gap-2 rounded-lg border border-border bg-white p-2 shadow-xl">
+        <div className="flex flex-col justify-between gap-6 md:flex-row md:items-center">
+          <div className="max-w-2xl">
+            <div className="mb-3 inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/5 px-3 py-1 text-[10px] font-bold uppercase tracking-[0.18em] text-emerald-100/80">
+              <Boxes size={13} /> Inventory overview
+            </div>
+            <h1 className="font-display text-3xl font-bold tracking-tight sm:text-4xl">Finished Stock</h1>
+            <p className="mt-2 max-w-xl text-sm leading-6 text-slate-300">
+              One clear view of finished products, quantities, pricing and stock activity.
+            </p>
+          </div>
+          <div className="no-print grid w-full grid-cols-1 gap-2 sm:grid-cols-2 md:w-[360px] md:flex-none" data-testid="stock-update-actions">
+            <div className="flex flex-col gap-2">
+              {addProductAction}
+              {isSuperIqFoam && user?.is_primary_owner && user?.is_owner && (
+                <button
+                  ref={stockUpdatesTriggerRef}
+                  type="button"
+                  onClick={(event) => openFixedMenu(event, setStockUpdatesMenu)}
+                  className="inline-flex h-11 w-full items-center justify-start gap-2 rounded-lg border border-white/20 bg-white/10 px-3.5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-white/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/50"
+                  aria-expanded={!!stockUpdatesMenu}
+                >
+                  <ArrowUpDown size={16} /> Stock updates <ChevronDown size={15} />
+                </button>
+              )}
+            </div>
+            <div className="flex flex-col gap-2">
+              {canManagePcsOut && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPcsOutDraft({ production_date: today(), quantity: "" });
+                    setPcsOutModalOpen(true);
+                  }}
+                  className="inline-flex h-11 w-full items-center justify-start gap-2 rounded-lg border border-emerald-300/30 bg-emerald-400/15 px-3.5 py-2.5 text-left text-sm font-semibold text-emerald-50 transition-colors hover:bg-emerald-400/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-200/60"
+                  aria-haspopup="dialog"
+                  data-testid="pcs-out-shortcut"
+                >
+                  <Boxes size={16} /> PCS OUT
+                </button>
+              )}
+              {isSuperIqFoam && (
+                <button
+                  ref={reportsTriggerRef}
+                  type="button"
+                  onClick={(event) => openFixedMenu(event, setReportsMenu)}
+                  className="inline-flex h-11 w-full items-center justify-start gap-2 rounded-lg border border-white/20 bg-white/10 px-3.5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-white/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/50"
+                  aria-expanded={!!reportsMenu}
+                >
+                  <Download size={16} /> Reports <ChevronDown size={15} />
+                </button>
+              )}
+            </div>
+            {isSuperIqFoam && user?.is_primary_owner && user?.is_owner && stockUpdatesMenu && createPortal(
+              <div ref={stockUpdatesMenuRef} style={{ left: stockUpdatesMenu.left, top: stockUpdatesMenu.top, width: 256, zIndex: 1000 }} className="fixed flex flex-col gap-2 rounded-lg border border-border bg-white p-2 text-slate-800 shadow-xl">
                 <Btn
                   type="button"
                   variant="outline"
@@ -667,21 +717,8 @@ export default function Stock() {
                   {loadingDailyCount ? "Loading..." : "COMPILE STOCK UPDATE"}
                 </Btn>
               </div>, document.body)}
-            </>
-          )}
-          {isSuperIqFoam && (
-            <>
-              <button
-                ref={reportsTriggerRef}
-                type="button"
-                onClick={(event) => openFixedMenu(event, setReportsMenu)}
-                className="inline-flex cursor-pointer list-none items-center gap-2 rounded-md border border-border bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 transition-colors hover:bg-secondary/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/20"
-                aria-expanded={!!reportsMenu}
-              >
-                <Download size={16} /> Reports <ChevronDown size={15} />
-              </button>
-              {reportsMenu && createPortal(
-              <div ref={reportsMenuRef} style={{ left: reportsMenu.left, top: reportsMenu.top, width: 256, zIndex: 1000 }} className="fixed flex flex-col gap-2 rounded-lg border border-border bg-white p-2 shadow-xl">
+            {isSuperIqFoam && reportsMenu && createPortal(
+              <div ref={reportsMenuRef} style={{ left: reportsMenu.left, top: reportsMenu.top, width: 256, zIndex: 1000 }} className="fixed flex flex-col gap-2 rounded-lg border border-border bg-white p-2 text-slate-800 shadow-xl">
                 <Btn
                   type="button"
                   variant="outline"
@@ -713,30 +750,71 @@ export default function Stock() {
                   <Download size={16} /> {downloadingRangeReport ? "Preparing..." : "Current Stock PDF"}
                 </Btn>
               </div>, document.body)}
-            </>
-          )}
+          </div>
         </div>
-      </div>
+      </section>
 
-      <div className="no-print -mt-3 mb-4 flex flex-wrap items-end gap-3">
-        <div className="grid w-full max-w-2xl flex-1 gap-3 sm:grid-cols-2">
-          {showStockSearch && (
-            <Input
-              id="stock-search-input"
-              label="Search stock"
-              type="search"
-              placeholder="Product or size"
-              value={stockSearch}
-              onChange={(event) => setStockSearch(event.target.value)}
-              data-testid="stock-search-input"
-            />
-          )}
-          <Select label="Filter by category" value={category} onChange={(event) => setCategory(event.target.value)} data-testid="stock-category-filter">
-            <option value="">All categories</option>
-            {stockCategories.map((item) => <option key={item} value={item}>{item}</option>)}
-          </Select>
+      <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4" aria-label="Stock summary">
+        <Card className="border-slate-200 p-4">
+          <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Total units</p>
+          <p className="mt-2 text-3xl font-bold tracking-tight text-slate-900">{list === null ? "—" : getTotalStock().toLocaleString()}</p>
+          <p className="mt-1 text-xs text-slate-500">Across all finished products</p>
+        </Card>
+        <Card className="border-slate-200 p-4">
+          <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Products & sizes</p>
+          <p className="mt-2 text-3xl font-bold tracking-tight text-slate-900">{list === null ? "—" : canonicalStock.length.toLocaleString()}</p>
+          <p className="mt-1 text-xs text-slate-500">Unique stock records</p>
+        </Card>
+        <Card className="border-slate-200 p-4">
+          <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Categories</p>
+          <p className="mt-2 text-3xl font-bold tracking-tight text-slate-900">{list === null ? "—" : stockCategories.length.toLocaleString()}</p>
+          <p className="mt-1 text-xs text-slate-500">Available product groups</p>
+        </Card>
+        <Card className={`p-4 ${lowStockCount ? "border-amber-200 bg-amber-50/70" : "border-slate-200"}`}>
+          <p className={`text-[11px] font-bold uppercase tracking-wider ${lowStockCount ? "text-amber-700" : "text-slate-500"}`}>Below minimum</p>
+          <p className={`mt-2 text-3xl font-bold tracking-tight ${lowStockCount ? "text-amber-800" : "text-slate-900"}`}>{list === null ? "—" : lowStockCount.toLocaleString()}</p>
+          <p className={`mt-1 text-xs ${lowStockCount ? "text-amber-700" : "text-slate-500"}`}>Products to review</p>
+        </Card>
+      </section>
+
+      <section className="no-print rounded-xl border border-slate-200 bg-white p-3 shadow-sm sm:p-4">
+        <div className="flex flex-col gap-3 xl:flex-row xl:items-end xl:justify-between">
+          <div className="grid flex-1 gap-3 sm:grid-cols-2">
+            {showStockSearch && (
+              <Input
+                id="stock-search-input"
+                label="Search products"
+                type="search"
+                placeholder="Product or size"
+                value={stockSearch}
+                onChange={(event) => setStockSearch(event.target.value)}
+                data-testid="stock-search-input"
+              />
+            )}
+            <Select label="Category" value={category} onChange={(event) => setCategory(event.target.value)} data-testid="stock-category-filter">
+              <option value="">All categories</option>
+              {stockCategories.map((item) => <option key={item} value={item}>{item}</option>)}
+            </Select>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {searchAction}
+            {productIdsAction}
+            {ledgerAction}
+          </div>
         </div>
-      </div>
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 text-xs text-slate-500">
+          <span>{list === null ? "Loading inventory…" : `Showing ${filteredList.length} of ${canonicalStock.length} products`}</span>
+          {(category || stockSearch.trim()) && (
+            <button
+              type="button"
+              onClick={() => { setCategory(""); setStockSearch(""); }}
+              className="font-semibold text-slate-700 hover:text-slate-950"
+            >
+              Clear filters
+            </button>
+          )}
+        </div>
+      </section>
 
       <Modal
         open={!!dailyCountSheet}
@@ -750,7 +828,7 @@ export default function Stock() {
           <div className="flex min-h-0 flex-col">
             <div className="shrink-0 space-y-3 border-b border-border/70 px-4 py-4 sm:px-6">
               <p className="text-sm text-slate-600">
-                Enter pieces made for stock separately from Pcs Out, which was produced and shipped immediately. Choose a product category, then enter today's quantities and any optional physical count.
+                Enter Stock Received separately from PCS OUT. PCS OUT is production shipped directly and never changes warehouse stock.
               </p>
               <Select
                 label="Product category"
@@ -771,18 +849,18 @@ export default function Stock() {
                 <div className="rounded-md bg-slate-50 p-2">Dispatched: <strong>{dailyCountSheet.activity.dispatch_out}</strong></div>
                 <div className="rounded-md bg-slate-50 p-2">Other out: <strong>{dailyCountSheet.activity.other_out}</strong></div>
                 <div className="rounded-md bg-slate-50 p-2">Received in: <strong>{dailyCountSheet.activity.received_in}</strong></div>
-                <div className="rounded-md bg-slate-50 p-2">Made today (including Pcs Out): <strong>{dailyCountSheet.activity.production_in + dailyCountSheet.activity.pcs_out}</strong></div>
-                <div className="rounded-md bg-slate-50 p-2">Pcs Out: <strong>{dailyCountSheet.activity.pcs_out}</strong></div>
+                <div className="rounded-md bg-slate-50 p-2">Stock Received: <strong>{dailyCountSheet.rows.reduce((sum, row) => sum + Number(row.made_today_input || 0), 0)}</strong></div>
+                <div className="rounded-md bg-slate-50 p-2">PCS OUT: <strong>{dailyCountSheet.activity.pcs_out}</strong></div>
+                <div className="rounded-md bg-slate-50 p-2">Total Production: <strong>{dailyCountSheet.rows.reduce((sum, row) => sum + Number(row.made_today_input || 0), 0) + dailyCountSheet.activity.pcs_out}</strong></div>
               </div>
             </div>
             <div className="min-h-0 overflow-auto px-4 py-3 sm:px-6">
-              <table className="w-full min-w-[720px] border-collapse text-left text-xs">
+              <table className="w-full min-w-[650px] border-collapse text-left text-xs">
                 <thead className="sticky top-0 z-10 bg-slate-100 text-slate-600">
                   <tr>
                     <th className="p-2">Category</th>
                     <th className="p-2">Size</th>
-                    <th className="p-2">Pieces made to stock today</th>
-                    <th className="p-2 text-right">Pcs Out</th>
+                    <th className="p-2">Stock Received today (PCS)</th>
                     <th className="p-2">Physical count (optional)</th>
                   </tr>
                 </thead>
@@ -803,21 +881,16 @@ export default function Stock() {
                               ? { ...item, made_today_input: event.target.value }
                               : item),
                           }))}
-                          aria-label={`Pieces made today for ${row.product} ${row.size}`}
+                          aria-label={`Stock received today for ${row.product} ${row.size}`}
                           data-testid={`made-today-${row.key}`}
                           className="min-w-24 px-2 py-1.5 text-right"
                         />
                       </td>
-                      <td className="p-2 text-right font-mono">{row.pcs_out}</td>
                       <td className="p-2">
-                        {row.pcs_out > 0 && !row.has_stock_record && (
-                          <p className="mb-1 text-[10px] text-slate-400">Rush pieces shipped immediately</p>
-                        )}
                         <Input
                           type="number"
                           min="0"
                           step="any"
-                          disabled={row.pcs_out > 0 && !row.has_stock_record}
                           value={row.physical_count}
                           onChange={(event) => setDailyCountSheet((current) => ({
                             ...current,
@@ -858,190 +931,149 @@ export default function Stock() {
         )}
       </Modal>
 
-      {canManagePcsOut && (
-        <Card className="mb-6 border-slate-200 bg-slate-50 p-4" data-testid="pcs-out-panel">
-          <div className="mb-3">
-            <h2 className="text-xs font-bold uppercase tracking-wide text-slate-600">Pcs Out</h2>
-            <p className="mt-1 text-xs text-slate-500">
-              Record rush pieces made and shipped immediately. They are counted in today's production report but are not added to stock.
-            </p>
-          </div>
-          <div className="grid items-end gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_10rem_auto]">
-            <Select
-              label="Product category"
-              value={pcsOutDraft.product}
-              onChange={(event) => setPcsOutDraft((current) => ({ ...current, product: event.target.value, size: "" }))}
-              data-testid="pcs-out-product"
-            >
-              <option value="">Select category</option>
-              {stockCategories.map((item) => <option key={item} value={item}>{item}</option>)}
-            </Select>
-            <Select
-              label="Size"
-              value={pcsOutDraft.size}
-              onChange={(event) => setPcsOutDraft((current) => ({ ...current, size: event.target.value }))}
-              data-testid="pcs-out-size"
-            >
-              <option value="">Select size</option>
-              {[...new Set(canonicalStock
-                .filter((item) => normalizeStockLabel(canonicalStockProduct(item.product)) === normalizeStockLabel(canonicalStockProduct(pcsOutDraft.product)))
-                .map((item) => item.size)
-                .filter(Boolean))]
-                .sort(compareStockSize)
-                .map((item) => <option key={item} value={item}>{item}</option>)}
-            </Select>
+      <Modal
+        open={canManagePcsOut && pcsOutModalOpen}
+        onClose={() => {
+          if (!savingPcsOut) setPcsOutModalOpen(false);
+        }}
+        title="PCS OUT"
+      >
+        <div className="space-y-4">
+          <p className="text-sm leading-5 text-slate-600">
+            Record finished pieces shipped directly from production. This daily quantity is included in production reports, but never changes warehouse stock.
+          </p>
+          <div className="grid items-end gap-3 sm:grid-cols-2">
             <Input
-              label="Pieces"
+              label="Production date"
+              type="date"
+              max={today()}
+              value={pcsOutDraft.production_date}
+              onChange={(event) => setPcsOutDraft((current) => ({
+                ...current,
+                production_date: event.target.value,
+                quantity: "",
+              }))}
+              data-testid="pcs-out-production-date"
+            />
+            <Input
+              label="Quantity (PCS)"
               type="number"
               min="1"
               step="1"
               value={pcsOutDraft.quantity}
               onChange={(event) => setPcsOutDraft((current) => ({ ...current, quantity: event.target.value }))}
+              disabled={loadingPcsOut}
               data-testid="pcs-out-quantity"
             />
-            <Btn type="button" variant="outline" onClick={savePcsOut} disabled={savingPcsOut} data-testid="save-pcs-out">
-              <Plus size={16} /> {savingPcsOut ? "Saving..." : "Add Pcs Out"}
-            </Btn>
           </div>
           {pcsOutRecords.length > 0 && (
-            <div className="mt-4 overflow-x-auto rounded-md border border-slate-200 bg-white">
-              <table className="w-full min-w-[420px] text-sm">
-                <thead className="border-b border-slate-200 bg-slate-50 text-left text-xs text-slate-500">
-                  <tr><th className="px-3 py-2">Product</th><th className="px-3 py-2">Size</th><th className="px-3 py-2 text-right">Pieces</th></tr>
-                </thead>
-                <tbody>
-                  {pcsOutRecords.map((record) => (
-                    <tr key={record.id} className="border-b border-slate-100 last:border-0" data-testid={`pcs-out-row-${record.id}`}>
-                      <td className="px-3 py-2 font-medium">{record.product}</td>
-                      <td className="px-3 py-2">{record.size}</td>
-                      <td className="px-3 py-2 text-right font-mono">{record.quantity}</td>
-                    </tr>
-                  ))}
-                </tbody>
-                <tfoot className="border-t border-slate-200 bg-slate-50 font-semibold">
-                  <tr><td className="px-3 py-2" colSpan={2}>Today's Pcs Out total</td><td className="px-3 py-2 text-right font-mono">{pcsOutRecords.reduce((sum, record) => sum + Number(record.quantity || 0), 0)}</td></tr>
-                </tfoot>
-              </table>
+            <div className="space-y-2 rounded-lg border border-amber-200 bg-amber-50 p-3">
+              <p className="text-xs font-semibold text-amber-800">Automatically generated from stock shortage</p>
+              {pcsOutRecords.map((record) => (
+                <div key={record.id} className="grid gap-2 rounded-md border border-amber-100 bg-white p-2 sm:grid-cols-5">
+                  <Input
+                    label="PCS"
+                    type="number"
+                    min="1"
+                    value={record.quantity}
+                    onChange={(event) => setPcsOutRecords((current) => current.map((item) =>
+                      item.id === record.id ? { ...item, quantity: Number(event.target.value) } : item
+                    ))}
+                  />
+                  <Input
+                    label="Size"
+                    value={record.size || ""}
+                    onChange={(event) => setPcsOutRecords((current) => current.map((item) =>
+                      item.id === record.id ? { ...item, size: event.target.value } : item
+                    ))}
+                  />
+                  <Input
+                    label="Category"
+                    value={record.category || ""}
+                    onChange={(event) => setPcsOutRecords((current) => current.map((item) =>
+                      item.id === record.id ? { ...item, category: event.target.value } : item
+                    ))}
+                  />
+                  <Input
+                    label="Product"
+                    value={record.product || ""}
+                    onChange={(event) => setPcsOutRecords((current) => current.map((item) =>
+                      item.id === record.id ? { ...item, product: event.target.value } : item
+                    ))}
+                  />
+                  <Btn type="button" variant="outline" onClick={() => saveAutomaticPcsOut(record)}>
+                    Update
+                  </Btn>
+                </div>
+              ))}
             </div>
           )}
-        </Card>
-      )}
-
-      <Card className="p-4 mb-6 bg-slate-50 border-slate-200">
-        <div className="mb-3 flex items-center justify-between gap-3">
-          <h2 className="text-xs font-bold uppercase tracking-wide text-slate-600">Stock Total</h2>
-          <Btn
-            type="button"
-            variant="outline"
-            className="px-3 py-1.5 text-xs"
-            onClick={() => setShowStockTotals((visible) => !visible)}
-            aria-expanded={showStockTotals}
-            aria-controls="stock-total-summary"
-            data-testid="stock-total-toggle"
-          >
-            {showStockTotals ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
-            {showStockTotals ? "Hide totals" : "Show totals"}
-          </Btn>
+          {pcsOutLoadError && <p className="text-sm text-red-700" role="alert">
+            Could not load the saved daily amount. Close and reopen this form before saving: {pcsOutLoadError}
+          </p>}
+          <div className="flex justify-end gap-2">
+            <Btn type="button" variant="outline" onClick={() => setPcsOutModalOpen(false)} disabled={savingPcsOut}>
+              Cancel
+            </Btn>
+            <Btn type="button" onClick={savePcsOut} disabled={savingPcsOut || loadingPcsOut || !!pcsOutLoadError} data-testid="save-pcs-out">
+              <Plus size={16} /> {savingPcsOut ? "Saving..." : "Save PCS OUT"}
+            </Btn>
+          </div>
         </div>
-        <AnimatePresence initial={false}>
-          {showStockTotals && (
-            <motion.div
-              id="stock-total-summary"
-              key="stock-total-summary"
-              initial={reduceMotion ? false : { height: 0, opacity: 0 }}
-              animate={{ height: "auto", opacity: 1 }}
-              exit={{ height: 0, opacity: 0 }}
-              transition={{ duration: reduceMotion ? 0 : 0.22, ease: "easeInOut" }}
-              className="overflow-hidden"
-            >
-              {list === null ? (
-                <p className="text-sm text-slate-400">Loading...</p>
-              ) : (
-                <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4">
-                  {stockCategories.map((cat) => {
-                    const total = getTotalsByCategory()[normalizeStockLabel(canonicalStockProduct(cat))] || 0;
-                    return total > 0 ? (
-                      <div key={cat} className="bg-white rounded-md p-3 border border-slate-200">
-                        <p className="text-xs text-slate-500 font-semibold">{cat}</p>
-                        <p className="text-lg font-mono font-bold text-slate-800">{total}</p>
-                      </div>
-                    ) : null;
-                  })}
-                  <div className="bg-white rounded-md p-3 border border-slate-300 border-2">
-                    <p className="text-xs text-slate-600 font-semibold">Overall Total</p>
-                    <p className="text-lg font-mono font-bold text-slate-900">{getTotalStock()}</p>
-                  </div>
-                  <div className="bg-white rounded-md p-3 border border-slate-200">
-                    <p className="text-xs text-slate-500 font-semibold">Ribbon Total</p>
-                    <p className="text-lg font-mono font-bold text-slate-800">{(getTotalsByCategory()[normalizeStockLabel(canonicalStockProduct("Ribbon Pink"))] || 0) + (getTotalsByCategory()[normalizeStockLabel(canonicalStockProduct("Ribbon Black"))] || 0)}</p>
-                  </div>
-                  <div className="bg-white rounded-md p-3 border border-slate-200">
-                    <p className="text-xs text-slate-500 font-semibold">Strong Boy Total</p>
-                    <p className="text-lg font-mono font-bold text-slate-800">{getTotalsByCategory()[normalizeStockLabel(canonicalStockProduct("Strong Boy"))] || 0}</p>
-                  </div>
-                  {canViewStockCosts && (
-                    <div className="col-span-2 grid grid-cols-2 gap-3" data-testid="stock-zone-value-summary">
-                      {[1, 2].map((zone) => {
-                        const value = getStockValueTotal(zone);
-                        return (
-                          <div key={zone} className="rounded-md border-2 border-slate-300 bg-white p-3">
-                            <p className="text-xs font-semibold text-slate-600">Zone {zone} Value</p>
-                            <p
-                              className="text-xl font-black text-slate-900"
-                              style={{ fontFamily: "'Arial Black', Arial, sans-serif" }}
-                              data-testid={`stock-zone-${zone}-value`}
-                            >
-                              {value.total}
-                            </p>
-                            {value.unpriced > 0 && <p className="text-[11px] text-amber-600">{value.unpriced} item(s) without confirmed price not included</p>}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              )}
-            </motion.div>
-          )}
-        </AnimatePresence>
-      </Card>
+      </Modal>
 
-      <Card className="overflow-hidden">
-        {list === null ? <p className="p-6 text-sm text-slate-400">Loading stock...</p> : filteredList.length === 0 ? <Empty icon={Boxes} title={stockSearch.trim() ? "No stock matches your search" : category ? "No stock items in this category" : "No stock records"} /> : (
+      <section className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-4 py-4 sm:px-5">
+          <div>
+            <h2 className="text-sm font-bold text-slate-900">Product catalogue</h2>
+            <p className="mt-0.5 text-xs text-slate-500">Stock levels, movement totals and pricing</p>
+          </div>
+          <span className="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-semibold text-slate-600">
+            {list === null ? "Loading…" : `${filteredList.length} products`}
+          </span>
+        </div>
+        <div className="overflow-hidden">
+        {list === null ? <p className="p-8 text-center text-sm text-slate-400">Loading stock…</p> : filteredList.length === 0 ? <div className="p-8"><Empty icon={Boxes} title={stockSearch.trim() ? "No stock matches your search" : category ? "No stock items in this category" : "No stock records"} /></div> : (
           <div className="overflow-x-auto">
             <table className={`w-full text-sm ${canViewStockCosts ? "min-w-[1180px]" : "min-w-[900px]"}`}>
-              <thead><tr className="text-left text-xs text-slate-400 bg-slate-50 border-b border-border">
-                <th className="sticky left-0 z-20 bg-slate-50 px-3 py-3 font-semibold">Adjust</th>{isImraanPlastics && <th className="px-4 py-3 font-semibold">Category</th>}<th className="px-4 py-3 font-semibold">Size</th><th className="px-4 font-semibold">Product</th><th className="px-4 font-semibold text-right">Other</th><th className="px-4 font-semibold text-right">Invoiced</th><th className="px-4 font-semibold text-right">Current Stock</th>{canViewStockCosts && <th className="px-4 font-semibold text-right">Cost (R)</th>}{unifiedPriceList || !priceZonesEnabled ? <><th className="px-4 font-semibold text-right">Selling Price</th>{canViewStockCosts && <th className="px-4 font-semibold text-right">Stock Value</th>}</> : <><th className="px-4 font-semibold text-right">Sell Zone 1</th>{canViewStockCosts && <th className="px-4 font-semibold text-right">Stock Value Zone 1</th>}<th className="px-4 font-semibold text-right">Sell Zone 2</th>{canViewStockCosts && <th className="px-4 font-semibold text-right">Stock Value Zone 2</th>}</>}<th className="sticky right-0 z-20 bg-slate-50 px-4 font-semibold text-right">Actions</th>
+              <thead><tr className="border-b border-slate-200 bg-slate-50 text-left text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                <th className="px-4 py-3">Product</th>{isImraanPlastics && <th className="px-4 py-3">Category</th>}<th className="px-4 py-3">Size</th><th className="px-4 py-3 text-right">Other movement</th><th className="px-4 py-3 text-right">Invoiced</th><th className="px-4 py-3 text-right">Current stock</th>{canViewStockCosts && <th className="px-4 py-3 text-right">Unit cost (R)</th>}{unifiedPriceList || !priceZonesEnabled ? <><th className="px-4 py-3 text-right">Selling price</th>{canViewStockCosts && <th className="px-4 py-3 text-right">Stock value</th>}</> : <><th className="px-4 py-3 text-right">Sell zone 1</th>{canViewStockCosts && <th className="px-4 py-3 text-right">Value zone 1</th>}<th className="px-4 py-3 text-right">Sell zone 2</th>{canViewStockCosts && <th className="px-4 py-3 text-right">Value zone 2</th>}</>}<th className="sticky right-0 z-20 bg-slate-50 px-4 py-3 text-right">Manage</th>
               </tr></thead>
-              <tbody>{filteredList.map((s) => (
-                <tr key={s.id} className="border-b border-border/60 hover:bg-slate-50" data-testid={`stock-row-${s.id}`}>
-                  <td className="sticky left-0 z-10 bg-white px-3 whitespace-nowrap">
-                    <button type="button" onClick={() => setMoveModal({ stock_id: s.id, label: `${s.product} ${s.size}`, current: s.current, type: "adjustment_in", quantity: 1, reason: "", reference: "", notes: "" })} className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-300 focus-visible:ring-offset-1" aria-label={`Adjust ${s.product} ${s.size}`} data-testid={`move-stock-${s.id}`}><ArrowUpDown size={13} /> Adjust</button>
+              <tbody className="divide-y divide-slate-100">{filteredList.map((s) => (
+                <tr key={s.id} className="group transition-colors hover:bg-slate-50/80" data-testid={`stock-row-${s.id}`}>
+                  <td className="px-4 py-3 font-semibold text-slate-800">
+                    <div className="flex min-w-36 items-center gap-3">
+                      <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-emerald-50 text-emerald-700"><Boxes size={17} /></span>
+                      <span>{s.product}</span>
+                    </div>
                   </td>
                   {isImraanPlastics && <td className="px-4 py-3 text-xs font-semibold text-slate-600">{s.catalog_category || "—"}</td>}
-                  <td className="px-4 py-3 text-slate-500 font-mono">{s.size}</td>
-                  <td className="px-4 font-semibold text-slate-800">{s.product}</td>
-                  <td className="px-4 text-right font-mono text-slate-500">{s.adjustments || 0}</td>
-                  <td className="px-4 text-right font-mono text-red-500">{s.invoiced ? `-${s.invoiced}` : 0}</td>
-                  <td className="px-4 text-right"><span className={`font-mono font-bold ${s.current < s.threshold ? "text-red-600" : "text-slate-800"}`} data-testid={`stock-current-${s.id}`}>{s.current}</span>{s.current < s.threshold && <Badge cls="bg-red-50 text-red-700 border-red-200 ml-2">Low</Badge>}</td>
-                  {canViewStockCosts && <td className="px-4">
+                  <td className="px-4 py-3 font-mono text-xs text-slate-500">{s.size}</td>
+                  <td className="px-4 py-3 text-right font-mono text-slate-500">{s.adjustments || 0}</td>
+                  <td className="px-4 py-3 text-right font-mono text-rose-600">{s.invoiced ? `-${s.invoiced}` : 0}</td>
+                  <td className="px-4 py-3 text-right"><span className={`font-mono text-base font-bold tabular-nums ${s.current < s.threshold ? "text-rose-700" : "text-slate-900"}`} data-testid={`stock-current-${s.id}`}>{s.current}</span>{s.current < s.threshold && <Badge cls="ml-2 border-amber-200 bg-amber-50 text-amber-700">Below minimum</Badge>}</td>
+                  {canViewStockCosts && <td className="px-4 py-3">
                     <div className="flex items-center justify-end gap-2">
                       <Input aria-label={`Cost for ${s.product} ${s.size}`} type="number" min="0" step="0.01" value={costDrafts[s.id] ?? (s.unit_cost ?? "")} onChange={(e) => setCostDrafts((current) => ({ ...current, [s.id]: e.target.value }))} className="w-32 min-w-[8rem] max-w-none shrink-0 px-2 py-1.5 text-right tabular-nums" data-testid={`stock-cost-${s.id}`} />
-                      <button type="button" onClick={() => saveCost(s)} disabled={busy} className="text-slate-600 hover:text-slate-900 hover:underline text-xs font-semibold disabled:opacity-50" data-testid={`save-stock-cost-${s.id}`}>Save</button>
+                      <button type="button" onClick={() => saveCost(s)} disabled={busy} className="text-xs font-semibold text-slate-600 hover:text-slate-900 hover:underline disabled:opacity-50" data-testid={`save-stock-cost-${s.id}`}>Save</button>
                     </div>
                   </td>}
                   {unifiedPriceList || !priceZonesEnabled
-                    ? <><td className="px-4 text-right font-mono">{renderSellingPrice(s, 1)}</td>{canViewStockCosts && <td className="px-4 text-right font-mono" data-testid={`stock-value-${s.id}`}>{getStockValue(s, 1)}</td>}</>
-                    : <><td className="px-4 text-right font-mono">{renderSellingPrice(s, 1)}</td>{canViewStockCosts && <td className="px-4 text-right font-mono" data-testid={`stock-value-zone-1-${s.id}`}>{getStockValue(s, 1)}</td>}<td className="px-4 text-right font-mono">{renderSellingPrice(s, 2)}</td>{canViewStockCosts && <td className="px-4 text-right font-mono" data-testid={`stock-value-zone-2-${s.id}`}>{getStockValue(s, 2)}</td>}</>}
-                  <td className="sticky right-0 z-10 bg-white px-4 text-right whitespace-nowrap">
-                    {!user?.is_stock_only_worker && <button type="button" onClick={() => deleteStock(s)} disabled={busy} title="Permanently delete stock and movements" aria-label={`Permanently delete ${s.product} ${s.size}`} className="ml-2 rounded p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600 disabled:opacity-50" data-testid={`delete-stock-${s.id}`}><Trash2 size={15} /></button>}
+                    ? <><td className="px-4 py-3 text-right font-mono text-xs">{renderSellingPrice(s, 1)}</td>{canViewStockCosts && <td className="px-4 py-3 text-right font-mono text-xs text-slate-600" data-testid={`stock-value-${s.id}`}>{getStockValue(s, 1)}</td>}</>
+                    : <><td className="px-4 py-3 text-right font-mono text-xs">{renderSellingPrice(s, 1)}</td>{canViewStockCosts && <td className="px-4 py-3 text-right font-mono text-xs text-slate-600" data-testid={`stock-value-zone-1-${s.id}`}>{getStockValue(s, 1)}</td>}<td className="px-4 py-3 text-right font-mono text-xs">{renderSellingPrice(s, 2)}</td>{canViewStockCosts && <td className="px-4 py-3 text-right font-mono text-xs text-slate-600" data-testid={`stock-value-zone-2-${s.id}`}>{getStockValue(s, 2)}</td>}</>}
+                  <td className="sticky right-0 whitespace-nowrap bg-white px-4 py-3 text-right group-hover:bg-slate-50">
+                    <div className="flex items-center justify-end gap-1">
+                      <button type="button" onClick={() => setMoveModal({ stock_id: s.id, label: `${s.product} ${s.size}`, current: s.current, type: "adjustment_in", quantity: 1, reason: "", reference: "", notes: "" })} className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 transition-colors hover:border-slate-300 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-300 focus-visible:ring-offset-1" aria-label={`Adjust ${s.product} ${s.size}`} data-testid={`move-stock-${s.id}`}><ArrowUpDown size={13} /> Adjust</button>
+                      {!user?.is_stock_only_worker && <button type="button" onClick={() => deleteStock(s)} disabled={busy} title="Permanently delete stock and movements" aria-label={`Permanently delete ${s.product} ${s.size}`} className="rounded-lg p-2 text-slate-400 transition-colors hover:bg-rose-50 hover:text-rose-600 disabled:opacity-50" data-testid={`delete-stock-${s.id}`}><Trash2 size={15} /></button>}
+                    </div>
                   </td>
                 </tr>))}</tbody>
             </table>
           </div>
         )}
-      </Card>
-      <p className="text-xs text-slate-400 mt-3">Purchases and production material use are posted from their source workflows. Correct discrepancies with a documented stock adjustment; manual movements can be reversed in the ledger.</p>
+        </div>
+      </section>
+      <p className="px-1 text-xs leading-5 text-slate-500">Purchases and production material use are posted from their source workflows. Correct discrepancies with a documented stock adjustment; manual movements can be reversed in the ledger.</p>
 
       <Modal open={!!addModal} onClose={() => setAddModal(null)} title="Add Stock Product">
         {addModal && <div className="space-y-4">

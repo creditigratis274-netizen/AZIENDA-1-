@@ -29,6 +29,16 @@ The backend runtime must include MongoDB Database Tools (`mongodump` and `mongor
 
 Keep the bucket private and enable the provider's at-rest encryption. The backup archive includes company records and account data, so only the primary owner can create, list, or restore snapshots.
 
+## macOS shortcut
+
+On macOS, double-click `Apri-Backup-ERP.command` from the repository to open the ERP backup page directly. Set `ERP_URL` before running it when the ERP is hosted elsewhere:
+
+```sh
+ERP_URL="https://erp.example.com" ./Apri-Backup-ERP.command
+```
+
+The shortcut does not delete, archive or compact ERP records. A backup is only created after the primary owner confirms **Backup now**.
+
 ## Restoring a snapshot
 
 Choose a snapshot in Settings > Backups and confirm **Restore to copy**. The backend creates isolated recovery databases and shows their names and recovery ID. Live databases remain unchanged. The recovered databases are not opened as a workspace in the application; connecting them to a separate read-only workspace is a separate deployment task.

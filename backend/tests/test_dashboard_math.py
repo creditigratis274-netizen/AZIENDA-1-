@@ -31,6 +31,18 @@ def test_stock_dashboard_summary_matches_stock_movement_rules():
     assert result["last_movement"] == "2026-10-29T12:00:00+00:00"
 
 
+def test_dashboard_stock_value_respects_explicit_worker_stock_permission():
+    assert server.can_view_dashboard_stock_value({"role": "owner"})
+    assert server.can_view_dashboard_stock_value({
+        "is_worker": True,
+        "worker_allowed_sections": ["stock"],
+    })
+    assert not server.can_view_dashboard_stock_value({
+        "is_worker": True,
+        "worker_allowed_sections": ["dashboard"],
+    })
+
+
 def test_stock_movements_are_loaded_in_one_batched_query(monkeypatch):
     class Cursor:
         def __aiter__(self):
@@ -201,7 +213,7 @@ def test_dashboard_profit_uses_same_period_filters_and_excludes_reversed_payment
     assert result["grv_expenses"] == 30
     assert result["salaries"] == 10
     assert result["profit"] is None
-    assert result["label"].startswith("Owner-defined Actual Profit unavailable")
+    assert result["label"].startswith("OWNER PROFIT unavailable")
 
 
 def test_dashboard_profit_filters_timestamp_records_by_local_company_date():
@@ -392,21 +404,38 @@ def test_dashboard_profit_exposes_exact_incomplete_source_counts():
     totals = dashboard_financial_totals(
         "2026-10-01",
         "2026-10-31",
-        invoices=[{
-            "id": "invoice-unverified",
-            "number": "INV-UNVERIFIED",
-            "date": "2026-10-02",
-            "status": "issued",
-            "total": None,
-        }],
-        payments=[],
-        expenses=[{"id": "expense-unverified", "date": "2026-10-03"}],
+        invoices=[
+            {
+                "id": "invoice-verified",
+                "number": "INV-VERIFIED",
+                "date": "2026-10-02",
+                "status": "issued",
+                "total": 100,
+            },
+            {
+                "id": "invoice-unverified",
+                "number": "INV-UNVERIFIED",
+                "date": "2026-10-02",
+                "status": "issued",
+                "total": None,
+            },
+        ],
+        payments=[
+            {"id": "payment-verified", "date": "2026-10-02", "amount": 7},
+            {"id": "payment-unverified", "date": "2026-10-02", "amount": None},
+        ],
+        expenses=[
+            {"id": "expense-verified", "date": "2026-10-03", "amount": 3},
+            {"id": "expense-unverified", "date": "2026-10-03"},
+        ],
         vehicle_records=[],
         buyings=[{"id": "buying-unverified", "date": "2026-10-04"}],
         grvs=[{
-            "id": "grv-unverified",
-            "received_date": "2026-10-05",
+            "id": "grv-unverified", "received_date": "2026-10-05",
             "status": "completed",
+        }, {
+            "id": "grv-verified", "received_date": "2026-10-06",
+            "status": "completed", "total_including_vat": 12,
         }],
         salaries=0,
         salaries_status="incomplete",
@@ -421,17 +450,19 @@ def test_dashboard_profit_exposes_exact_incomplete_source_counts():
         zone2_stock_unpriced_count=4,
     )
 
-    assert totals["profit_status"] == "incomplete"
-    assert totals["profit"] is None
+    assert totals["profit_status"] == "partial"
+    assert totals["profit"] == -108
     assert totals["sales_unverified_count"] == 1
     assert totals["outstanding_unverified_count"] == 3
     assert totals["zone2_stock_unpriced_count"] == 4
     assert totals["total_expenses_status"] == "incomplete"
-    assert any("1 invoice record" in reason for reason in totals["profit_unavailable_reasons"])
-    assert any("3 historical balance record" in reason for reason in totals["profit_unavailable_reasons"])
-    assert any("4 Zone 2 stock item" in reason for reason in totals["profit_unavailable_reasons"])
-    assert any("2 attendance record" in reason for reason in totals["profit_unavailable_reasons"])
-    assert any("1 employee" in reason for reason in totals["profit_unavailable_reasons"])
+    assert any("1 unverified payment record" in reason for reason in totals["profit_excluded_reasons"])
+    assert any("1 unverified invoice record" in reason for reason in totals["profit_excluded_reasons"])
+    assert any("3 unverifiable historical balance record" in reason for reason in totals["profit_excluded_reasons"])
+    assert any("4 Zone 2 stock item" in reason for reason in totals["profit_excluded_reasons"])
+    assert any("2 unmatched attendance record" in reason for reason in totals["profit_excluded_reasons"])
+    assert any("1 employee" in reason for reason in totals["profit_excluded_reasons"])
+    assert totals["profit_unavailable_reasons"] == []
 
 
 def test_dashboard_sales_regression_excludes_3_million_express_invoices_and_duplicates():
@@ -664,9 +695,10 @@ def test_dashboard_period_propagates_salary_outstanding_and_stock_completeness(m
     assert result["salary_resolved_piecework_reference_count"] == 1
     assert result["outstanding_unverified_count"] == 3
     assert result["zone2_stock_unpriced_count"] == 4
-    assert result["profit_status"] == "incomplete"
-    assert any("3 historical balance record" in reason for reason in result["profit_unavailable_reasons"])
-    assert any("4 Zone 2 stock item" in reason for reason in result["profit_unavailable_reasons"])
+    assert result["profit_status"] == "partial"
+    assert result["profit"] == -25
+    assert any("3 unverifiable historical balance record" in reason for reason in result["profit_excluded_reasons"])
+    assert any("4 Zone 2 stock item" in reason for reason in result["profit_excluded_reasons"])
 
 
 def test_dashboard_financial_totals_distinguish_zero_from_incomplete_values():
@@ -724,8 +756,128 @@ def test_dashboard_financial_totals_distinguish_zero_from_incomplete_values():
     assert incomplete_totals["revenue_status"] == "incomplete"
     assert incomplete_totals["expenses_status"] == "incomplete"
     assert incomplete_totals["total_expenses_status"] == "incomplete"
-    assert incomplete_totals["profit"] is None
-    assert incomplete_totals["profit_status"] == "incomplete"
+    assert incomplete_totals["profit"] == 0
+    assert incomplete_totals["profit_status"] == "partial"
+
+
+def test_dashboard_profit_omits_unverified_payments_and_explains_missing_payment_data():
+    totals = dashboard_financial_totals(
+        "2026-10-01",
+        "2026-10-31",
+        invoices=[],
+        payments=[{"id": "missing-amount", "date": "2026-10-11", "amount": None}],
+        expenses=[],
+        vehicle_records=[],
+        buyings=[],
+        grvs=[],
+        outstanding=0,
+        outstanding_status="available",
+        zone2_stock=0,
+        zone2_stock_status="available",
+    )
+
+    assert totals["revenue"] is None
+    assert totals["revenue_status"] == "incomplete"
+    assert totals["profit"] == 0
+    assert totals["profit_status"] == "partial"
+    assert any(
+        "Payments Received: 1 unverified payment record(s) were omitted" in reason
+        for reason in totals["profit_excluded_reasons"]
+    )
+
+
+def test_dashboard_profit_uses_available_salaries_and_omits_missing_salary_rates():
+    totals = dashboard_financial_totals(
+        "2026-10-01",
+        "2026-10-31",
+        invoices=[{
+            "id": "invoice-1",
+            "number": "INV-1",
+            "date": "2026-10-10",
+            "status": "issued",
+            "total": 100,
+        }],
+        payments=[{"id": "payment-1", "date": "2026-10-12", "amount": 5}],
+        expenses=[{"id": "expense-1", "date": "2026-10-13", "amount": 10}],
+        vehicle_records=[],
+        buyings=[],
+        grvs=[],
+        salaries=30,
+        salaries_status="incomplete",
+        salary_missing_rate_count=2,
+        outstanding=20,
+        outstanding_status="available",
+        zone2_stock=50,
+        zone2_stock_status="incomplete",
+        zone2_stock_unpriced_count=3,
+    )
+
+    assert totals["total_expenses_status"] == "incomplete"
+    assert totals["salaries_status"] == "incomplete"
+    assert totals["profit"] == -65
+    assert totals["profit_status"] == "partial"
+    assert totals["profit_excluded_reasons"] == [
+        "Stock Value: 3 Zone 2 stock item(s) without an active confirmed selling price were omitted",
+        "salary amounts for 2 employee(s) without an applicable rate were omitted",
+    ]
+    assert totals["profit_unavailable_reasons"] == []
+
+
+def test_dashboard_profit_omits_an_unavailable_salary_total():
+    totals = dashboard_financial_totals(
+        "2026-10-01",
+        "2026-10-31",
+        invoices=[{
+            "id": "invoice-1",
+            "number": "INV-1",
+            "date": "2026-10-10",
+            "status": "issued",
+            "total": 100,
+        }],
+        payments=[{"id": "payment-1", "date": "2026-10-12", "amount": 20}],
+        expenses=[{"id": "expense-1", "date": "2026-10-13", "amount": 10}],
+        vehicle_records=[],
+        buyings=[],
+        grvs=[{
+            "id": "grv-1",
+            "received_date": "2026-10-13",
+            "status": "completed",
+            "total_including_vat": 5,
+        }],
+        salaries=None,
+        salaries_status="incomplete",
+        outstanding=30,
+        outstanding_status="available",
+        zone2_stock=40,
+        zone2_stock_status="available",
+    )
+
+    assert totals["profit"] == -25
+    assert totals["profit_status"] == "partial"
+    assert totals["profit_excluded_reasons"] == [
+        "The unavailable Salaries total was omitted",
+    ]
+
+
+def test_dashboard_profit_remains_unavailable_when_stock_value_is_restricted():
+    totals = dashboard_financial_totals(
+        "2026-10-01",
+        "2026-10-31",
+        invoices=[],
+        payments=[],
+        expenses=[],
+        vehicle_records=[],
+        buyings=[],
+        grvs=[],
+        outstanding=0,
+        outstanding_status="available",
+        zone2_stock=None,
+        zone2_stock_status="restricted",
+    )
+
+    assert totals["profit"] is None
+    assert totals["profit_status"] == "unavailable"
+    assert any("Zone 2 Stock Value" in reason for reason in totals["profit_unavailable_reasons"])
 
 
 def test_dashboard_financial_totals_mark_unverifiable_grv_buyings_and_salary_incomplete():
@@ -766,7 +918,8 @@ def test_dashboard_financial_totals_mark_unverifiable_grv_buyings_and_salary_inc
     assert totals["salary_unmatched_piecework_count"] == 2
     assert totals["salary_missing_rate_count"] == 1
     assert totals["total_expenses_status"] == "incomplete"
-    assert totals["profit"] is None
+    assert totals["profit"] == -10
+    assert totals["profit_status"] == "partial"
 
 
 def test_dashboard_financial_totals_do_not_double_count_buyings_transferred_to_confirmed_grvs():

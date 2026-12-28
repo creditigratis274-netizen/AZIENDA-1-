@@ -1,12 +1,12 @@
-import re
-
 import server
 
 
-def test_cors_allows_managed_live_and_preview_frontend_domains():
-    pattern = re.compile(server.cors_origin_regex)
+def test_cors_uses_only_explicit_origins_without_wildcards():
+    cors_middleware = next(
+        middleware for middleware in server.app.user_middleware
+        if middleware.cls is server.CORSMiddleware
+    )
 
-    assert pattern.fullmatch("https://iqfoam-business.emergentagent.com")
-    assert pattern.fullmatch("https://iqfoam-business.preview.emergentagent.com")
-    assert not pattern.fullmatch("http://iqfoam-business.emergentagent.com")
-    assert not pattern.fullmatch("https://unrelated.example.com")
+    assert cors_middleware.kwargs["allow_origins"] == server.configured_cors_origins
+    assert "*" not in cors_middleware.kwargs["allow_origins"]
+    assert "allow_origin_regex" not in cors_middleware.kwargs

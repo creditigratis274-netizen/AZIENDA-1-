@@ -136,12 +136,16 @@ export function AuthProvider({ children }) {
 
   const login = async (username, password, companyId, shareLocation = false, personalAccessToken = "") => {
     const dedicatedDomain = dedicatedCompanyDomain();
-    const data = await api.post("/auth/login", {
-      username: personalAccessToken ? username : dedicatedDomain?.username || username,
-      password,
-      company_id: personalAccessToken ? companyId : dedicatedDomain?.companyId || companyId,
-      ...(personalAccessToken ? { personal_access_token: personalAccessToken } : {}),
-    });
+    const data = await api.post(
+      "/auth/login",
+      {
+        username: personalAccessToken ? username : dedicatedDomain?.username || username,
+        password,
+        company_id: personalAccessToken ? companyId : dedicatedDomain?.companyId || companyId,
+        ...(personalAccessToken ? { personal_access_token: personalAccessToken } : {}),
+      },
+      { timeout: 30000 },
+    );
     return finishLogin(data, shareLocation, Boolean(personalAccessToken));
   };
 
@@ -159,11 +163,11 @@ export function AuthProvider({ children }) {
     return finishLogin(data, shareLocation);
   };
 
-  const switchCompany = async (companyId) => {
+  const switchCompany = async (companyId, redirectTo = "/") => {
     const data = await api.post("/auth/switch-company", { company_id: companyId });
     // Reload with the new token without re-rendering the current page under the other company's user.
     localStorage.setItem("token", data.token);
-    window.location.replace("/");
+    window.location.replace(redirectTo);
   };
 
   const logout = async () => {

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import { api, apiError } from "@/lib/api";
-import { fmtMoney, fmtDate, today } from "@/lib/format";
+import { fmtMoney, fmtDate } from "@/lib/format";
 import { Btn, Card, Badge, Input, Modal, Select } from "@/components/common";
 import { useAuth } from "@/context/AuthContext";
 import { dedicatedCompanyDomain } from "@/lib/company";
@@ -31,6 +31,7 @@ const QUICK = [
 
 const MANUFACTURING_COMPANY_ID = "iqfoam-manufactoring";
 const WORKER_SECTION_OPTIONS = [
+  ["dashboard", "Dashboard"],
   ["customers", "Customers"], ["suppliers", "Suppliers"],
   ["invoices", "Invoice"], ["express-invoices", "Express Website Invoices"],
   ["orders", "Orders"], ["intercompany", "Intercompany"],
@@ -115,14 +116,6 @@ const defaultWorkerWritePermissions = (sections, current = {}, legacyActions = [
         : legacyRequiresPassword ? "supervisor" : "allow"];
     }),
   )]));
-const currentMonth = today().slice(0, 7);
-const previousMonth = (month) => {
-  const [year, value] = month.split("-").map(Number);
-  const date = new Date(Date.UTC(year, value - 2, 1));
-  return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, "0")}`;
-};
-const monthLabel = (value) => new Date(`${value}-01T00:00:00`).toLocaleDateString("en", { month: "long", year: "numeric", timeZone: "UTC" });
-
 const KPI_SPARKLINES = {
   default: "M0 64C32 61 47 53 73 57s36-19 62-14 40-30 65-19 15 1 20-6",
   up: "M0 55C25 54 37 47 58 47S91 38 112 38S148 27 167 26S199 15 220 10",
@@ -215,22 +208,10 @@ export default function Dashboard() {
   const { user } = useAuth();
   const dedicatedDomain = dedicatedCompanyDomain();
   const [d, setD] = useState(null);
-  const [period, setPeriod] = useState("month");
-  const [customStart, setCustomStart] = useState(`${currentMonth}-01`);
-  const [customEnd, setCustomEnd] = useState(today());
+  const period = "month";
   const [loadingError, setLoadingError] = useState("");
-  const [recalculateError, setRecalculateError] = useState("");
   const [reload, setReload] = useState(0);
   const financialRequestId = useRef(0);
-  const [compareOpen, setCompareOpen] = useState(false);
-  const [compareKind, setCompareKind] = useState("month");
-  const [firstMonth, setFirstMonth] = useState(previousMonth(currentMonth));
-  const [secondMonth, setSecondMonth] = useState(currentMonth);
-  const [firstYear, setFirstYear] = useState(String(Number(currentMonth.slice(0, 4)) - 1));
-  const [secondYear, setSecondYear] = useState(currentMonth.slice(0, 4));
-  const [comparisonResult, setComparisonResult] = useState(null);
-  const [comparisonLoading, setComparisonLoading] = useState(false);
-  const [comparisonError, setComparisonError] = useState("");
   const [workers, setWorkers] = useState([]);
   const [workerListLoading, setWorkerListLoading] = useState(false);
   const [workerListError, setWorkerListError] = useState("");
@@ -245,7 +226,6 @@ export default function Dashboard() {
   const [workerLinkSaving, setWorkerLinkSaving] = useState(false);
   const [workerPassword, setWorkerPassword] = useState("");
   const [workerPasswordSaved, setWorkerPasswordSaved] = useState(false);
-  const [dashboardCalculating, setDashboardCalculating] = useState(false);
   const [workerDraft, setWorkerDraft] = useState({
     name: "", username: "", email: "", worker_role: "", password: "",
     company_id: user?.company_id || "", allowed_sections: ["invoices"], stock_only: false,
@@ -256,9 +236,6 @@ export default function Dashboard() {
   });
   const canManageWorkers = !!(
     user?.is_owner || user?.is_company_owner || user?.role === "owner"
-  );
-  const isGlobalOwner = !!(
-    user?.is_primary_owner && user?.is_owner && !user?.is_worker
   );
 
   useEffect(() => {
@@ -300,17 +277,12 @@ export default function Dashboard() {
     let active = true;
     setD(null);
     setLoadingError("");
-    setRecalculateError("");
     const requestId = ++financialRequestId.current;
-    const params = period === "custom"
-      ? { period, start_date: customStart, end_date: customEnd }
-      : { period };
-    api.getUncached("/dashboard", params)
+    api.getUncached("/dashboard", { period })
       .then((data) => {
         const validData = validateDashboardResponse(data);
         if (active && requestId === financialRequestId.current) {
           setD(validData);
-          setRecalculateError("");
         }
       })
       .catch((error) => {
@@ -324,43 +296,17 @@ export default function Dashboard() {
       active = false;
       window.removeEventListener("erp:data-changed", refreshOnChange);
     };
-  }, [period, customStart, customEnd, reload]);
-
-  const calculateDashboard = async () => {
-    if (dashboardCalculating) return;
-    setDashboardCalculating(true);
-    setLoadingError("");
-    setRecalculateError("");
-    const requestId = ++financialRequestId.current;
-    const params = period === "custom"
-      ? { period, start_date: customStart, end_date: customEnd }
-      : { period };
-    try {
-      const data = validateDashboardResponse(await api.getUncached("/dashboard", params));
-      if (requestId === financialRequestId.current) setD(data);
-    } catch (error) {
-      if (requestId === financialRequestId.current) {
-        const message = apiError(error);
-        setLoadingError(message);
-        setRecalculateError(message);
-        toast.error(message);
-      }
-    } finally {
-      setDashboardCalculating(false);
-    }
-  };
+  }, [reload]);
 
   if (!d && loadingError) return (
     <div className="rounded-xl border border-red-200 bg-red-50 p-5" role="alert">
       <p className="font-semibold text-red-800">Dashboard could not be loaded.</p>
       <p className="mt-1 text-sm text-red-700">{loadingError}</p>
       <button
-        onClick={isGlobalOwner ? calculateDashboard : () => setReload((value) => value + 1)}
-        disabled={dashboardCalculating}
+        onClick={() => setReload((value) => value + 1)}
         className="mt-3 rounded-lg border border-red-300 bg-white px-3 py-2 text-sm font-semibold text-red-700 hover:bg-red-100 disabled:opacity-50"
-        data-testid={isGlobalOwner ? "dashboard-calculate" : undefined}
       >
-        {isGlobalOwner ? (dashboardCalculating ? "Calculating..." : "Calculate Dashboard") : "Try again"}
+        Try again
       </button>
     </div>
   );
@@ -374,36 +320,9 @@ export default function Dashboard() {
     status,
     previousStatus,
   );
-  const periodLabels = { today: "Today", week: "This Week", month: "This Month", year: "This Year", custom: "Custom Period" };
-  const periodLabel = periodLabels[period];
   const periodRange = `${fmtDate(d.period_start)} – ${fmtDate(d.period_end)}`;
   const previousRange = `${fmtDate(d.previous_period_start)} – ${fmtDate(d.previous_period_end)}`;
   const empty = (t) => <p className="text-sm text-slate-400 py-3">{t}</p>;
-  const runCustomComparison = async () => {
-    const first = compareKind === "month" ? firstMonth : firstYear;
-    const second = compareKind === "month" ? secondMonth : secondYear;
-    if (first === second) {
-      setComparisonError("Choose two different periods to compare.");
-      setComparisonResult(null);
-      return;
-    }
-    setComparisonLoading(true);
-    setComparisonError("");
-    try {
-      setComparisonResult(await api.get("/dashboard/compare", { kind: compareKind, first, second }));
-    } catch (error) {
-      setComparisonError(apiError(error));
-      setComparisonResult(null);
-    } finally {
-      setComparisonLoading(false);
-    }
-  };
-  const compareLabel = (entry, kind) => kind === "month" ? monthLabel(entry.value) : entry.value;
-  const comparisonDifference = (a, b) => {
-    const delta = (Number(a) || 0) - (Number(b) || 0);
-    if (delta === 0) return "No difference";
-    return `${delta > 0 ? "+" : "−"}${fmtMoney(Math.abs(delta))}`;
-  };
   const saveWorker = async (event) => {
     event.preventDefault();
     if (workerSaving) return;
@@ -678,68 +597,10 @@ export default function Dashboard() {
         <p className="mt-1 font-display text-base italic text-slate-500">Performance, cash flow and daily operations</p>
         </div>
         <div className="flex flex-wrap gap-2">
-          {isGlobalOwner && <Btn
-            type="button"
-            onClick={calculateDashboard}
-            disabled={dashboardCalculating}
-            data-testid="dashboard-calculate"
-          >
-            <RefreshCw size={16} className={dashboardCalculating ? "animate-spin" : ""} />
-            {dashboardCalculating ? "Calculating..." : "Calculate Dashboard"}
-          </Btn>}
+          {user?.is_primary_owner && user?.is_owner && !user?.is_worker && user?.company_ids?.includes("superiqfoam") && <button type="button" onClick={() => nav("/nexus")} title="Open the authenticated NEXUS command center" className="inline-flex items-center gap-1.5 rounded-md border border-violet-300 bg-violet-50 px-3 py-1.5 text-xs font-semibold text-violet-800 transition hover:border-violet-400 hover:bg-violet-100" data-testid="nexus-owner-button"><span className="h-1.5 w-1.5 rounded-full bg-violet-500" />NEXUS</button>}
           {canManageWorkers && <Btn onClick={() => { setWorkerDraft({ name: "", username: "", email: "", worker_role: "", password: "", company_id: workerCompanyId || user?.company_id || "", allowed_sections: ["invoices"], stock_only: false, is_supervisor: false, warehouse_ids: [], supervisor_password_actions: [], is_admin: false, can_edit_invoice_prices: false, write_permissions: defaultWorkerWritePermissions(["invoices"]) }); setWorkerModalOpen(true); }} data-testid="add-worker-open"><UserPlus size={16} /> Add Worker</Btn>}
         </div>
       </div>
-      <div className="dashboard-period-panel relative z-10 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-white/70 p-2" data-testid="dashboard-period-controls">
-        <div className="flex flex-wrap gap-1.5" role="group" aria-label="Dashboard date range">
-          {[["today", "Today"], ["week", "This week"], ["month", "This month"]].map(([value, label]) => (
-            <button
-              key={value}
-              type="button"
-              onClick={() => setPeriod(value)}
-              aria-pressed={period === value}
-              data-testid={`dashboard-period-${value}`}
-              className={`rounded-lg px-2.5 py-1.5 text-sm font-semibold transition-colors ${period === value ? "bg-primary text-white" : "text-slate-600 hover:bg-slate-100"}`}
-            >
-              {label}
-            </button>
-          ))}
-          <label className="flex items-center gap-2 text-xs font-semibold text-slate-600">
-            More
-            <select
-              value={period === "year" || period === "custom" ? period : ""}
-              onChange={(event) => event.target.value && setPeriod(event.target.value)}
-              data-testid="dashboard-period-select"
-              aria-label="More dashboard periods"
-              className="rounded-lg border border-border bg-white px-2.5 py-1.5 text-sm text-slate-700 outline-none focus:border-primary focus:ring-2 focus:ring-primary/15"
-            >
-              <option value="">More periods</option>
-              <option value="year">This Year</option>
-              <option value="custom">Custom Period</option>
-            </select>
-          </label>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          {period === "custom" && <>
-            <label className="flex items-center gap-2 text-xs font-semibold text-slate-600">
-              From <input type="date" value={customStart} onChange={(event) => setCustomStart(event.target.value)}
-                data-testid="dashboard-custom-start" className="rounded-lg border border-border bg-white px-2 py-1.5 text-sm" />
-            </label>
-            <label className="flex items-center gap-2 text-xs font-semibold text-slate-600">
-              To <input type="date" value={customEnd} onChange={(event) => setCustomEnd(event.target.value)}
-                data-testid="dashboard-custom-end" className="rounded-lg border border-border bg-white px-2 py-1.5 text-sm" />
-            </label>
-          </>}
-          <button onClick={() => setCompareOpen(true)} data-testid="dashboard-compare-open"
-            className="rounded-lg border border-primary/30 bg-white px-2.5 py-1.5 text-sm font-semibold text-primary hover:bg-primary/5">
-            Compare periods
-          </button>
-        </div>
-        <p className="mt-1 w-full text-[11px] text-slate-500">
-          The selected period filters financial results, orders, invoices, attendance, and scheduled deliveries. Stock, balances, and fleet availability show current values.
-        </p>
-      </div>
-
       <Card className="premium-card !mt-4 p-5" data-testid="dashboard-quick-actions">
         <h3 className="font-bold text-slate-800 mb-4 font-display">Quick Actions</h3>
         <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3">
@@ -753,7 +614,6 @@ export default function Dashboard() {
         </div>
       </Card>
 
-        {user?.is_primary_owner && user?.is_owner && !user?.is_worker && user?.company_ids?.includes("superiqfoam") && <button type="button" onClick={() => window.open(`${window.location.origin}/nexus`, "_blank", "noopener,noreferrer")} title="Open the authenticated NEXUS command center" className="inline-flex items-center gap-1.5 rounded-md border border-violet-300 bg-violet-50 px-3 py-1.5 text-xs font-semibold text-violet-800 transition hover:border-violet-400 hover:bg-violet-100" data-testid="nexus-owner-button"><span className="h-1.5 w-1.5 rounded-full bg-violet-500" />NEXUS</button>}
       {canManageWorkers && <Section title="Workers" icon={UserPlus} action={<div className="flex items-center gap-3">
         <label className="flex items-center gap-2 text-xs font-semibold text-slate-600">Company
           <select value={workerCompanyId} onChange={(event) => setWorkerCompanyId(event.target.value)} className="rounded-md border border-input bg-white px-2 py-1.5 text-sm" data-testid="worker-company-filter">
@@ -1027,20 +887,17 @@ export default function Dashboard() {
       <section data-testid="dashboard-monthly-summary">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="text-xs font-bold uppercase tracking-[0.16em] text-primary">Financial Overview · {periodLabel}</h2>
+            <h2 className="text-xs font-bold uppercase tracking-[0.16em] text-primary">Financial Overview</h2>
             <p className="mt-1 text-xs text-slate-500">{periodRange} <span className="text-slate-400">· Previous: {previousRange}</span></p>
           </div>
         </div>
-        {recalculateError && <p className="mb-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800" role="alert">
-          Recalculation failed. The last successful figures remain displayed. {recalculateError}
-        </p>}
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3" data-testid="dashboard-financial-kpis">
           <KPI title="Total Invoiced" value={formatDashboardAmount(periodProfit.total_invoiced, periodProfit.sales_status)} comparison={comparison(periodProfit.total_invoiced, previousProfit.total_invoiced, periodProfit.sales_status, previousProfit.sales_status)} icon={Receipt} tint="bg-blue-50 text-blue-600" onClick={() => nav("/invoices")} sparkline="blue" />
           <KPI title="Payments Received · Revenue" value={formatDashboardAmount(periodProfit.revenue, periodProfit.revenue_status)} comparison={comparison(periodProfit.revenue, previousProfit.revenue, periodProfit.revenue_status, previousProfit.revenue_status)} icon={TrendingUp} tint="bg-emerald-50 text-emerald-600" onClick={() => nav("/invoices")} sparkline="up" />
           <KPI title="GRV Purchases" value={formatDashboardAmount(periodProfit.grv_expenses, periodProfit.grv_status)} comparison={comparison(periodProfit.grv_expenses, previousProfit.grv_expenses, periodProfit.grv_status, previousProfit.grv_status)} icon={Boxes} tint="bg-indigo-50 text-indigo-600" onClick={() => nav("/grv")} sparkline="zigzag" />
           <KPI title="Calculated Salaries" value={formatDashboardAmount(periodProfit.salaries, periodProfit.salaries_status)} comparison={comparison(periodProfit.salaries, previousProfit.salaries, periodProfit.salaries_status, previousProfit.salaries_status)} icon={Banknote} tint="bg-amber-50 text-amber-600" onClick={() => nav("/attendance")} sparkline="down" />
           <KPI title="Expenses" value={formatDashboardAmount(periodProfit.expenses, periodProfit.expenses_status)} comparison={comparison(periodProfit.expenses, previousProfit.expenses, periodProfit.expenses_status, previousProfit.expenses_status)} icon={Banknote} tint="bg-orange-50 text-orange-600" onClick={() => nav("/expenses")} sparkline="down" />
-          <KPI title="Owner-Defined Actual Profit" value={formatDashboardAmount(periodProfit.profit, periodProfit.profit_status)} comparison={comparison(periodProfit.profit, previousProfit.profit, periodProfit.profit_status, previousProfit.profit_status)} icon={Wallet} tint={periodProfit.profit < 0 ? "bg-red-50 text-red-600" : "bg-emerald-50 text-emerald-700"} onClick={() => nav("/expenses")} sparkline="up" />
+          <KPI title="OWNER PROFIT" value={formatDashboardAmount(periodProfit.profit, periodProfit.profit_status)} comparison={comparison(periodProfit.profit, previousProfit.profit, periodProfit.profit_status, previousProfit.profit_status)} icon={Wallet} tint={periodProfit.profit < 0 ? "bg-red-50 text-red-600" : "bg-emerald-50 text-emerald-700"} onClick={() => nav("/expenses")} sparkline="up" />
         </div>
         {!!periodProfit.grv_manual_review_count && <p className="mt-2 text-xs text-amber-800" role="status">
           {periodProfit.grv_manual_review_count} confirmed GRV(s) without a valid Total Including VAT are excluded from financial totals and need manual review.
@@ -1056,9 +913,15 @@ export default function Dashboard() {
           ].filter(Boolean).join("; ") || "some salary source records are incomplete"}.
         </p>}
         {!!periodProfit.profit_unavailable_reasons?.length && <p className="mt-2 text-xs text-amber-800" role="status">
-          Actual Profit cannot be verified because these inputs are incomplete or unavailable: {periodProfit.profit_unavailable_reasons.join(", ")}.
+          OWNER PROFIT cannot be verified because these inputs are incomplete or unavailable: {periodProfit.profit_unavailable_reasons.join(", ")}.
         </p>}
-        <p className="mt-2 text-xs text-slate-400">Actual Profit = (Total Sales + period-end Outstanding Balance + current Zone 2 Stock Value at selling price) − Total Expenses. Total Expenses includes recorded expenses, fleet costs, Buyings, salaries and accepted GRV totals; production costs are excluded.</p>
+        {periodProfit.profit_status === "incomplete" && !periodProfit.profit_unavailable_reasons?.length && <p className="mt-2 text-xs text-amber-800" role="alert">
+          OWNER PROFIT is incomplete, but the ERP API did not provide the missing-source details. Confirm that the Dashboard and ERP API are running the same release.
+        </p>}
+        {periodProfit.profit_status === "partial" && !!periodProfit.profit_excluded_reasons?.length && <p className="mt-2 text-xs text-amber-800" role="status">
+          OWNER PROFIT is calculated from available values; {periodProfit.profit_excluded_reasons.join("; ")}. Missing amounts were not estimated.
+        </p>}
+        <p className="mt-2 text-xs text-slate-400">OWNER PROFIT = Outstanding Balances + Payments Received + Stock Value − Sales − Expenses − GRV − Salaries.</p>
       </section>
 
       <section data-testid="dashboard-business-balances">
@@ -1091,20 +954,8 @@ export default function Dashboard() {
         </section>
       )}
 
-      <section aria-labelledby="dashboard-operations-heading">
-        <h2 id="dashboard-operations-heading" className="mb-3 text-xs font-bold uppercase tracking-[0.16em] text-slate-500">Period Activity &amp; Current Operations</h2>
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
-          {[[`Done ${periodLabel}`, d.completed_today, "/orders"],
-            [`Orders to Send · ${periodLabel}`, d.orders_open_count, "/orders"], [`Urgent Orders · ${periodLabel}`, d.urgent_orders, "/orders"], ["Vehicles Free", `${d.vehicles_available}/${d.vehicles_total}`, "/fleet"],
-            ["Maintenance Due", d.maintenance_due, "/fleet"]].map(([l, v, to]) => (
-            <button key={l} onClick={() => nav(to)} className="premium-button rounded-lg border border-border bg-white/85 p-3 text-left hover:border-primary/50 hover:bg-white transition-colors" data-testid={`op-kpi-${l.toLowerCase().replace(/\s/g, "-")}`}>
-              <p className="text-[9px] font-bold uppercase tracking-[0.12em] text-slate-500">{l}</p><p className="text-xl font-semibold font-mono tabular-nums text-slate-800 mt-1">{v}</p>
-            </button>))}
-        </div>
-      </section>
-
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <Section title={`Orders to Send · ${periodLabel}`} icon={ClipboardList} action={<button onClick={() => nav("/orders")} className="text-xs font-semibold text-primary flex items-center gap-1" data-testid="dash-orders-view">View <ArrowRight size={12} /></button>}>
+        <Section title="Orders to Send" icon={ClipboardList} action={<button onClick={() => nav("/orders")} className="text-xs font-semibold text-primary flex items-center gap-1" data-testid="dash-orders-view">View <ArrowRight size={12} /></button>}>
           {d.orders_to_send?.length ? (
             <div className="space-y-2">{d.orders_to_send.map((o) => (
               <div key={o.id} className="flex justify-between rounded-lg border border-border px-3 py-2" data-testid={`dash-order-${o.id}`}>
@@ -1116,86 +967,6 @@ export default function Dashboard() {
 
       </div>
 
-      <Modal open={compareOpen} onClose={() => setCompareOpen(false)} title="Compare months or years" wide>
-        <div className="space-y-5">
-          <label className="flex items-center gap-3 text-sm font-semibold text-slate-700">
-            Compare by
-            <select value={compareKind} onChange={(event) => { setCompareKind(event.target.value); setComparisonResult(null); setComparisonError(""); }}
-              data-testid="dashboard-compare-kind"
-              className="rounded-lg border border-border bg-white px-3 py-2 text-sm">
-              <option value="month">Month vs month</option>
-              <option value="year">Year vs year</option>
-            </select>
-          </label>
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            {[0, 1].map((index) => (
-              <label key={index} className="space-y-1.5 text-xs font-semibold text-slate-600">
-                {index === 0 ? "First period" : "Second period"}
-                {compareKind === "month" ? (
-                  <input type="month" value={index === 0 ? firstMonth : secondMonth}
-                    onChange={(event) => {
-                      index === 0 ? setFirstMonth(event.target.value) : setSecondMonth(event.target.value);
-                      setComparisonResult(null);
-                      setComparisonError("");
-                    }}
-                    data-testid={`dashboard-compare-month-${index + 1}`}
-                    className="block w-full rounded-lg border border-border bg-white px-3 py-2 text-sm font-normal text-slate-700" />
-                ) : (
-                  <select value={index === 0 ? firstYear : secondYear}
-                    onChange={(event) => {
-                      index === 0 ? setFirstYear(event.target.value) : setSecondYear(event.target.value);
-                      setComparisonResult(null);
-                      setComparisonError("");
-                    }}
-                    data-testid={`dashboard-compare-year-${index + 1}`}
-                    className="block w-full rounded-lg border border-border bg-white px-3 py-2 text-sm font-normal text-slate-700">
-                    {Array.from({ length: Math.max(1, Number(currentMonth.slice(0, 4)) - 1999) }, (_, offset) => String(Number(currentMonth.slice(0, 4)) - offset))
-                      .map((year) => <option key={year} value={year}>{year}</option>)}
-                  </select>
-                )}
-              </label>
-            ))}
-          </div>
-          <div className="flex justify-end">
-            <button onClick={runCustomComparison} disabled={comparisonLoading} data-testid="dashboard-compare-run"
-              className="rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-white hover:opacity-90 disabled:opacity-60">
-              {comparisonLoading ? "Comparing..." : "Compare"}
-            </button>
-          </div>
-          {comparisonError && <p role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">{comparisonError}</p>}
-          {comparisonResult && (
-            <div className="space-y-3" data-testid="dashboard-compare-results">
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                {[comparisonResult.first, comparisonResult.second].map((entry) => (
-                  <div key={entry.value} className="rounded-xl border border-border bg-slate-50/70 p-4">
-                    <h3 className="font-bold text-slate-800">{compareLabel(entry, comparisonResult.kind)}</h3>
-                    <p className="mt-1 text-xs text-slate-500">{fmtDate(entry.start)} – {fmtDate(entry.end)}</p>
-                    <dl className="mt-3 space-y-2 text-sm">
-                      <div className="flex justify-between gap-2"><dt className="text-slate-500">Total Invoiced</dt><dd className="font-mono font-semibold">{fmtMoney(entry.total_invoiced)}</dd></div>
-                      <div className="flex justify-between gap-2"><dt className="text-slate-500">Revenue</dt><dd className="font-mono font-semibold">{fmtMoney(entry.revenue)}</dd></div>
-                      <div className="flex justify-between gap-2"><dt className="text-slate-500">Buyings</dt><dd className="font-mono">{fmtMoney(entry.buyings)}</dd></div>
-                      <div className="flex justify-between gap-2"><dt className="text-slate-500">GRV Purchases</dt><dd className="font-mono">{fmtMoney(entry.grv_expenses)}</dd></div>
-                      <div className="flex justify-between gap-2"><dt className="text-slate-500">Salaries</dt><dd className="font-mono">{fmtMoney(entry.salaries)}</dd></div>
-                      <div className="flex justify-between gap-2"><dt className="text-slate-500">Expenses</dt><dd className="font-mono">{fmtMoney(entry.expenses)}</dd></div>
-                      <div className="flex justify-between gap-2 border-t border-border pt-2"><dt className="font-semibold text-slate-700">Final Profit</dt><dd className="font-mono font-bold">{fmtMoney(entry.profit)}</dd></div>
-                    </dl>
-                  </div>
-                ))}
-              </div>
-              <div className="rounded-lg border border-primary/15 bg-primary/5 px-4 py-3 text-sm">
-                <span className="font-semibold text-slate-700">Difference (second − first): </span>
-                Total Invoiced {comparisonDifference(comparisonResult.second.total_invoiced, comparisonResult.first.total_invoiced)} ·
-                Revenue {comparisonDifference(comparisonResult.second.revenue, comparisonResult.first.revenue)} ·
-                Buyings {comparisonDifference(comparisonResult.second.buyings, comparisonResult.first.buyings)} ·
-                GRV Purchases {comparisonDifference(comparisonResult.second.grv_expenses, comparisonResult.first.grv_expenses)} ·
-                Salaries {comparisonDifference(comparisonResult.second.salaries, comparisonResult.first.salaries)} ·
-                Expenses {comparisonDifference(comparisonResult.second.expenses, comparisonResult.first.expenses)} ·
-                Final Profit {comparisonDifference(comparisonResult.second.profit, comparisonResult.first.profit)}
-              </div>
-            </div>
-          )}
-        </div>
-      </Modal>
     </div>
   );
 }

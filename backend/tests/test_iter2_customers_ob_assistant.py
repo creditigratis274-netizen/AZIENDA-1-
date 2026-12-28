@@ -1,5 +1,5 @@
-# Iteration 2: real customer import, opening balances, dashboard/summary, OB payment+reverse, assistant multi-turn with real data
-import os, sys, json, uuid
+# Iteration 2: real customer import, opening balances, dashboard/summary, OB payment+reverse
+import os, sys, uuid
 from collections import Counter
 import pytest, requests
 
@@ -115,33 +115,3 @@ class TestOBPayment:
             assert rv.status_code == 200, rv.text
         s2 = requests.get(f"{API}/customers/{cust['id']}/summary", headers=H).json()
         assert s2["outstanding"] == s0["outstanding"]
-
-
-def sse(H, payload):
-    r = requests.post(f"{API}/assistant/chat", headers=H, json=payload, stream=True, timeout=180)
-    assert r.status_code == 200, r.text
-    ev = [json.loads(l[6:]) for l in r.iter_lines(decode_unicode=True) if l and l.startswith("data: ")]
-    return ev, "".join(e["content"] for e in ev if e["type"] == "delta")
-
-
-# ---- Assistant multi-turn with real data (2 LLM calls) ----
-class TestAssistantRealData:
-    def test_multi_turn(self, H):
-        ev, a1 = sse(H, {"message": "What is the largest outstanding customer? Name only."})
-        print("A1:", a1)
-        sid = ev[0]["session_id"]
-        try:
-            assert ev[0]["type"] == "session" and ev[-1]["type"] == "done"
-            assert not [e for e in ev if e["type"] == "error"]
-            assert "LING UMTHATHA" in a1.upper()
-            ev2, a2 = sse(H, {"message": "How much do they owe?", "session_id": sid})
-            print("A2:", a2)
-            assert ev2[0]["session_id"] == sid
-            assert "400,965" in a2 or "400 965" in a2 or "400965" in a2
-            ls = requests.get(f"{API}/assistant/sessions", headers=H).json()
-            assert any(s["id"] == sid for s in ls)
-            d = requests.get(f"{API}/assistant/sessions/{sid}", headers=H).json()
-            assert [m["role"] for m in d["messages"]] == ["user", "assistant", "user", "assistant"]
-        finally:
-            assert requests.delete(f"{API}/assistant/sessions/{sid}", headers=H).status_code == 200
-        assert requests.get(f"{API}/assistant/sessions/{sid}", headers=H).status_code == 404

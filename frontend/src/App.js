@@ -200,7 +200,8 @@ function Protected({ children }) {
         : warehousePath === "production-chemical-balance" ? "warehouse-a"
         : ["A", "B", "C"].includes(warehousePath) ? `warehouse-${warehousePath.toLowerCase()}`
           : null;
-    const section = location.pathname.startsWith("/express-invoices") ? "express-invoices"
+    const section = location.pathname === "/" ? "dashboard"
+      : location.pathname.startsWith("/express-invoices") ? "express-invoices"
       : location.pathname.startsWith("/express-client-payments") ? "express-client-payments"
         : location.pathname.startsWith("/intercompany") ? "intercompany"
         : location.pathname.startsWith("/invoices") ? "invoices"
@@ -227,6 +228,7 @@ function Protected({ children }) {
         && allowedSections.some((section) => ["chemicals-quantity", "chemical-usage-log"].includes(section)));
     if (!section || (section === "superiqfoam-monthly-sheet" ? !hasMonthlySheetAccess : !allowedSections.includes(section))) {
       const landingPath = [
+        ["dashboard", "/"],
         ["express-invoices", "/express-invoices"],
         ["express-client-payments", "/express-client-payments"],
         ["intercompany", "/intercompany"],

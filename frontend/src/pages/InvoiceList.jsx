@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { fmtMoney, fmtDate, fmtDateTime, STATUS_META, documentFilename, today } from "@/lib/format";
 import { Card, Btn, Input, Badge, PageHeader, Empty, Modal } from "@/components/common";
-import { Eye, FileText, Package, Search, Plus, Pencil, Trash2, Download, RotateCcw, Archive, Link2Off, RefreshCw, LoaderCircle, Printer, Send, Building2 } from "lucide-react";
+import { Eye, FileText, Package, Search, Plus, Pencil, Trash2, Download, RotateCcw, Archive, Link2Off, RefreshCw, LoaderCircle, Printer, Send, Building2, Copy } from "lucide-react";
 import { toast } from "sonner";
 import { api, apiError } from "@/lib/api";
 import { useAuth } from "@/context/AuthContext";
@@ -54,6 +54,7 @@ function WhatsAppIcon({ size }) {
 export default function InvoiceList({ express = false }) {
   const { user } = useAuth();
   const [sp, setSp] = useSearchParams();
+  const isGlobalOwner = Boolean(user?.is_primary_owner && user?.is_owner && !user?.is_worker);
   const isInvoiceOwner = user?.is_owner || user?.is_company_owner || user?.role === "owner";
   const canAccessInvoiceArchive = Boolean(isInvoiceOwner);
   const canManageInvoices = user?.is_admin || user?.role === "admin" || user?.is_owner
@@ -97,7 +98,14 @@ export default function InvoiceList({ express = false }) {
   const [dailyItems, setDailyItems] = useState(null);
   const [dailyItemsLoading, setDailyItemsLoading] = useState(false);
   const [dailyItemsError, setDailyItemsError] = useState("");
+  const [stockFromOpen, setStockFromOpen] = useState(false);
+  const [stockFromText, setStockFromText] = useState("");
+  const [stockPreview, setStockPreview] = useState(null);
+  const [stockPreviewError, setStockPreviewError] = useState("");
+  const [stockPreviewLoading, setStockPreviewLoading] = useState(false);
+  const [stockConfirming, setStockConfirming] = useState(false);
   const [showArchived, setShowArchived] = useState(false);
+  const canSelectInvoicesForDeletion = canManageInvoices && (!showArchived || isGlobalOwner);
   const [showQuotations, setShowQuotations] = useState(() => sp.get("show_quotations") === "1");
   const [page, setPage] = useState(1);
   const [reload, setReload] = useState(0);
@@ -906,7 +914,7 @@ export default function InvoiceList({ express = false }) {
     } catch (e) { toast.error(apiError(e)); }
   };
   const permanentlyDelete = async (reversePayments) => {
-    if (!permanentDeleteRequest || !canAccessInvoiceArchive || !showArchived) return;
+    if (!permanentDeleteRequest || !isGlobalOwner || !showArchived) return;
     try {
       if (permanentDeleteRequest.ids.length === 1) {
         const [id] = permanentDeleteRequest.ids;
@@ -939,7 +947,7 @@ export default function InvoiceList({ express = false }) {
     }
   };
   const requestPermanentDeleteMany = (ids) => {
-    if (!canAccessInvoiceArchive || !showArchived || ids.length === 0) return;
+    if (!isGlobalOwner || !showArchived || ids.length === 0) return;
     const invoices = ids.map((id) => list.find((invoice) => invoice.id === id)).filter(Boolean);
     setPermanentDeleteRequest({
       ids,
@@ -1008,6 +1016,80 @@ export default function InvoiceList({ express = false }) {
   const rangeStart = total === 0 ? 0 : (page - 1) * 50 + 1;
   const rangeEnd = Math.min(page * 50, total);
   const statusDate = today();
+  const parseStockPastedLines = (text) => {
+    const rows = String(text || "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+    if (rows.length === 0) return [];
+    const hasHeader = /^product\s*\t/i.test(rows[0]);
+    const dataRows = hasHeader ? rows.slice(1) : rows;
+    return dataRows.map((row) => {
+      const columns = row.split("\t").map((value) => value.trim());
+      return {
+        product: columns[0] || "",
+        size: columns[1] || "",
+        category: columns[2] || "",
+        sku: columns[3] || "",
+        product_id: columns[4] || "",
+        quantity: Number(columns[5]),
+      };
+    }).filter((line) => Number.isFinite(line.quantity) && line.quantity > 0);
+  };
+  const previewStockDeduction = async () => {
+    const lines = parseStockPastedLines(stockFromText);
+    if (lines.length === 0) {
+      setStockPreviewError("Paste at least one valid TSV row with a quantity.");
+      return;
+    }
+    setStockPreviewLoading(true);
+    setStockPreviewError("");
+    try {
+      const preview = await api.post("/stock/outgoing-deduction/preview", {
+        report_date: dailyItemsDate,
+        lines,
+      });
+      setStockPreview(preview);
+    } catch (error) {
+      setStockPreview(null);
+      setStockPreviewError(apiError(error));
+    } finally {
+      setStockPreviewLoading(false);
+    }
+  };
+  const confirmStockDeduction = async () => {
+    if (!stockPreview) return;
+    const lines = parseStockPastedLines(stockFromText).map((line) => {
+      const row = stockPreview.rows.find((previewRow) =>
+        previewRow.product === line.product
+        && previewRow.size === line.size
+        && previewRow.category === line.category
+        && previewRow.sku === line.sku
+        && previewRow.product_id === line.product_id
+      );
+      return { ...line, stock_id: row?.stock_id || null };
+    });
+    if (stockPreview.manual_resolution_required || lines.some((line, index) =>
+      stockPreview.rows[index]?.match_status !== "matched"
+      && stockPreview.rows[index]?.additional_deduction > 0
+    )) {
+      setStockPreviewError("Resolve every unmatched or ambiguous product before confirming.");
+      return;
+    }
+    setStockConfirming(true);
+    setStockPreviewError("");
+    try {
+      await api.post("/stock/outgoing-deduction/confirm", {
+        report_date: dailyItemsDate,
+        confirm: true,
+        lines,
+      });
+      toast.success("Stock deduction completed");
+      setStockFromOpen(false);
+      setStockPreview(null);
+    } catch (error) {
+      setStockPreviewError(apiError(error));
+    } finally {
+      setStockConfirming(false);
+    }
+  };
   return (
     <div>
       <PageHeader
@@ -1034,7 +1116,7 @@ export default function InvoiceList({ express = false }) {
               }}
               data-testid={express ? "express-invoice-summary-open" : "invoice-summary-open"}
             ><FileText size={16} /> Invoice Summary</Btn>}
-            {user?.company_id === "superiqfoam" && <Btn
+            {!express && <Btn
               className="whitespace-nowrap"
               variant="outline"
               onClick={() => {
@@ -1045,10 +1127,20 @@ export default function InvoiceList({ express = false }) {
               }}
               data-testid={express ? "express-daily-items-open" : "invoice-daily-items-open"}
             ><Package size={16} /> Today's Outgoing Pieces</Btn>}
+            {!express && <Btn
+              className="whitespace-nowrap"
+              variant="outline"
+              onClick={() => {
+                setStockFromText("");
+                setStockPreview(null);
+                setStockPreviewError("");
+                setStockFromOpen(true);
+              }}
+              data-testid="from-stock-open"
+            ><Package size={16} /> - from stock</Btn>}
           </div>
         </div>
       </PageHeader>
-
       {!express && <div className="mb-4 flex gap-2 border-b border-border" role="tablist" aria-label="Invoice sections">
         <button
           type="button"
@@ -1176,7 +1268,7 @@ export default function InvoiceList({ express = false }) {
         To print multiple {showQuotations ? "quotations" : "invoices"} together, select the checkboxes in the first column, then click <strong>Print Selected</strong>.
       </p>
 
-      {canManageInvoices && (!showArchived || canAccessInvoiceArchive) && sel.length > 0 && <div className="flex items-center justify-between rounded-xl border border-amber-200 bg-amber-50 px-4 py-2" data-testid="bulk-bar">
+      {canSelectInvoicesForDeletion && (!showArchived || canAccessInvoiceArchive) && sel.length > 0 && <div className="flex items-center justify-between rounded-xl border border-amber-200 bg-amber-50 px-4 py-2" data-testid="bulk-bar">
         <span className="text-sm font-semibold text-amber-800">{sel.length} selected</span>
         <Btn variant="danger" onClick={() => showArchived ? requestPermanentDeleteMany(sel) : removeMany(sel)} data-testid="bulk-delete-btn">
           <Trash2 size={15} /> {showArchived ? "Permanently delete selected" : "Delete selected"}
@@ -1211,7 +1303,7 @@ export default function InvoiceList({ express = false }) {
                             data-testid="select-all-invoices-for-print"
                           />
                         </th>
-                        {canManageInvoices && <th className="px-3 py-3 w-8">
+                        {canSelectInvoicesForDeletion && <th className="px-3 py-3 w-8">
                           <input
                             type="checkbox"
                             checked={sel.length > 0 && sel.length === list.filter((i) => showArchived ? i.archived : !i.archived && i.status === "draft").length}
@@ -1238,7 +1330,7 @@ export default function InvoiceList({ express = false }) {
               <tbody>{list.map((i) => (
                 <tr key={i.id} className="border-b border-border/60 hover:bg-slate-50 cursor-pointer" onClick={() => i.archived ? view(i.id) : nav(`${listPath}/${i.id}`)} data-testid={`invoice-row-${i.id}`}>
                   <td className="px-3" onClick={(event) => event.stopPropagation()}><input type="checkbox" className="h-5 w-5 accent-primary" checked={printSel.includes(i.id)} onChange={() => togglePrintSelection(i.id)} aria-label={`Select ${documentLabel} ${i.number || (showQuotations ? "quotation" : "draft")} for printing`} data-testid={`select-invoice-for-print-${i.id}`} /></td>
-                  {canManageInvoices && <td className="px-3" onClick={(e) => e.stopPropagation()}>{(showArchived ? i.archived : !i.archived && i.status === "draft") && <input type="checkbox" checked={sel.includes(i.id)} onChange={() => toggle(i.id)} data-testid={`select-invoice-${i.id}`} />}</td>}
+                  {canSelectInvoicesForDeletion && <td className="px-3" onClick={(e) => e.stopPropagation()}>{(showArchived ? i.archived : !i.archived && i.status === "draft") && <input type="checkbox" checked={sel.includes(i.id)} onChange={() => toggle(i.id)} data-testid={`select-invoice-${i.id}`} />}</td>}
                   <td className="px-4 py-3 font-mono font-semibold text-slate-700">{i.number || (i.document_type === "quotation" ? "Quotation" : "DRAFT")}{i.archived && <span className="ml-2 inline-block rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-800 font-sans">Archived</span>}{i.opening_balance && <span className="ml-2 inline-block rounded-full border border-violet-200 bg-violet-50 px-2 py-0.5 text-[10px] font-semibold text-violet-700 font-sans" data-testid={`opening-badge-${i.id}`}>Opening Balance</span>}</td>
                   <td className="px-4 text-slate-600">{i.customer_name}{i.customer_deleted && <Badge cls="ml-2 border-red-200 bg-red-50 text-red-700">Deleted customer</Badge>}</td>
                   <td className="px-4 text-slate-500">{fmtDate(i.date)}</td>
@@ -1258,7 +1350,7 @@ export default function InvoiceList({ express = false }) {
                       <>
                         {canManageInvoices && canAccessInvoiceArchive && <>
                           <button onClick={(e) => { e.stopPropagation(); restore(i.id); }} data-testid={`restore-invoice-row-${i.id}`} title={`Restore ${documentLabel}`} aria-label={`Restore ${documentLabel} ${i.number || (showQuotations ? "quotation" : "draft")}`} className="ml-2 inline-flex items-center rounded-lg border border-emerald-200 px-2 py-1 text-emerald-700 hover:bg-emerald-50"><RotateCcw size={12} /></button>
-                          {showArchived && canAccessInvoiceArchive && <button onClick={(e) => { e.stopPropagation(); setPermanentDeleteRequest({ ids: [i.id], invoices: [i], hasPaymentHistory: i.has_payment_history }); }} data-testid={`permanently-delete-invoice-row-${i.id}`} title={`Permanently delete ${documentLabel}`} aria-label={`Permanently delete ${documentLabel} ${i.number || (showQuotations ? "quotation" : "draft")}`} className="ml-2 inline-flex items-center gap-1 rounded-lg border border-red-200 px-2 py-1 text-red-600 hover:bg-red-50"><Trash2 size={12} /><span>Delete permanently</span></button>}
+                          {showArchived && isGlobalOwner && <button onClick={(e) => { e.stopPropagation(); setPermanentDeleteRequest({ ids: [i.id], invoices: [i], hasPaymentHistory: i.has_payment_history }); }} data-testid={`permanently-delete-invoice-row-${i.id}`} title={`Permanently delete ${documentLabel}`} aria-label={`Permanently delete ${documentLabel} ${i.number || (showQuotations ? "quotation" : "draft")}`} className="ml-2 inline-flex items-center gap-1 rounded-lg border border-red-200 px-2 py-1 text-red-600 hover:bg-red-50"><Trash2 size={12} /><span>Delete permanently</span></button>}
                         </>}
                       </>
                     ) : i.status !== "void" && (
@@ -1423,6 +1515,120 @@ export default function InvoiceList({ express = false }) {
       </Modal>
 
       <Modal
+        open={stockFromOpen}
+        onClose={() => {
+          if (!stockConfirming) setStockFromOpen(false);
+        }}
+        title="- from stock"
+        wide
+      >
+        <div className="space-y-4">
+          <p className="text-sm text-slate-600">
+            Paste the TSV copied from Today's Outgoing Pieces. The date is taken from the selected outgoing-date view.
+          </p>
+          <textarea
+            className="min-h-32 w-full rounded-md border border-border px-3 py-2 font-mono text-xs"
+            value={stockFromText}
+            onChange={(event) => {
+              setStockFromText(event.target.value);
+              setStockPreview(null);
+              setStockPreviewError("");
+            }}
+            placeholder={"Product\tSize\tCategory\tSKU\tProduct ID\tQuantity PCS"}
+            data-testid="from-stock-paste"
+          />
+          <div className="flex justify-end">
+            <Btn type="button" onClick={previewStockDeduction} disabled={stockPreviewLoading}>
+              {stockPreviewLoading ? "Checking..." : "Preview"}
+            </Btn>
+          </div>
+          {stockPreviewError && <p className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700" role="alert">{stockPreviewError}</p>}
+          {stockPreview?.has_lower_cumulative && (
+            <p className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800" role="alert">
+              The pasted cumulative total is lower than previously deducted. No stock will be added back. Obtain a separate authorized correction.
+            </p>
+          )}
+          {stockPreview?.has_shortage && (
+            <p className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700" role="alert">
+              Stock is insufficient. Missing pieces will be recorded as PCS OUT after explicit confirmation.
+            </p>
+          )}
+          {stockPreview && (
+            <div className="overflow-x-auto rounded-lg border border-border">
+              <table className="w-full text-sm" data-testid="from-stock-preview">
+                <thead className="bg-slate-50 text-left text-xs text-slate-500">
+                  <tr>
+                    <th className="px-3 py-2">Product</th>
+                    <th className="px-3 py-2">Size</th>
+                    <th className="px-3 py-2">Category</th>
+                    <th className="px-3 py-2 text-right">Requested PCS</th>
+                    <th className="px-3 py-2 text-right">Current Stock</th>
+                    <th className="px-3 py-2 text-right">PCS to Deduct</th>
+                    <th className="px-3 py-2 text-right">Shortage</th>
+                    <th className="px-3 py-2 text-right">Resulting Stock</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {stockPreview.rows.map((row, index) => (
+                    <tr key={`${row.identity}-${index}`} className="border-t border-border/60">
+                      <td className="px-3 py-2">
+                        {row.product}
+                        {row.match_status !== "matched" && row.additional_deduction > 0 && (
+                          <select
+                            className="mt-1 block w-full rounded border border-border px-2 py-1 text-xs"
+                            value={row.stock_id || ""}
+                            onChange={(event) => {
+                              const stockId = event.target.value;
+                              setStockPreview((current) => ({
+                                ...current,
+                                manual_resolution_required: current.rows.map((item, itemIndex) =>
+                                  itemIndex === index ? { ...item, stock_id: stockId, match_status: "matched" } : item
+                                ).some((item) => item.match_status !== "matched" && item.additional_deduction > 0),
+                                rows: current.rows.map((item, itemIndex) =>
+                                  itemIndex === index ? { ...item, stock_id: stockId, match_status: "matched" } : item
+                                ),
+                              }));
+                            }}
+                          >
+                            <option value="">Choose a stock product</option>
+                            {row.matches.map((match) => (
+                              <option key={match.stock_id} value={match.stock_id}>
+                                {match.product} · {match.size} · {match.category}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                      </td>
+                      <td className="px-3 py-2">{row.size}</td>
+                      <td className="px-3 py-2">{row.category}</td>
+                      <td className="px-3 py-2 text-right font-mono">{row.requested_pcs}</td>
+                      <td className="px-3 py-2 text-right font-mono">{row.current_stock}</td>
+                      <td className="px-3 py-2 text-right font-mono">{row.pcs_to_deduct}</td>
+                      <td className="px-3 py-2 text-right font-mono text-red-700">{row.shortage}</td>
+                      <td className="px-3 py-2 text-right font-mono">{row.resulting_stock}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          {stockPreview && (
+            <div className="flex justify-end gap-2">
+              <Btn type="button" variant="outline" onClick={() => setStockFromOpen(false)} disabled={stockConfirming}>Cancel</Btn>
+              <Btn
+                type="button"
+                onClick={confirmStockDeduction}
+                disabled={stockConfirming || stockPreview.manual_resolution_required || stockPreview.has_lower_cumulative}
+                data-testid="confirm-from-stock"
+              >
+                {stockConfirming ? "Applying..." : "Confirm deduction"}
+              </Btn>
+            </div>
+          )}
+        </div>
+      </Modal>
+
+      <Modal
         open={dailyItemsOpen}
         onClose={() => setDailyItemsOpen(false)}
         title={express ? "Today's Express Outgoing Pieces" : "Today's Outgoing Pieces"}
@@ -1457,6 +1663,7 @@ export default function InvoiceList({ express = false }) {
                         <th className="px-3 py-2">Product</th>
                         <th className="px-3 py-2">Category</th>
                         <th className="px-3 py-2">Measure</th>
+                        <th className="px-3 py-2">SKU / ID</th>
                         <th className="px-3 py-2 text-right">Quantity</th>
                       </tr>
                     </thead>
@@ -1466,6 +1673,7 @@ export default function InvoiceList({ express = false }) {
                           <td className="px-3 py-2">{item.product}</td>
                           <td className="px-3 py-2">{item.category}</td>
                           <td className="px-3 py-2">{item.size}</td>
+                          <td className="px-3 py-2 font-mono">{item.sku || item.product_id || "—"}</td>
                           <td className="px-3 py-2 text-right font-mono font-semibold">
                             {Number(item.quantity).toLocaleString(undefined, { maximumFractionDigits: 2 })}
                           </td>
@@ -1475,6 +1683,25 @@ export default function InvoiceList({ express = false }) {
                   </table>
                 </div>
               )}
+              {dailyItems.items.length > 0 && <div className="flex justify-end">
+                <Btn
+                  type="button"
+                  variant="outline"
+                  onClick={async () => {
+                    const lines = dailyItems.items.map((item) =>
+                      [item.product, item.size, item.category, item.sku || "", item.product_id || "", Number(item.quantity)].join("\t")
+                    );
+                    const tsv = ["Product\tSize\tCategory\tSKU\tProduct ID\tQuantity PCS", ...lines].join("\n");
+                    try {
+                      await navigator.clipboard.writeText(tsv);
+                      toast.success("Outgoing pieces copied");
+                    } catch {
+                      toast.error("Could not access the clipboard");
+                    }
+                  }}
+                  data-testid="daily-items-copy"
+                ><Copy size={16} /> COPY</Btn>
+              </div>}
             </>
           )}
         </div>

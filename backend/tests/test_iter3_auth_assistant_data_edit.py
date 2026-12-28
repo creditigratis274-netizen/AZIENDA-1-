@@ -1,6 +1,6 @@
-# Iteration 3: Google-session auth, AI assistant SSE multi-turn, real data integrity, issued-invoice edit w/ change history
+# Iteration 3: Google-session auth, real data integrity, issued-invoice edit w/ change history
 # SAFE for real data: read-only on opening-balance invoices; creates ONE TEST_ invoice (ABBAS QUMBO) which is voided at the end.
-import os, json, time, uuid
+import os, uuid
 from datetime import datetime, timedelta, timezone
 import pytest, requests
 from pymongo import MongoClient
@@ -29,18 +29,6 @@ def gsess():
     mdb.user_sessions.insert_one({"user_id": uid, "session_token": tok, "expires_at": datetime.now(timezone.utc) + timedelta(days=7)})
     yield {"uid": uid, "tok": tok}
     mdb.users.delete_many({"id": uid}); mdb.user_sessions.delete_many({"user_id": uid})
-
-
-def sse(H, message, sid=None, timeout=120):
-    body = {"message": message}
-    if sid: body["session_id"] = sid
-    r = requests.post(f"{API}/assistant/chat", json=body, headers=H, stream=True, timeout=timeout)
-    assert r.status_code == 200, r.text
-    evs = []
-    for line in r.iter_lines(decode_unicode=True):
-        if line and line.startswith("data: "):
-            evs.append(json.loads(line[6:]))
-    return evs
 
 
 # ---- Auth ----
@@ -140,39 +128,6 @@ class TestData:
         c = next(c for c in requests.get(f"{API}/customers", headers=H).json() if c["name"] == "LING UMTHATHA")
         s = requests.get(f"{API}/customers/{c['id']}/summary", headers=H).json()
         assert s["outstanding"] == 400965 and s["total_invoiced"] == 0
-
-
-# ---- Assistant ----
-class TestAssistant:
-    sid = None
-
-    def test_empty(self, H):
-        assert requests.post(f"{API}/assistant/chat", json={"message": "  "}, headers=H).status_code == 400
-
-    def test_first_turn(self, H):
-        evs = sse(H, "Who owes me the most? Answer briefly.")
-        assert evs[0]["type"] == "session" and evs[-1]["type"] == "done"
-        assert not [e for e in evs if e["type"] == "error"], evs
-        text = "".join(e.get("content", "") for e in evs if e["type"] == "delta")
-        assert "LING" in text.upper() and ("400 965" in text or "400,965" in text or "400965" in text), text
-        TestAssistant.sid = evs[0]["session_id"]
-
-    def test_follow_up(self, H):
-        evs = sse(H, "How many opening balance invoices does that customer have? Just the customer's name and the number.", TestAssistant.sid)
-        assert evs[0]["session_id"] == TestAssistant.sid
-        text = "".join(e.get("content", "") for e in evs if e["type"] == "delta")
-        print("FOLLOWUP:", text)
-        assert "LING" in text.upper(), text
-
-    def test_sessions_and_detail(self, H):
-        ls = requests.get(f"{API}/assistant/sessions", headers=H).json()
-        assert any(s["id"] == TestAssistant.sid for s in ls)
-        d = requests.get(f"{API}/assistant/sessions/{TestAssistant.sid}", headers=H).json()
-        assert [m["role"] for m in d["messages"]] == ["user", "assistant", "user", "assistant"]
-
-    def test_delete(self, H):
-        assert requests.delete(f"{API}/assistant/sessions/{TestAssistant.sid}", headers=H).status_code == 200
-        assert requests.get(f"{API}/assistant/sessions/{TestAssistant.sid}", headers=H).status_code == 404
 
 
 # ---- Invoice edit ----

@@ -11,8 +11,8 @@ import {
 } from "lucide-react";
 import { useAuth } from "@/context/AuthContext";
 import { api, apiError } from "@/lib/api";
-import { companyProfileName } from "@/lib/company";
 import { fmtMoney } from "@/lib/format";
+import { salesProfitChartData } from "@/lib/salesProfitChart.mjs";
 
 const SECTION_ITEMS = [
   ["overview", "Financial Overview", BarChart3],
@@ -105,9 +105,7 @@ function DataState({ loading, error, empty, children }) {
 export default function SalesProfit() {
   const reduceMotion = useReducedMotion();
   const { user } = useAuth();
-  const activeCompany = user?._active_company_id || user?.company_id;
-  const [companyId, setCompanyId] = useState(activeCompany);
-  const [profiles, setProfiles] = useState([]);
+  const companyId = user?._active_company_id || user?.company_id;
   const [section, setSection] = useState("overview");
   const [period, setPeriod] = useState("current");
   const [customStart, setCustomStart] = useState(`${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, "0")}-01`);
@@ -125,13 +123,6 @@ export default function SalesProfit() {
   const [salesIncrease, setSalesIncrease] = useState(10);
   const [transportDecrease, setTransportDecrease] = useState(15);
   const [salaryIncrease, setSalaryIncrease] = useState(5);
-
-  useEffect(() => {
-    if (!user?.can_switch_company || user?.is_worker) return;
-    api.getUncached("/companies/profiles")
-      .then((rows) => setProfiles((rows || []).filter((row) => (user.company_ids || []).includes(row.id))))
-      .catch(() => setProfiles([]));
-  }, [user]);
 
   useEffect(() => {
     let active = true;
@@ -154,12 +145,10 @@ export default function SalesProfit() {
   const summary = report?.summary || {};
   const transactions = report?.transactions || {};
   const previousSummary = report?.previous_period?.summary || {};
-  const chartData = useMemo(() => (report?.daily || []).map((day) => ({
-    date: day.date?.slice(5),
-    revenue: Number(day.sales || 0),
-    expenses: Number(day.expenses || 0),
-    profit: Number(day.profit || 0),
-  })), [report]);
+  const chartData = useMemo(
+    () => salesProfitChartData(report?.daily, period),
+    [period, report],
+  );
 
   const salesByCustomer = useMemo(() => groupBy(transactions.invoices, "customer_name"), [transactions.invoices]);
   const salesByProduct = useMemo(() => {
@@ -236,24 +225,25 @@ export default function SalesProfit() {
   const trendChart = (
     <div className="sales-profit-panel sales-profit-chart-panel">
       <div className="sales-profit-panel-heading">
-        <div><h2>Profit Trend</h2><p>Revenue, expenses and profit for the selected period</p></div>
-        <div className="sales-profit-legend"><span className="sales-profit-revenue" />Revenue<span className="sales-profit-expense" />Expenses<span className="sales-profit-profit" />Profit</div>
+        <div><h2>Payments, Expenses &amp; Invoiced</h2><p>{period === "year" ? "Monthly totals with activity" : "Daily payments received, expenses and invoiced totals"}</p></div>
+        <div className="sales-profit-legend"><span className="sales-profit-payment" />Payments<span className="sales-profit-expense" />Expenses<span className="sales-profit-invoiced" />Invoiced</div>
       </div>
       <DataState loading={loading} error={error} empty={!chartData.length}>
         <div className="h-[260px]">
           <ResponsiveContainer width="100%" height="100%">
             <AreaChart data={chartData} margin={{ top: 10, right: 8, left: 0, bottom: 0 }}>
               <defs>
-                <linearGradient id="salesProfitRevenue" x1="0" y1="0" x2="0" y2="1"><stop offset="5%" stopColor="#5ca0ff" stopOpacity={0.35}/><stop offset="95%" stopColor="#5ca0ff" stopOpacity={0}/></linearGradient>
-                <linearGradient id="salesProfitProfit" x1="0" y1="0" x2="0" y2="1"><stop offset="5%" stopColor="#28d7a3" stopOpacity={0.35}/><stop offset="95%" stopColor="#28d7a3" stopOpacity={0}/></linearGradient>
+                <linearGradient id="salesProfitPayments" x1="0" y1="0" x2="0" y2="1"><stop offset="5%" stopColor="#39ff88" stopOpacity={0.3}/><stop offset="95%" stopColor="#39ff88" stopOpacity={0}/></linearGradient>
+                <linearGradient id="salesProfitExpenses" x1="0" y1="0" x2="0" y2="1"><stop offset="5%" stopColor="#ff365e" stopOpacity={0.24}/><stop offset="95%" stopColor="#ff365e" stopOpacity={0}/></linearGradient>
+                <linearGradient id="salesProfitInvoiced" x1="0" y1="0" x2="0" y2="1"><stop offset="5%" stopColor="#315bff" stopOpacity={0.25}/><stop offset="95%" stopColor="#315bff" stopOpacity={0}/></linearGradient>
               </defs>
               <CartesianGrid stroke="rgba(148,163,184,.09)" strokeDasharray="3 5" />
               <XAxis dataKey="date" tick={{ fill: "#7f899f", fontSize: 10 }} />
               <YAxis tick={{ fill: "#7f899f", fontSize: 10 }} tickFormatter={(value) => value >= 1000 ? `R${Math.round(value / 1000)}k` : `R${value}`} />
               <Tooltip contentStyle={{ background: "#151b2d", border: "1px solid rgba(139,126,255,.24)", borderRadius: 10, color: "#fff" }} formatter={(value) => money(value)} />
-              <Area type="monotone" dataKey="revenue" stroke="#579cff" fill="url(#salesProfitRevenue)" strokeWidth={2} />
-              <Area type="monotone" dataKey="expenses" stroke="#f29a67" fill="transparent" strokeWidth={2} />
-              <Area type="monotone" dataKey="profit" stroke="#28d7a3" fill="url(#salesProfitProfit)" strokeWidth={2} />
+              <Area type="monotone" dataKey="payments" name="Payments" stroke="#39ff88" fill="url(#salesProfitPayments)" strokeWidth={2.5} />
+              <Area type="monotone" dataKey="expenses" name="Expenses" stroke="#ff365e" fill="url(#salesProfitExpenses)" strokeWidth={2.5} />
+              <Area type="monotone" dataKey="invoiced" name="Invoiced" stroke="#315bff" fill="url(#salesProfitInvoiced)" strokeWidth={2.5} />
             </AreaChart>
           </ResponsiveContainer>
         </div>
@@ -374,9 +364,6 @@ export default function SalesProfit() {
             <option value="current">Current month</option><option value="previous">Previous month</option><option value="quarter">Quarter</option><option value="year">Year</option><option value="custom">Custom range</option>
           </select>
           {period==="custom"&&<><input type="date" value={customStart} onChange={(e)=>setCustomStart(e.target.value)} aria-label="Start date"/><input type="date" value={customEnd} onChange={(e)=>setCustomEnd(e.target.value)} aria-label="End date"/></>}
-          <select value={companyId||""} onChange={(event)=>setCompanyId(event.target.value)} aria-label="Company">
-            {(profiles.length?profiles:[{id:activeCompany,name:companyProfileName(activeCompany)}]).map((profile)=><option key={profile.id} value={profile.id}>{profile.name||companyProfileName(profile.id)}</option>)}
-          </select>
         </div>
       </header>
       <nav className="sales-profit-subnav" aria-label="Sales and profit sections">

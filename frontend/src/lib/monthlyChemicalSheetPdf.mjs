@@ -120,7 +120,52 @@ function pdfProductionRows(sheet) {
   }).flat();
 }
 
-export function createMonthlyChemicalSheetPdf(sheet, totals) {
+function pdfPieceProductionRows(sheet, pieceReport) {
+  const [year, month] = sheet.month.split("-").map(Number);
+  const mondayOffset = (new Date(Date.UTC(year, month - 1, 1)).getUTCDay() + 6) % 7;
+  const weekIndexOf = (day) => day.week_index
+    ?? Math.floor((mondayOffset + Number(day.date.slice(-2)) - 1) / 7);
+  const quantitiesByDate = new Map((pieceReport?.rows || []).map((row) => [row.date, row]));
+  const rows = [];
+  for (let weekIndex = 0; weekIndex < sheet.weeks.length; weekIndex += 1) {
+    const days = (sheet.production_days || [])
+      .filter((day) => weekIndexOf(day) === weekIndex);
+    const weekTotals = { stock_received: 0, pcs_out: 0, total_production: 0 };
+    days.forEach((day) => {
+      const report = quantitiesByDate.get(day.date) || {};
+      const stockReceived = Number(report.stock_received || 0);
+      const pcsOut = Number(report.pcs_out || 0);
+      const totalProduction = Number(report.total_production || 0);
+      weekTotals.stock_received += stockReceived;
+      weekTotals.pcs_out += pcsOut;
+      weekTotals.total_production += totalProduction;
+      rows.push([
+        `Week ${weekIndex + 1}`,
+        day.date,
+        quantity(stockReceived),
+        quantity(pcsOut),
+        quantity(totalProduction),
+      ]);
+    });
+    rows.push([
+      `WEEK ${weekIndex + 1} TOTAL`,
+      "",
+      quantity(weekTotals.stock_received),
+      quantity(weekTotals.pcs_out),
+      quantity(weekTotals.total_production),
+    ]);
+  }
+  rows.push([
+    "MONTH TOTAL",
+    "",
+    quantity(pieceReport?.totals?.stock_received || 0),
+    quantity(pieceReport?.totals?.pcs_out || 0),
+    quantity(pieceReport?.totals?.total_production || 0),
+  ]);
+  return rows;
+}
+
+export function createMonthlyChemicalSheetPdf(sheet, totals, pieceReport) {
   return import("jspdf").then(({ jsPDF }) => {
     const pdf = new jsPDF({ orientation: "landscape", unit: "mm", format: "a4" });
     const margin = 12;
@@ -234,6 +279,15 @@ export function createMonthlyChemicalSheetPdf(sheet, totals) {
       widths: [36, 24, ...Array(10).fill(17), 22, 22],
       y,
     });
+    if (pieceReport) {
+      y = drawTable(pdf, {
+        title: "FINISHED-PIECE PRODUCTION (SEPARATE FROM BLOCKS AND STOCK BALANCE)",
+        headers: ["Week", "Production date", "Stock Received (PCS)", "PCS OUT", "Total Production (PCS)"],
+        rows: pdfPieceProductionRows(sheet, pieceReport),
+        widths: [43, 43, 52, 42, 55],
+        y,
+      });
+    }
     if (y > pdf.internal.pageSize.getHeight() - 12) {
       pdf.addPage("a4", "landscape");
       y = 14;
@@ -291,8 +345,8 @@ export function createMonthlyChemicalSheetPdf(sheet, totals) {
   });
 }
 
-export async function downloadMonthlyChemicalSheetPdf(sheet, totals) {
-  const pdf = await createMonthlyChemicalSheetPdf(sheet, totals);
+export async function downloadMonthlyChemicalSheetPdf(sheet, totals, pieceReport) {
+  const pdf = await createMonthlyChemicalSheetPdf(sheet, totals, pieceReport);
   pdf.save(`${documentFilename("monthly-production-chemical-balance", sheet.month)}.pdf`);
 }
 

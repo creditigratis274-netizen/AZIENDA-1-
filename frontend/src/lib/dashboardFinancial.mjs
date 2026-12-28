@@ -3,7 +3,7 @@ import { fmtMoney } from "./format.js";
 export function formatDashboardAmount(value, status) {
   if (status === "incomplete") return "Incomplete";
   if (
-    status !== "available"
+    !["available", "partial"].includes(status)
     || value === null
     || value === undefined
     || value === ""

@@ -3,7 +3,7 @@ import { Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTheme } from "next-themes";
 import { toast } from "sonner";
 import {
-  Menu, X, LogOut, Bell, ClipboardList, ChevronDown, Building2, LockKeyhole, SlidersHorizontal, PanelsTopLeft,
+  Menu, X, LogOut, Bell, CalendarClock, Trash2, ChevronDown, Building2, LockKeyhole, SlidersHorizontal, PanelsTopLeft,
   Moon, Smartphone, Sun,
 } from "lucide-react";
 import { useAuth } from "@/context/AuthContext";
@@ -13,6 +13,8 @@ import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import { companyBrandName, companyProfileName, dedicatedCompanyDomain } from "@/lib/company";
 import { isSectionAvailableForCompany, navigationGroupsForCompany } from "@/lib/navigation";
 import { Modal } from "@/components/common";
+import { today, TZ } from "@/lib/format";
+import { isNexusGlobalOwner } from "@/lib/nexusPermissions.mjs";
 
 function SidebarContent({ onNav, companyName, companyId, user, interfaceConfig }) {
   const reduceMotion = useReducedMotion();
@@ -71,8 +73,8 @@ function SidebarContent({ onNav, companyName, companyId, user, interfaceConfig }
         <div className="erp-sidebar-brand-icon h-10 w-10 rounded-lg border border-emerald-100/20 bg-[hsl(158_28%_15%)] flex items-center justify-center shrink-0">
             <span className="erp-sidebar-brand-mark font-display text-3xl leading-none text-white" aria-hidden="true">S</span>
         </div>
-        <div>
-          <div className="text-white font-bold text-base font-display leading-tight">{companyName || "SUPER IQ-FOAM"}</div>
+        <div className="min-w-0 flex-1">
+          <div className="truncate text-white font-bold text-base font-display leading-tight" title={companyName || "SUPER IQ-FOAM"}>{companyName || "SUPER IQ-FOAM"}</div>
           <div className="erp-sidebar-subtitle text-emerald-100/55 text-[10px] font-semibold uppercase tracking-[0.16em]">Business Management</div>
         </div>
       </div>
@@ -169,24 +171,37 @@ export default function Layout() {
   const [interfaceConfig, setInterfaceConfig] = useState(null);
   const [switching, setSwitching] = useState(false);
   const [notifications, setNotifications] = useState([]);
+  const notificationIds = useRef(null);
   const [unreadNotifications, setUnreadNotifications] = useState(0);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [dismissingNotificationIds, setDismissingNotificationIds] = useState([]);
   const [dismissingAllNotifications, setDismissingAllNotifications] = useState(false);
-  const [reminders, setReminders] = useState([]);
-  const [remindersOpen, setRemindersOpen] = useState(false);
-  const [loadingReminders, setLoadingReminders] = useState(false);
+  const [reminderOpen, setReminderOpen] = useState(false);
+  const [reminderView, setReminderView] = useState("list");
+  const [savedReminders, setSavedReminders] = useState([]);
+  const [savedRemindersLoading, setSavedRemindersLoading] = useState(false);
+  const [deletingReminderId, setDeletingReminderId] = useState(null);
+  const [reminderType, setReminderType] = useState("personal");
+  const [reminderCustomer, setReminderCustomer] = useState("");
+  const [reminderOrders, setReminderOrders] = useState([]);
+  const [reminderOrdersLoading, setReminderOrdersLoading] = useState(false);
+  const [reminderSaving, setReminderSaving] = useState(false);
+  const [reminderDraft, setReminderDraft] = useState(() => ({
+    title: "",
+    description: "",
+    date: today(),
+    start_time: "09:00",
+    end_time: "09:30",
+    order_id: "",
+  }));
   const mainScrollRef = useRef(null);
-  const reminderErrorShown = useRef(false);
   const nav = useNavigate();
   const dedicatedDomain = dedicatedCompanyDomain();
   const canTogglePhoneView = user?.is_primary_owner
     && user?.is_owner
     && !user?.is_worker;
-  const canViewReminders = user?.company_id === "superiqfoam"
-    && !user?.is_worker
-    && (user?.is_owner || user?.is_company_owner);
-
+  const canUseErpReminders = isNexusGlobalOwner(user)
+    && (user?._active_company_id || user?.company_id) === "superiqfoam";
   const findHorizontalScrollRegion = (target) => {
     if (!(target instanceof Element)) return null;
     const region = target.closest(".overflow-x-auto, .overflow-x-scroll, .grv-horizontal-scroll");
@@ -230,67 +245,39 @@ export default function Layout() {
   const loadNotifications = async (uncached = false) => {
     try {
       const response = await (uncached ? api.getUncached("/notifications") : api.get("/notifications"));
-      setNotifications(response.items || []);
+      const items = response.items || [];
+      const previousIds = notificationIds.current;
+      const calendarReminders = items.filter((item) => item.type === "calendar_reminder" && !item.read);
+      const newReminders = previousIds
+        ? calendarReminders.filter((item) => !previousIds.has(item.id))
+        : calendarReminders.slice(0, 3);
+      newReminders.forEach((notification) => toast(notification.title, {
+        description: notification.message,
+        duration: 10000,
+        action: {
+          label: "Open",
+          onClick: () => {
+            setNotificationsOpen(false);
+            nav(notification.action_path || "/");
+          },
+        },
+      }));
+      notificationIds.current = new Set(items.map((item) => item.id));
+      setNotifications(items);
       setUnreadNotifications(response.unread || 0);
     } catch (error) {
       toast.error(apiError(error));
     }
   };
-  useEffect(() => { if (user?.company_id) loadNotifications(); }, [user?.company_id]);
   useEffect(() => {
-    if (!canViewReminders) {
-      setReminders([]);
-      setRemindersOpen(false);
-      return undefined;
-    }
-
-    let active = true;
-    const loadUnshownReminders = async () => {
-      if (!active || document.visibilityState === "hidden") return;
-      try {
-        const response = await api.getUncached("/reminders/today");
-        if (!active) return;
-        reminderErrorShown.current = false;
-        if (!response.items?.length) return;
-        setReminders((current) => {
-          const itemsById = new Map(current.map((item) => [item.id, item]));
-          response.items.forEach((item) => itemsById.set(item.id, item));
-          return [...itemsById.values()];
-        });
-        setRemindersOpen(true);
-      } catch (error) {
-        if (active && !reminderErrorShown.current) {
-          toast.error(apiError(error));
-          reminderErrorShown.current = true;
-        }
-      }
+    const openNotifications = () => {
+      setNotificationsOpen(true);
+      void loadNotifications(true);
     };
-    void loadUnshownReminders();
-    const interval = window.setInterval(loadUnshownReminders, 60000);
-    window.addEventListener("focus", loadUnshownReminders);
-    window.addEventListener("erp:manus-reminders-updated", loadUnshownReminders);
-    document.addEventListener("visibilitychange", loadUnshownReminders);
-    return () => {
-      active = false;
-      window.clearInterval(interval);
-      window.removeEventListener("focus", loadUnshownReminders);
-      window.removeEventListener("erp:manus-reminders-updated", loadUnshownReminders);
-      document.removeEventListener("visibilitychange", loadUnshownReminders);
-    };
-  }, [canViewReminders, user?.id]);
-  const reopenTodaysReminders = async () => {
-    if (loadingReminders) return;
-    setLoadingReminders(true);
-    try {
-      const response = await api.getUncached("/reminders/today?manual=true");
-      setReminders(response.items || []);
-      setRemindersOpen(true);
-    } catch (error) {
-      toast.error(apiError(error));
-    } finally {
-      setLoadingReminders(false);
-    }
-  };
+    window.addEventListener("erp:open-notifications", openNotifications);
+    return () => window.removeEventListener("erp:open-notifications", openNotifications);
+  }, []);
+  useEffect(() => { if (user?.company_id) loadNotifications(); }, [user?.company_id]);
   useEffect(() => {
     if (!user?.company_id) return undefined;
     const refreshVisibleNotifications = () => {
@@ -333,12 +320,166 @@ export default function Layout() {
       setDismissingAllNotifications(false);
     }
   };
+  const openReminderDialog = async () => {
+    setReminderView("list");
+    setReminderOpen(true);
+    setSavedRemindersLoading(true);
+    try {
+      const response = await api.getUncached("/calendar/reminders");
+      setSavedReminders(Array.isArray(response.items) ? response.items : []);
+    } catch (error) {
+      toast.error(`Could not load reminders: ${apiError(error)}`);
+    } finally {
+      setSavedRemindersLoading(false);
+    }
+  };
+  const startNewReminder = async () => {
+    setReminderView("create");
+    setReminderType("personal");
+    setReminderCustomer("");
+    setReminderDraft({
+      title: "",
+      description: "",
+      date: today(),
+      start_time: "09:00",
+      end_time: "09:30",
+      order_id: "",
+    });
+    setReminderOrdersLoading(true);
+    try {
+      const firstPage = await api.getUncached("/orders", {
+        status: "open",
+        page: 1,
+        page_size: 50,
+      });
+      const pageCount = Math.ceil((firstPage.total || 0) / 50);
+      const laterPages = await Promise.all(
+        Array.from({ length: Math.max(0, pageCount - 1) }, (_, index) => (
+          api.getUncached("/orders", {
+            status: "open",
+            page: index + 2,
+            page_size: 50,
+          })
+        )),
+      );
+      setReminderOrders([
+        ...(firstPage.items || []),
+        ...laterPages.flatMap((page) => page.items || []),
+      ]);
+    } catch (error) {
+      toast.error(`Could not load orders for the reminder: ${apiError(error)}`);
+    } finally {
+      setReminderOrdersLoading(false);
+    }
+  };
+  const deleteReminder = async (reminder) => {
+    if (!window.confirm(`Delete the reminder "${reminder.title}"?`)) return;
+    setDeletingReminderId(reminder.id);
+    try {
+      await api.del(`/calendar/reminders/${reminder.id}`);
+      setSavedReminders((current) => current.filter((item) => item.id !== reminder.id));
+      toast.success("Reminder deleted");
+      void loadNotifications(true);
+    } catch (error) {
+      toast.error(`Could not delete reminder: ${apiError(error)}`);
+    } finally {
+      setDeletingReminderId(null);
+    }
+  };
+  const saveReminder = async (event) => {
+    event.preventDefault();
+    if (reminderType === "order" && !reminderCustomer.trim()) {
+      toast.error("Enter or select a customer.");
+      return;
+    }
+    if (reminderDraft.end_time <= reminderDraft.start_time) {
+      toast.error("End time must be later than start time.");
+      return;
+    }
+    const linkedOrder = reminderOrders.find((order) => order.id === reminderDraft.order_id);
+    if (reminderType === "order" && reminderDraft.order_id && !linkedOrder) {
+      toast.error("The selected order is no longer available. Reload the order list.");
+      return;
+    }
+    const title = reminderDraft.title.trim()
+      || (reminderType === "order"
+        ? `Ship order - ${reminderCustomer.trim()}`
+        : "");
+    if (!title) {
+      toast.error("Enter a title for your reminder.");
+      return;
+    }
+    setReminderSaving(true);
+    try {
+      await api.post("/calendar/reminders", {
+        title,
+        description: reminderDraft.description.trim(),
+        date: reminderDraft.date,
+        start_time: reminderDraft.start_time,
+        end_time: reminderDraft.end_time,
+        category: reminderType === "order" ? "Important deadlines" : "Personal",
+        priority: "Medium",
+        timezone: TZ,
+        notification_minutes_before: 0,
+        recurrence: null,
+        scope: "personal",
+        order_id: reminderType === "order" ? linkedOrder?.id || null : null,
+        order_reference: reminderType === "order" ? linkedOrder?.reference || null : null,
+        customer_name: reminderType === "order" ? reminderCustomer.trim() : null,
+      }, {
+        headers: { "Idempotency-Key": globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}` },
+      });
+      toast.success("Reminder saved");
+      setReminderView("list");
+      setSavedRemindersLoading(true);
+      try {
+        const response = await api.getUncached("/calendar/reminders");
+        setSavedReminders(Array.isArray(response.items) ? response.items : []);
+      } catch (error) {
+        toast.error(`Reminder was saved, but the list could not be refreshed: ${apiError(error)}`);
+      } finally {
+        setSavedRemindersLoading(false);
+      }
+      void loadNotifications(true);
+    } catch (error) {
+      toast.error(`Could not save reminder: ${apiError(error)}`);
+    } finally {
+      setReminderSaving(false);
+    }
+  };
+  const reminderCustomers = [...new Set(reminderOrders
+    .map((order) => order.customer_name?.trim())
+    .filter(Boolean))].sort((left, right) => left.localeCompare(right));
+  const selectedCustomerOrders = reminderOrders.filter(
+    (order) => order.customer_name?.trim() === reminderCustomer,
+  );
   const openNotification = async (notification) => {
     setNotificationsOpen(false);
     try {
       await api.post(`/notifications/${notification.id}/read`, {});
       if (notification.action_path) nav(notification.action_path);
       await loadNotifications(true);
+    } catch (error) {
+      toast.error(apiError(error));
+    }
+  };
+  const completeCalendarNotification = async (notification) => {
+    try {
+      await api.post(`/calendar/reminders/${notification.calendar_reminder_id}/complete`, {
+        occurrence_key: notification.calendar_occurrence_key,
+      });
+      await api.post(`/notifications/${notification.id}/read`, {});
+      await loadNotifications(true);
+      toast.success("Reminder completed");
+    } catch (error) {
+      toast.error(apiError(error));
+    }
+  };
+  const snoozeCalendarNotification = async (notification, minutes) => {
+    try {
+      await api.post(`/calendar/notifications/${notification.id}/snooze`, { minutes });
+      await loadNotifications(true);
+      toast.success(`Reminder snoozed for ${minutes} minutes`);
     } catch (error) {
       toast.error(apiError(error));
     }
@@ -399,22 +540,22 @@ export default function Layout() {
             aria-label={phoneOptimized ? "Exit phone-optimized view" : "Optimize view for phone screens"}
             title={phoneOptimized ? "Exit phone-optimized view" : "Optimize view for phone screens"}
             data-testid="phone-view-toggle"
-            className={`inline-flex h-9 shrink-0 items-center gap-1.5 rounded-md border px-2 text-xs font-semibold transition-colors ${phoneOptimized ? "border-primary bg-primary text-white" : "border-border bg-white text-slate-600 hover:bg-slate-50"}`}
+            className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border transition-colors ${phoneOptimized ? "border-primary bg-primary text-white" : "border-border bg-white text-slate-600 hover:bg-slate-50"}`}
           >
-            <Smartphone size={17} />
-            <span>{phoneOptimized ? "Exit phone view" : "Phone view"}</span>
+            <Smartphone size={15} />
           </button>}
           {canTogglePhoneView && location.pathname === "/" && <button
             type="button"
             onClick={() => nav("/interface-customization")}
+            aria-label="Customize interface"
+            title="Customize interface"
             data-testid="interface-customization-shortcut"
-            className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-md border border-primary/25 bg-white px-2 text-xs font-semibold text-primary hover:bg-primary/5 sm:px-3"
+            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-primary/25 bg-white text-primary hover:bg-primary/5"
           >
-            <SlidersHorizontal size={16} />
-            <span>Customize interface</span>
+            <SlidersHorizontal size={15} />
           </button>}
           {user?.can_switch_company && availableProfiles.length > 1 && (
-            <div className="relative min-w-0 shrink-0" onMouseEnter={() => setProfileMenuOpen(true)} onMouseLeave={() => setProfileMenuOpen(false)}>
+            <div className="relative z-50 min-w-0 shrink-0" onMouseEnter={() => setProfileMenuOpen(true)} onMouseLeave={() => setProfileMenuOpen(false)}>
               <button
                 type="button"
                 onClick={() => setProfileMenuOpen((current) => !current)}
@@ -437,7 +578,7 @@ export default function Layout() {
                     animate={{ opacity: 1, y: 0, scale: 1 }}
                     exit={{ opacity: 0, y: -6, scale: 0.98 }}
                     transition={reduceMotion ? { duration: 0 } : { duration: 0.16 }}
-                    className="absolute right-0 top-full z-40 w-64 overflow-hidden rounded-lg border border-border bg-white py-1 shadow-xl"
+                    className="absolute right-0 top-[calc(100%+0.375rem)] z-50 w-[min(16rem,calc(100vw-1.5rem))] overflow-hidden rounded-lg border border-border bg-white py-1 shadow-xl"
                   >
                     {availableProfiles.filter((profile) => profile.id !== user.company_id).map((profile) => (
                       <button
@@ -470,16 +611,15 @@ export default function Layout() {
           >
             {theme === "dark" ? <Sun size={19} /> : <Moon size={19} />}
           </button>
-          {canViewReminders && <button
+          {canUseErpReminders && <button
             type="button"
-            onClick={() => void reopenTodaysReminders()}
-            aria-label="Apri promemoria Manus"
-            title="Apri promemoria Manus"
-            data-testid="reopen-reminders-btn"
-            disabled={loadingReminders}
-            className="shrink-0 rounded-full border border-border p-2 text-slate-500 hover:bg-white/40 hover:text-slate-800 disabled:opacity-50"
+            onClick={() => void openReminderDialog()}
+            aria-label="Open reminders"
+            title="Reminders"
+            data-testid="open-reminders-btn"
+            className="shrink-0 rounded-full border border-border p-2 text-slate-500 hover:bg-white/40 hover:text-slate-800"
           >
-            <ClipboardList size={19} />
+            <CalendarClock size={19} />
           </button>}
           <div className="relative shrink-0">
             <motion.button
@@ -498,7 +638,7 @@ export default function Layout() {
               data-testid="notifications-btn"
             >
               <Bell size={20} />
-              {unreadNotifications > 0 && <span className="absolute -right-0.5 -top-0.5 min-w-4 rounded-full bg-red-600 px-1 text-center text-[10px] font-bold leading-4 text-white" data-testid="notification-unread-count">{unreadNotifications > 9 ? "9+" : unreadNotifications}</span>}
+              {unreadNotifications > 0 && <motion.span key={unreadNotifications} initial={reduceMotion ? false : { scale: 0.65 }} animate={{ scale: 1 }} transition={reduceMotion ? { duration: 0 } : { type: "spring", stiffness: 500, damping: 22 }} className="absolute -right-0.5 -top-0.5 min-w-4 rounded-full bg-red-600 px-1 text-center text-[10px] font-bold leading-4 text-white" data-testid="notification-unread-count">{unreadNotifications > 9 ? "9+" : unreadNotifications}</motion.span>}
             </motion.button>
             {notificationsOpen && <div
               className="fixed right-3 top-[calc(4rem+env(safe-area-inset-top))] z-50 flex max-h-[calc(100dvh-5rem-env(safe-area-inset-top)-env(safe-area-inset-bottom))] w-[min(24rem,calc(100vw-1.5rem))] flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xl sm:right-6 sm:top-20"
@@ -520,9 +660,16 @@ export default function Layout() {
                       <p className="text-sm font-bold text-slate-900">{notification.title}</p>
                       <p className="mt-1 text-xs text-slate-600">{notification.message}</p>
                     </button>
-                    <div className="mt-2 flex items-center justify-between">
-                      <span className="text-[10px] text-slate-400">{notification.dismiss_count === 1 ? "Reminder will return in the next daily cycle" : notification.type === "fleet_licence_expiry" ? "Fleet alert" : "ERP alert"}</span>
-                      <button type="button" onClick={(event) => dismissNotification(event, notification)} disabled={dismissingNotificationIds.includes(notification.id)} className="text-xs font-semibold text-slate-500 hover:text-red-600 disabled:opacity-50" data-testid={`dismiss-notification-${notification.id}`}>Dismiss</button>
+                    <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[10px] text-slate-400">{notification.type === "calendar_reminder" ? `Scheduled ${notification.message?.replace(/^Scheduled /, "") || ""}` : notification.dismiss_count === 1 ? "Reminder will return in the next daily cycle" : notification.type === "fleet_licence_expiry" ? "Fleet alert" : "ERP alert"}</span>
+                      {notification.type === "calendar_reminder" ? (
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button type="button" onClick={() => void completeCalendarNotification(notification)} className="text-xs font-semibold text-emerald-700 hover:text-emerald-900" data-testid={`complete-calendar-notification-${notification.id}`}>Complete</button>
+                          {[5, 15, 30].map((minutes) => <button key={minutes} type="button" onClick={() => void snoozeCalendarNotification(notification, minutes)} className="text-xs font-semibold text-violet-700 hover:text-violet-900" data-testid={`snooze-calendar-notification-${notification.id}-${minutes}`}>+{minutes}m</button>)}
+                        </div>
+                      ) : (
+                        <button type="button" onClick={(event) => dismissNotification(event, notification)} disabled={dismissingNotificationIds.includes(notification.id)} className="text-xs font-semibold text-slate-500 hover:text-red-600 disabled:opacity-50" data-testid={`dismiss-notification-${notification.id}`}>Dismiss</button>
+                      )}
                     </div>
                   </div>
                 ))}
@@ -556,18 +703,232 @@ export default function Layout() {
           </Suspense>
         </main>
       </div>
-      <Modal open={remindersOpen} onClose={() => setRemindersOpen(false)} title="Promemoria Manus">
-        {reminders.length === 0 ? (
-          <p className="text-sm text-slate-500">Nessun promemoria attivo.</p>
+      <Modal
+        open={reminderOpen && canUseErpReminders}
+        onClose={() => { if (!reminderSaving) setReminderOpen(false); }}
+        title={reminderView === "list" ? "Reminders" : "Create a reminder"}
+      >
+        {reminderView === "list" ? (
+          <div className="space-y-4">
+            <button
+              type="button"
+              onClick={() => void startNewReminder()}
+              className="w-full rounded-lg bg-primary px-4 py-3 text-left text-sm font-semibold text-white transition-colors hover:bg-primary/90"
+              data-testid="create-new-reminder"
+            >
+              + Create a new reminder
+            </button>
+            {savedRemindersLoading ? (
+              <p className="py-6 text-center text-sm text-slate-500" role="status">Loading reminders...</p>
+            ) : savedReminders.length === 0 ? (
+              <p className="py-6 text-center text-sm text-slate-500">You don't have any reminders yet.</p>
+            ) : (
+              <ul className="max-h-[55vh] space-y-2 overflow-y-auto" data-testid="saved-reminders-list">
+                {savedReminders.map((reminder) => (
+                  <li key={reminder.id} className="rounded-lg border border-border bg-white p-3">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <p className="break-words text-sm font-semibold text-slate-800">{reminder.title}</p>
+                        {reminder.order_id && reminder.customer_name && (
+                          <p className="mt-1 text-xs text-slate-500">Customer: {reminder.customer_name}</p>
+                        )}
+                        {reminder.description && (
+                          <p className="mt-1 whitespace-pre-wrap text-xs text-slate-500">{reminder.description}</p>
+                        )}
+                      </div>
+                      <div className="flex shrink-0 items-center gap-2">
+                        {reminder.status === "completed" && (
+                          <span className="rounded-full bg-emerald-50 px-2 py-1 text-[10px] font-semibold text-emerald-700">Completed</span>
+                        )}
+                        {reminder.user_id === user?.id && (
+                          <button
+                            type="button"
+                            onClick={() => void deleteReminder(reminder)}
+                            disabled={deletingReminderId === reminder.id}
+                            aria-label={`Delete reminder ${reminder.title}`}
+                            title="Delete reminder"
+                            data-testid={`delete-reminder-${reminder.id}`}
+                            className="rounded-md p-2 text-slate-400 transition-colors hover:bg-red-50 hover:text-red-600 disabled:opacity-50"
+                          >
+                            <Trash2 size={16} />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <p className="mt-2 text-xs font-medium text-slate-500">
+                      {reminder.date} · {reminder.start_time}–{reminder.end_time}
+                    </p>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
         ) : (
-          <ul className="space-y-3">
-            {reminders.map((reminder) => (
-              <li key={reminder.id} className="rounded-lg border border-border bg-white p-3" data-testid={`today-reminder-${reminder.id}`}>
-                <p className="text-sm font-medium text-slate-800">{reminder.message}</p>
-                <p className="mt-1 text-xs text-slate-500">{reminder.target_date}</p>
-              </li>
-            ))}
-          </ul>
+        <form onSubmit={saveReminder} className="space-y-4">
+          <button
+            type="button"
+            onClick={() => setReminderView("list")}
+            className="text-sm font-semibold text-primary hover:underline"
+            data-testid="back-to-reminders-list"
+          >
+            ← Back to reminders
+          </button>
+          <label className="block">
+            <span className="mb-1.5 block text-xs font-semibold text-slate-500">Reminder type</span>
+            <select
+              value={reminderType}
+              onChange={(event) => {
+                setReminderType(event.target.value);
+                setReminderCustomer("");
+                setReminderDraft((current) => ({ ...current, order_id: "" }));
+              }}
+              className="w-full rounded-md border border-input bg-white/90 px-3 py-2.5 text-sm text-slate-800"
+              data-testid="reminder-type"
+            >
+              <option value="personal">Personal reminder</option>
+              <option value="order">Ship an order</option>
+            </select>
+          </label>
+
+          {reminderType === "order" && (
+            <>
+              <label className="block">
+                <span className="mb-1.5 block text-xs font-semibold text-slate-500">Customer</span>
+                <input
+                  required
+                  list="reminder-customer-options"
+                  value={reminderCustomer}
+                  disabled={reminderOrdersLoading}
+                  onChange={(event) => {
+                    const name = event.target.value;
+                    const customerOrders = reminderOrders.filter(
+                      (order) => order.customer_name?.trim() === name,
+                    );
+                    setReminderCustomer(name);
+                    setReminderDraft((current) => ({
+                      ...current,
+                      order_id: customerOrders.length === 1 ? customerOrders[0].id : "",
+                    }));
+                  }}
+                  placeholder="Type or select a customer"
+                  autoComplete="off"
+                  className="w-full rounded-md border border-input bg-white/90 px-3 py-2.5 text-sm text-slate-800 disabled:opacity-60"
+                  data-testid="reminder-customer"
+                />
+                <datalist id="reminder-customer-options">
+                  {reminderCustomers.map((customer) => (
+                    <option key={customer} value={customer} />
+                  ))}
+                </datalist>
+                {!reminderOrdersLoading && reminderCustomers.length === 0 && (
+                  <span className="mt-1 block text-xs text-slate-500">No open order suggestions. You can still enter a customer name.</span>
+                )}
+              </label>
+              {selectedCustomerOrders.length > 1 && (
+                <label className="block">
+                  <span className="mb-1.5 block text-xs font-semibold text-slate-500">Customer order</span>
+                  <select
+                    required
+                    value={reminderDraft.order_id}
+                    onChange={(event) => setReminderDraft((current) => ({ ...current, order_id: event.target.value }))}
+                    className="w-full rounded-md border border-input bg-white/90 px-3 py-2.5 text-sm text-slate-800"
+                    data-testid="reminder-order"
+                  >
+                    <option value="">Select an open order</option>
+                    {selectedCustomerOrders.map((order, index) => (
+                      <option key={order.id} value={order.id}>Open order {index + 1}</option>
+                    ))}
+                  </select>
+                </label>
+              )}
+            </>
+          )}
+
+          <label className="block">
+            <span className="mb-1.5 block text-xs font-semibold text-slate-500">
+              {reminderType === "order" ? "Title (optional)" : "Title"}
+            </span>
+            <input
+              required={reminderType === "personal"}
+              maxLength={180}
+              value={reminderDraft.title}
+              onChange={(event) => setReminderDraft((current) => ({ ...current, title: event.target.value }))}
+              placeholder={reminderType === "order" ? "Ship an order for the selected customer" : "What do you need to remember?"}
+              className="w-full rounded-md border border-input bg-white/90 px-3 py-2.5 text-sm text-slate-800"
+              data-testid="reminder-title"
+            />
+          </label>
+          <label className="block">
+            <span className="mb-1.5 block text-xs font-semibold text-slate-500">Notes (optional)</span>
+            <textarea
+              rows={3}
+              maxLength={2000}
+              value={reminderDraft.description}
+              onChange={(event) => setReminderDraft((current) => ({ ...current, description: event.target.value }))}
+              className="w-full rounded-md border border-input bg-white/90 px-3 py-2.5 text-sm text-slate-800"
+              data-testid="reminder-description"
+            />
+          </label>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <label className="block sm:col-span-1">
+              <span className="mb-1.5 block text-xs font-semibold text-slate-500">Date</span>
+              <input
+                required
+                type="date"
+                value={reminderDraft.date}
+                onChange={(event) => setReminderDraft((current) => ({ ...current, date: event.target.value }))}
+                className="w-full rounded-md border border-input bg-white/90 px-3 py-2.5 text-sm text-slate-800"
+                data-testid="reminder-date"
+              />
+            </label>
+            <label className="block">
+              <span className="mb-1.5 block text-xs font-semibold text-slate-500">Start time</span>
+              <input
+                required
+                type="time"
+                value={reminderDraft.start_time}
+                onChange={(event) => {
+                  const start = event.target.value;
+                  const [hours, minutes] = start.split(":").map(Number);
+                  const endMinutes = Math.min(hours * 60 + minutes + 30, 23 * 60 + 59);
+                  const end = `${String(Math.floor(endMinutes / 60)).padStart(2, "0")}:${String(endMinutes % 60).padStart(2, "0")}`;
+                  setReminderDraft((current) => ({ ...current, start_time: start, end_time: end }));
+                }}
+                className="w-full rounded-md border border-input bg-white/90 px-3 py-2.5 text-sm text-slate-800"
+                data-testid="reminder-time"
+              />
+            </label>
+            <label className="block">
+              <span className="mb-1.5 block text-xs font-semibold text-slate-500">End time</span>
+              <input
+                required
+                type="time"
+                value={reminderDraft.end_time}
+                onChange={(event) => setReminderDraft((current) => ({ ...current, end_time: event.target.value }))}
+                className="w-full rounded-md border border-input bg-white/90 px-3 py-2.5 text-sm text-slate-800"
+                data-testid="reminder-end-time"
+              />
+            </label>
+          </div>
+          <div className="flex justify-end gap-2 border-t border-border pt-4">
+            <button
+              type="button"
+              onClick={() => setReminderView("list")}
+              disabled={reminderSaving}
+              className="rounded-lg border border-border px-4 py-2 text-sm font-semibold text-slate-600 disabled:opacity-50"
+            >
+              Back
+            </button>
+            <button
+              type="submit"
+              disabled={reminderSaving || reminderOrdersLoading}
+              className="rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-white disabled:opacity-50"
+              data-testid="save-reminder"
+            >
+              {reminderSaving ? "Saving..." : "Save reminder"}
+            </button>
+          </div>
+        </form>
         )}
       </Modal>
     </div>

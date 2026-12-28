@@ -197,6 +197,7 @@ export default function Calendar({ timezone = "Africa/Johannesburg" }) {
   const [naturalLanguage, setNaturalLanguage] = useState("");
   const [preparedDraft, setPreparedDraft] = useState(null);
   const [aiError, setAiError] = useState("");
+  const [orders, setOrders] = useState([]);
 
   const reload = useCallback(async () => {
     try {
@@ -253,6 +254,18 @@ export default function Calendar({ timezone = "Africa/Johannesburg" }) {
     }).catch((error) => {
       if (active) toast.error(`Could not load projects for reminders: ${apiError(error)}`);
     });
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    api.getUncached("/orders", { status: "open" })
+      .then((items) => {
+        if (active) setOrders(Array.isArray(items) ? items : []);
+      })
+      .catch((error) => {
+        if (active) toast.error(`Could not load orders: ${apiError(error)}`);
+      });
     return () => { active = false; };
   }, []);
 
@@ -336,6 +349,9 @@ export default function Calendar({ timezone = "Africa/Johannesburg" }) {
       recurrence: draft.recurrence || null,
       project_id: draft.project_id || null,
       scope: draft.scope || "personal",
+      order_id: draft.order_id || null,
+      order_reference: draft.order_reference || null,
+      customer_name: draft.customer_name || null,
     };
     setBusy(true);
     try {
@@ -570,6 +586,40 @@ export default function Calendar({ timezone = "Africa/Johannesburg" }) {
                 <label>Notify before<select className={FIELD_CLASS} value={draft.notification_minutes_before || 0} onChange={(event) => setDraft((current) => ({ ...current, notification_minutes_before: Number(event.target.value) }))}><option value={0}>At start time</option><option value={5}>5 minutes</option><option value={15}>15 minutes</option><option value={30}>30 minutes</option><option value={60}>1 hour</option></select></label>
                 <label>Workspace<select className={FIELD_CLASS} value={draft.scope || "personal"} onChange={(event) => setDraft((current) => ({ ...current, scope: event.target.value }))}><option value="personal">Personal</option><option value="company">Company</option></select></label>
                 <label>Project (optional)<select className={FIELD_CLASS} value={draft.project_id || ""} onChange={(event) => setDraft((current) => ({ ...current, project_id: event.target.value }))}><option value="">No associated project</option>{projects.map((project) => <option key={project.id} value={project.id}>{project.name} · {project.scope || "personal"}</option>)}</select></label>
+                <label className="nexus-calendar-form-wide">Related order (optional)<select
+                  className={FIELD_CLASS}
+                  value={draft.order_id || ""}
+                  onChange={(event) => {
+                    const orderId = event.target.value;
+                    if (!orderId) {
+                      setDraft((current) => ({ ...current, order_id: null, order_reference: null, customer_name: null }));
+                      return;
+                    }
+                    const order = orders.find((item) => item.id === orderId);
+                    if (!order) return;
+                    const customer = order.customer_name || "Cliente";
+                    setDraft((current) => ({
+                      ...current,
+                      order_id: order.id,
+                      order_reference: order.reference || null,
+                      customer_name: customer,
+                      title: current.title || `Spedire ordine ${order.reference || ""} - ${customer}`,
+                      description: current.description || [
+                        `Ordine: ${order.reference || "-"}`,
+                        `Cliente: ${customer}`,
+                        `Destinazione: ${order.destination || "-"}`,
+                        `Stato: ${order.status || "-"}`,
+                      ].join("\n"),
+                    }));
+                  }}
+                >
+                  <option value="">No order</option>
+                  {orders.map((order) => (
+                    <option key={order.id} value={order.id}>
+                      {order.reference || "Ordine"} · {order.customer_name || "Cliente"} · {order.destination || "Destinazione"}
+                    </option>
+                  ))}
+                </select></label>
                 <label>Recurrence<select className={FIELD_CLASS} value={draft.recurrence?.frequency || "none"} onChange={(event) => setDraft((current) => ({ ...current, recurrence: event.target.value === "none" ? null : { frequency: event.target.value, weekdays: event.target.value === "weekly" || event.target.value === "custom" ? [((dateFromISO(current.date).getDay() + 6) % 7)] : [], end_date: "" } }))}><option value="none">Does not repeat</option><option value="daily">Daily</option><option value="weekly">Weekly</option><option value="monthly">Monthly</option><option value="custom">Custom weekdays</option></select></label>
                 {draft.recurrence && <div className="nexus-calendar-form-wide nexus-calendar-repeat-options">
                   {(draft.recurrence.frequency === "weekly" || draft.recurrence.frequency === "custom") && <fieldset><legend>Repeat on</legend>{["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map((day, index) => <label key={day}><input type="checkbox" checked={(draft.recurrence.weekdays || []).includes(index)} onChange={(event) => setDraft((current) => ({ ...current, recurrence: { ...current.recurrence, weekdays: event.target.checked ? [...new Set([...(current.recurrence.weekdays || []), index])].sort() : (current.recurrence.weekdays || []).filter((weekday) => weekday !== index) } }))} />{day}</label>)}</fieldset>}
@@ -604,6 +654,9 @@ function emptyDraft(date, timezone) {
     recurrence: null,
     project_id: "",
     scope: "personal",
+    order_id: null,
+    order_reference: null,
+    customer_name: null,
   };
 }
 

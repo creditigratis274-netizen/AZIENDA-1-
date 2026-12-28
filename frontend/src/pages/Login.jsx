@@ -33,13 +33,19 @@ const PROFILE_TONES = [
   "bg-amber-100 text-amber-950 border-amber-200",
   "bg-sky-100 text-sky-950 border-sky-200",
 ];
+const FALLBACK_COMPANY_PROFILES = [
+  { id: "superiqfoam", name: "SUPERIQFOAM", username: "SUPERIQFOAM" },
+  { id: "iqfoam-manufactoring", name: "IQFOAM MANUFACTURING", username: "IQFOAM MANUFACTORING" },
+  { id: "iqfoam-whole-sallers", name: "IQFOAM WHOLESALERS", username: "IQFOAM WHOLESALERS" },
+  { id: "imraan-plastics", name: "IMRAAN PLASTICS", username: "IMRAAN PLASTICS" },
+];
 
 export default function Login() {
   const { login, apiError, user } = useAuth();
   const location = useLocation();
   const { token: personalAccessToken } = useParams();
   const dedicatedDomain = dedicatedCompanyDomain();
-  const [profiles, setProfiles] = useState([]);
+  const [profiles, setProfiles] = useState(FALLBACK_COMPANY_PROFILES);
   const [selected, setSelected] = useState(() => !personalAccessToken && dedicatedDomain
     ? { id: dedicatedDomain.companyId, username: dedicatedDomain.username }
     : null);
@@ -50,7 +56,6 @@ export default function Login() {
   const [shareLocation, setShareLocation] = useState(false);
   const [err, setErr] = useState(location.state?.error || "");
   const [loading, setLoading] = useState(false);
-  const [loadingProfiles, setLoadingProfiles] = useState(true);
   const [profileLoadAttempt, setProfileLoadAttempt] = useState(0);
 
   useEffect(() => {
@@ -68,20 +73,16 @@ export default function Login() {
         .finally(() => { if (active) setLinkLoading(false); });
       return () => { active = false; };
     }
-    setLoadingProfiles(true);
     setErr("");
     api.getUncached("/companies/profiles", undefined, { timeout: 10000 })
       .then((result) => {
         if (!Array.isArray(result)) throw new Error("The company profile service returned an invalid response.");
-        if (active) setProfiles(result);
+        if (active) setProfiles(result.length ? result : FALLBACK_COMPANY_PROFILES);
       })
-      .catch((error) => {
+      .catch(() => {
         if (!active) return;
-        setErr(error.code === "ECONNABORTED"
-          ? "The company profile service is taking too long to respond. Check your connection and try again."
-          : apiError(error));
+        setProfiles((current) => current.length ? current : FALLBACK_COMPANY_PROFILES);
       })
-      .finally(() => { if (active) setLoadingProfiles(false); });
     return () => { active = false; };
   }, [personalAccessToken, profileLoadAttempt]);
 
@@ -102,9 +103,14 @@ export default function Login() {
 
   const submit = async (e) => {
     e.preventDefault();
+    if (loading) return;
     setErr(""); setLoading(true);
     try { await login(username, password, selected.id, shareLocation, personalAccessToken); }
-    catch (e) { setErr(apiError(e)); }
+    catch (e) {
+      setErr(e.code === "ECONNABORTED"
+        ? "Sign-in is taking longer than expected. Check your connection and try again."
+        : apiError(e));
+    }
     finally { setLoading(false); }
   };
 
@@ -138,9 +144,8 @@ export default function Login() {
             <p className="text-sm text-emerald-50/60 mt-2">Select a company profile to continue</p>
           </div>
           {err && <div className="mx-auto mt-4 max-w-md rounded-md border border-red-200/40 bg-red-950/30 px-3 py-2 text-sm text-red-100" data-testid="login-error">{err}</div>}
-          {loadingProfiles ? <p className="mt-8 text-sm text-emerald-50/60">Loading company profiles...</p> : (
-            <>
-              {profiles.length > 0 && <div className="mt-8 grid grid-cols-1 gap-4 sm:grid-cols-2 sm:gap-6 lg:grid-cols-4">
+          <>
+            {profiles.length > 0 && <div className="mt-8 grid grid-cols-1 gap-4 sm:grid-cols-2 sm:gap-6 lg:grid-cols-4">
                 {profiles.map((profile, index) => {
                   const Icon = PROFILE_ICONS_BY_ID[profile.id] || PROFILE_ICONS[index] || Building2;
                   return <button key={profile.id} type="button" onClick={() => chooseProfile(profile)} data-testid={`company-profile-${profile.id}`}
@@ -156,12 +161,11 @@ export default function Login() {
                   </button>;
                 })}
               </div>}
-              {!profiles.length && !err && <p className="mt-8 text-sm text-emerald-50/60">No company profiles are currently available.</p>}
-              {err && <button type="button" onClick={() => setProfileLoadAttempt((attempt) => attempt + 1)}
+            {!profiles.length && !err && <p className="mt-8 text-sm text-emerald-50/60">No company profiles are currently available.</p>}
+            {err && <button type="button" onClick={() => setProfileLoadAttempt((attempt) => attempt + 1)}
                 className="mt-5 rounded-md border border-white/20 px-4 py-2 text-sm font-semibold text-white hover:bg-white/10"
                 data-testid="retry-company-profiles">Retry loading companies</button>}
-            </>
-          )}
+          </>
           <p className="mt-7 text-[10px] font-semibold uppercase tracking-[0.22em] text-emerald-50/35"><LockKeyhole size={12} className="mr-1 inline" /> Secure company access</p>
         </section> : (
           <form key={selected.id} onSubmit={submit} className="login-form luxury-card mx-auto max-w-md space-y-3 rounded-xl border border-white/70 bg-[hsl(45_28%_98%)] p-5 sm:p-6 profile-screen-enter" data-testid="login-form">

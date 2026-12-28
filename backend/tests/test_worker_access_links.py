@@ -9,10 +9,10 @@ from starlette.requests import Request
 import server
 
 
-def matches(document, query):
+def matches(document, query, case_insensitive=False):
     for key, expected in query.items():
         if key == "$or":
-            if not any(matches(document, clause) for clause in expected):
+            if not any(matches(document, clause, case_insensitive) for clause in expected):
                 return False
             continue
         actual = document
@@ -24,6 +24,9 @@ def matches(document, query):
             if "$in" in expected and actual not in expected["$in"]:
                 return False
             if "$regex" in expected and not re.search(expected["$regex"], str(actual or ""), re.I):
+                return False
+        elif case_insensitive and isinstance(actual, str) and isinstance(expected, str):
+            if actual.casefold() != expected.casefold():
                 return False
         elif actual != expected:
             return False
@@ -42,8 +45,11 @@ class FakeCollection:
     def __init__(self, documents=()):
         self.documents = [deepcopy(document) for document in documents]
 
-    async def find_one(self, query, projection=None):
-        found = next((document for document in self.documents if matches(document, query)), None)
+    async def find_one(self, query, projection=None, **options):
+        found = next((
+            document for document in self.documents
+            if matches(document, query, case_insensitive=bool(options.get("collation")))
+        ), None)
         return deepcopy(found) if found else None
 
     def find(self, query, projection=None):
@@ -125,6 +131,29 @@ def test_workers_need_explicit_grv_access_and_production_access_stays_independen
 
     grv_worker = {"is_worker": True, "worker_allowed_sections": ["grv"]}
     server.enforce_worker_api_access(request("/api/grv", "unused"), grv_worker)
+
+
+def test_dashboard_access_is_an_explicit_worker_permission():
+    dashboard_worker = {"is_worker": True, "worker_allowed_sections": ["dashboard"]}
+    server.enforce_worker_api_access(request("/api/dashboard", "unused"), dashboard_worker)
+    assert server.worker_sections(["dashboard"]) == ["dashboard"]
+
+    worker_without_dashboard = {"is_worker": True, "worker_allowed_sections": ["invoices"]}
+    with pytest.raises(HTTPException) as denied:
+        server.enforce_worker_api_access(request("/api/dashboard", "unused"), worker_without_dashboard)
+    assert denied.value.status_code == 403
+
+    worker_admin_without_dashboard = {
+        "is_worker": True,
+        "_active_role": "admin",
+        "worker_allowed_sections": ["invoices"],
+    }
+    with pytest.raises(HTTPException) as admin_denied:
+        server.enforce_worker_api_access(
+            request("/api/dashboard", "unused"),
+            worker_admin_without_dashboard,
+        )
+    assert admin_denied.value.status_code == 403
 
 
 def test_yellow_navigation_pages_require_their_individual_worker_sections():
@@ -429,6 +458,35 @@ def worker_accounts(monkeypatch):
     monkeypatch.setattr(server, "base_db", database)
     monkeypatch.setattr(server, "log_audit", _no_audit)
     return workers, database
+
+
+def test_login_uses_indexable_exact_username_and_keeps_case_insensitive_fallback(worker_accounts):
+    _, database = worker_accounts
+    database.users.documents.append({
+        "id": "profile-admin", "username": "SUPERIQFOAM",
+        "email": "superiqfoam@profiles.invalid",
+        "password_hash": server.hash_pw("secure-password"),
+        "role": "user", "company_roles": {"superiqfoam": "admin"},
+        "active": True,
+    })
+    existing_users = deepcopy(database.users.documents)
+
+    async def scenario():
+        exact = await server.login(server.LoginIn(
+            username="SUPERIQFOAM", password="secure-password",
+            company_id="superiqfoam",
+        ), Response())
+        case_insensitive = await server.login(server.LoginIn(
+            username="superiqfoam", password="secure-password",
+            company_id="superiqfoam",
+        ), Response())
+
+        assert exact["user"]["id"] == "profile-admin"
+        assert case_insensitive["user"]["id"] == "profile-admin"
+        assert database.users.documents == existing_users
+        assert len(database.user_sessions.documents) == 2
+
+    asyncio.run(scenario())
 
 
 async def _no_audit(*args, **kwargs):

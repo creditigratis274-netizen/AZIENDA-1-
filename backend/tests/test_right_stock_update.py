@@ -1,4 +1,5 @@
 import asyncio
+from datetime import date, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -361,135 +362,237 @@ def test_pcs_out_is_reported_without_creating_stock(monkeypatch):
     )
 
     report = asyncio.run(server.daily_stock_reconciliation_data(today))
-    row = next(item for item in report["rows"] if item["product"] == "Rush Simple")
-
-    assert row["size"] == "760x50"
-    assert row["pcs_out"] == 7
-    assert row["book_quantity"] == 0
-    assert row["made_today"] == 0
+    assert not any(item["product"] == "Rush Simple" for item in report["rows"])
     assert report["activity"]["pcs_out"] == 7
     assert report["activity"]["production_in"] == 0
     assert ("stock", None) in calls
     assert ("stock_movements", {"date": today}) in calls
 
 
-def test_pcs_out_entry_is_saved_as_a_separate_audited_record(monkeypatch):
+def test_pcs_out_daily_quantity_is_updated_not_duplicated(monkeypatch):
     monkeypatch.setenv("ADMIN_EMAIL", "owner@example.com")
-    saved_records = []
+    saved_records = {}
     audits = []
+
+    async def find_one(query, *_args, **_kwargs):
+        return saved_records.get(query["id"])
 
     async def insert(collection, data):
         assert collection == "stock_pcs_out"
-        record = {"id": "pcs-out-1", **data}
-        saved_records.append(record)
+        record = dict(data)
+        saved_records[record["id"]] = record
         return record
+
+    async def update_doc(collection, record_id, data):
+        assert collection == "stock_pcs_out"
+        saved_records[record_id].update({
+            key: value for key, value in data.items()
+            if key not in {"id", "created_at"}
+        })
+        return saved_records[record_id]
 
     async def log_audit(*args, **kwargs):
         audits.append((args, kwargs))
 
+    monkeypatch.setattr(server, "db", SimpleNamespace(stock_pcs_out=SimpleNamespace(find_one=find_one)))
     monkeypatch.setattr(server, "insert", insert)
+    monkeypatch.setattr(server, "update_doc", update_doc)
     monkeypatch.setattr(server, "log_audit", log_audit)
 
-    record = asyncio.run(server.add_pcs_out(
-        server.PcsOutIn(product="Rush Simple", size="760x50", quantity=7),
+    report_date = "2026-12-28"
+    first_record = asyncio.run(server.add_pcs_out(
+        server.PcsOutIn(production_date=report_date, quantity=25),
+        owner(),
+    ))
+    first_record = dict(first_record)
+    updated_record = asyncio.run(server.add_pcs_out(
+        server.PcsOutIn(production_date=report_date, quantity=30),
         owner(),
     ))
 
-    assert record["product"] == "Rush Simple"
-    assert record["size"] == "760x50"
-    assert record["quantity"] == 7
-    assert record["company_id"] == server.DEFAULT_COMPANY_ID
-    assert record["date"] == server.today_str()
-    assert [saved["id"] for saved in saved_records] == ["pcs-out-1"]
-    assert audits[0][0][:3] == ("stock_pcs_out", "pcs-out-1", "created")
-
-
-def test_pcs_out_only_rows_do_not_create_stock_when_daily_report_is_saved(monkeypatch):
-    monkeypatch.setenv("ADMIN_EMAIL", "owner@example.com")
-    monkeypatch.setattr(server, "StockLock", NoopStockLock)
-    pcs_out_records = [{
-        "id": "pcs-out-1",
-        "company_id": server.DEFAULT_COMPANY_ID,
-        "date": server.today_str(),
-        "product": "Rush Simple",
-        "size": "760x50",
-        "quantity": 7,
-    }]
-    specs = server.daily_stock_count_specs([], pcs_out_records)
-    rows = [
-        {
-            "key": server.daily_stock_identity_key(spec["product"], spec["size"]),
-            "product": spec["product"],
-            "size": spec["size"],
-        }
-        for spec in specs
+    assert first_record["quantity"] == 25
+    assert updated_record["quantity"] == 30
+    assert updated_record["company_id"] == server.DEFAULT_COMPANY_ID
+    assert updated_record["date"] == report_date
+    assert updated_record["production_date"] == report_date
+    assert updated_record["record_type"] == "daily_aggregate"
+    assert list(saved_records) == [f"pcs-out-daily:{report_date}"]
+    assert [audit[0][:3] for audit in audits] == [
+        ("stock_pcs_out", f"pcs-out-daily:{report_date}", "created"),
+        ("stock_pcs_out", f"pcs-out-daily:{report_date}", "updated"),
     ]
-    inserted = []
+
+    async def listall(collection, filters=None, **_kwargs):
+        assert collection == "stock_pcs_out"
+        return [record for record in saved_records.values() if record["date"] == filters["date"]]
+
+    monkeypatch.setattr(server, "listall", listall)
+    loaded = asyncio.run(server.get_pcs_out(owner(), report_date))
+    assert loaded == {"production_date": report_date, "quantity": 30}
+
+
+def test_daily_weekly_and_monthly_piece_production_uses_selected_production_date(monkeypatch):
+    stock_reports = [{
+        "report_date": "2026-12-28",
+        "counts": [{"made_today": 70}],
+    }, {
+        "report_date": "2026-12-29",
+        "counts": [{"made_today": 100}],
+    }]
+    pcs_out_records = [{
+        "date": "2026-12-28",
+        "quantity": 30,
+        "record_type": "daily_aggregate",
+    }, {
+        "date": "2026-12-30",
+        "production_date": "2026-12-30",
+        "quantity": 25,
+        "record_type": "daily_aggregate",
+    }]
 
     async def listall(collection, *_args, **_kwargs):
-        if collection == "stock":
-            return []
+        if collection == "stock_daily_reconciliations":
+            return stock_reports
         if collection == "stock_pcs_out":
             return pcs_out_records
         raise AssertionError(f"Unexpected collection: {collection}")
 
-    async def insert(collection, data):
-        inserted.append((collection, data))
-        return {"id": data.get("id", "daily-report"), **data}
+    monkeypatch.setattr(server, "listall", listall)
+    report = asyncio.run(server.production_pieces_report("2026-12-28", "2026-12-31"))
+    rows = {row["date"]: row for row in report["rows"]}
 
-    async def log_audit(*_args, **_kwargs):
-        return None
+    assert rows["2026-12-28"] == {
+        "date": "2026-12-28",
+        "stock_received": 70,
+        "pcs_out": 30,
+        "total_production": 100,
+    }
+    assert rows["2026-12-29"] == {
+        "date": "2026-12-29",
+        "stock_received": 100,
+        "pcs_out": 0,
+        "total_production": 100,
+    }
+    assert rows["2026-12-30"] == {
+        "date": "2026-12-30",
+        "stock_received": 0,
+        "pcs_out": 25,
+        "total_production": 25,
+    }
+    assert report["totals"] == {
+        "stock_received": 170,
+        "pcs_out": 55,
+        "total_production": 225,
+    }
+    assert server.production_piece_totals(report["rows"], "2026-12-28", "2026-12-28")["total_production"] == 100
+    assert server.production_piece_totals(report["rows"], "2026-12-28", "2026-12-30")["total_production"] == 225
+
+
+def test_daily_production_report_exposes_piece_totals_separately_from_blocks(monkeypatch):
+    today = server.today_str()
+
+    async def listall(collection, *_args, **_kwargs):
+        if collection == "production_daily":
+            return [{
+                "id": "block-production",
+                "date": today,
+                "blocks": [{"block": "White", "quantity": 2}],
+            }]
+        if collection == "monthly_chemical_sheets":
+            return []
+        if collection == "stock_daily_reconciliations":
+            return [{
+                "report_date": today,
+                "counts": [{"made_today": 70}],
+            }]
+        if collection == "stock_pcs_out":
+            return [{
+                "date": today,
+                "production_date": today,
+                "quantity": 30,
+                "record_type": "daily_aggregate",
+            }]
+        raise AssertionError(f"Unexpected collection: {collection}")
 
     monkeypatch.setattr(server, "listall", listall)
+    report = asyncio.run(server.get_daily_prod(page=None, page_size=50, user=owner()))
+
+    expected = {
+        "stock_received": 70,
+        "pcs_out": 30,
+        "total_production": 100,
+    }
+    assert report["pieces"]["today"] == expected
+    assert report["pieces"]["week"] == expected
+    assert report["pieces"]["month"] == expected
+    assert report["pieces"]["overall"] == expected
+    assert report["rows"][0]["total_blocks"] == 2
+    assert report["rows"][0]["stock_received_pcs"] == 70
+    assert report["rows"][0]["pcs_out"] == 30
+    assert report["rows"][0]["total_production_pcs"] == 100
+
+
+def test_daily_aggregate_replaces_legacy_pcs_out_without_double_counting():
+    values = server.pcs_out_daily_totals([
+        {"date": "2026-12-28", "quantity": 9, "product": "Old item"},
+        {"date": "2026-12-28", "quantity": 6, "product": "Another old item"},
+        {"date": "2026-12-28", "quantity": 25, "record_type": "daily_aggregate"},
+    ])
+    assert values == {"2026-12-28": 25}
+
+
+def test_pcs_out_is_saved_to_the_selected_company_without_stock_movement(monkeypatch):
+    monkeypatch.setenv("ADMIN_EMAIL", "owner@example.com")
+    selected_company = "imraan-plastics"
+    inserted = []
+
+    async def find_one(*_args, **_kwargs):
+        return None
+
+    async def insert(collection, data):
+        assert collection == "stock_pcs_out"
+        assert server.active_company_id.get() == selected_company
+        inserted.append(dict(data))
+        return dict(data)
+
+    async def post_movement(*_args, **_kwargs):
+        pytest.fail("PCS OUT must not create a stock movement")
+
+    monkeypatch.setattr(server, "db", SimpleNamespace(stock_pcs_out=SimpleNamespace(find_one=find_one)))
     monkeypatch.setattr(server, "insert", insert)
-    monkeypatch.setattr(server, "log_audit", log_audit)
-    monkeypatch.setattr(server, "daily_stock_reconciliation_data", lambda _date: asyncio.sleep(
-        0, result={"rows": rows},
-    ))
-    monkeypatch.setattr(server, "stock_movements_for_stock_ids", lambda ids: asyncio.sleep(
-        0, result={stock_id: [] for stock_id in ids},
-    ))
-    monkeypatch.setattr(server, "post_movement", lambda *_args, **_kwargs: pytest.fail(
-        "Pcs Out must not post a stock movement",
-    ))
-    monkeypatch.setattr(
-        server,
-        "db",
-        SimpleNamespace(stock_daily_reconciliations=SimpleNamespace(
-            find_one=lambda *_args, **_kwargs: asyncio.sleep(0, result=None),
-        )),
-    )
-    counts = [
-        {"product": spec["product"], "size": spec["size"], "made_today": 0}
-        for spec in specs
-    ]
+    monkeypatch.setattr(server, "post_movement", post_movement)
+    monkeypatch.setattr(server, "log_audit", lambda *_args, **_kwargs: asyncio.sleep(0))
+    selected_owner = {
+        **owner(),
+        "company_id": selected_company,
+        "_active_company_id": selected_company,
+    }
 
-    asyncio.run(server.update_daily_stock_reconciliation(
-        server.DailyStockReconciliationIn(report_date=server.today_str(), counts=counts),
-        owner(),
+    record = asyncio.run(server.add_pcs_out(
+        server.PcsOutIn(production_date=server.today_str(), quantity=25),
+        selected_owner,
     ))
 
-    assert [collection for collection, _ in inserted] == ["stock_daily_reconciliations"]
-    assert next(line for line in inserted[0][1]["counts"] if line["product"] == "Rush Simple")["made_today"] == 0
+    assert record["company_id"] == selected_company
+    assert len(inserted) == 1
+    assert inserted[0]["company_id"] == selected_company
 
-    inserted.clear()
-    physical_counts = [
-        {
-            "product": spec["product"],
-            "size": spec["size"],
-            "made_today": 0,
-            "quantity": 1 if spec["product"] == "Rush Simple" else None,
-        }
-        for spec in specs
-    ]
+
+def test_pcs_out_quantity_validation_and_future_dates(monkeypatch):
+    monkeypatch.setenv("ADMIN_EMAIL", "owner@example.com")
+    with pytest.raises(ValidationError):
+        server.PcsOutIn(production_date=server.today_str(), quantity=0)
+    with pytest.raises(ValidationError):
+        server.PcsOutIn(production_date=server.today_str(), quantity=1.5)
     with pytest.raises(HTTPException) as error:
-        asyncio.run(server.update_daily_stock_reconciliation(
-            server.DailyStockReconciliationIn(report_date=server.today_str(), counts=physical_counts),
+        asyncio.run(server.add_pcs_out(
+            server.PcsOutIn(
+                production_date=(date.fromisoformat(server.today_str()) + timedelta(days=1)).isoformat(),
+                quantity=1,
+            ),
             owner(),
         ))
-
     assert error.value.status_code == 400
-    assert inserted == []
 
 
 def test_daily_count_requires_a_complete_catalog(monkeypatch):

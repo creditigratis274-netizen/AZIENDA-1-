@@ -271,6 +271,7 @@ export const api = {
   },
   getUncached: (u, params, config = {}) => client.get(u, { ...config, params }).then((r) => r.data),
   getBlob: (u) => client.get(u, { responseType: "blob" }).then((r) => r.data),
+  postBlob: (u, d, config = {}) => client.post(u, d, { ...config, responseType: "blob" }),
   post: (u, d, config = {}) => client.post(u, d, config).then((r) => { invalidateGetCache(); return r.data; }),
   postUncached: (u, d, config = {}) => client.post(u, d, config).then((r) => r.data),
   postStream: (u, d, onEvent) => postStream(u, d, onEvent),

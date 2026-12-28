@@ -3,9 +3,9 @@ import { useNavigate } from "react-router-dom";
 import {
   Activity, Archive, Bell, BriefcaseBusiness, Building2, CalendarDays, CarFront,
   Check, ChevronDown, ChevronRight, Clock3, CloudUpload, Database, Download,
-  ExternalLink, File, FileSpreadsheet, FileText, Files, Filter, FlaskConical, Folder,
+  ExternalLink, File, FileSpreadsheet, FileText, Files, Filter, Folder,
   FolderPlus, Grid2X2, Heart, Home, List, LockKeyhole,
-  MoreHorizontal, Plus, Search, Send, Settings2, ShieldCheck, Sparkles, Users,
+  MoreHorizontal, Plus, Printer, Search, Send, Settings2, ShieldCheck, Sparkles, Users,
   X,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -23,7 +23,6 @@ const NAV_ITEMS = [
   ["Sales & Profit", "/nexus?tab=sales-profit", Activity],
   ["Projects", "/nexus?tab=projects", BriefcaseBusiness],
   ["Calendar", "/nexus?tab=calendar", CalendarDays],
-  ["Price Lab", "/nexus?tab=price-lab", FlaskConical],
   ["Documents", "/documents", Files],
   ["Report Studio", "/nexus?tab=business", FileText],
   ["Goals & Performance", "/nexus?tab=personal", Settings2],
@@ -52,6 +51,22 @@ function formatDate(value) {
 function fileIcon(extension) {
   if (["xls", "xlsx", "csv"].includes(String(extension).toLowerCase())) return FileSpreadsheet;
   return FileText;
+}
+
+async function previewErrorMessage(error) {
+  const data = error?.response?.data;
+  if (typeof Blob !== "undefined" && data instanceof Blob) {
+    const text = await data.text();
+    if (text) {
+      try {
+        const payload = JSON.parse(text);
+        if (typeof payload.detail === "string") return payload.detail;
+      } catch {
+        return text;
+      }
+    }
+  }
+  return apiError(error);
 }
 
 function Modal({ title, children, onClose, wide = false }) {
@@ -155,8 +170,8 @@ function DocumentVault({ embedded = false }) {
           return nextUrl;
         });
       })
-      .catch((error) => {
-        if (active) toast.error(`Preview unavailable: ${apiError(error)}`);
+      .catch(async (error) => {
+        if (active) toast.error(`Preview unavailable: ${await previewErrorMessage(error)}`);
       });
     return () => { active = false; };
   }, [selected?.id, selected?.extension]);
@@ -295,6 +310,32 @@ function DocumentVault({ embedded = false }) {
       URL.revokeObjectURL(url);
     } catch (error) {
       toast.error(`Download failed: ${apiError(error)}`);
+    }
+  };
+
+  const printDocument = async (document) => {
+    const printWindow = window.open("", "_blank");
+    if (!printWindow) {
+      toast.error("Allow pop-ups to print this document");
+      return;
+    }
+
+    try {
+      const blob = await api.getBlob(`/document-vault/documents/${document.id}/content`);
+      const url = URL.createObjectURL(blob);
+      printWindow.addEventListener("afterprint", () => {
+        printWindow.close();
+        URL.revokeObjectURL(url);
+      }, { once: true });
+      printWindow.addEventListener("load", () => {
+        printWindow.focus();
+        printWindow.setTimeout(() => printWindow.print(), 300);
+      }, { once: true });
+      printWindow.location.href = url;
+      window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    } catch (error) {
+      printWindow.close();
+      toast.error(`Print preview failed: ${apiError(error)}`);
     }
   };
 
@@ -541,7 +582,20 @@ function DocumentVault({ embedded = false }) {
                   <>
                     <header className="vault-preview-heading">
                       <span className={`vault-file-icon vault-file-${selected.extension}`}><File size={16} /></span>
-                      <div><strong title={selected.name}>{selected.name}</strong><small>{String(selected.extension || "file").toUpperCase()} · {formatBytes(selected.size)} · v{selected.version || 1}</small></div>
+                      <div>
+                        <div className="vault-preview-title-row">
+                          <strong title={selected.name}>{selected.name}</strong>
+                          <div className="vault-preview-file-actions">
+                            <button type="button" className="vault-preview-download" onClick={() => void downloadDocument(selected)} data-testid="vault-preview-download">
+                              <Download size={12} />Download
+                            </button>
+                            <button type="button" className="vault-preview-print" onClick={() => void printDocument(selected)} data-testid="vault-preview-print">
+                              <Printer size={12} />Print
+                            </button>
+                          </div>
+                        </div>
+                        <small>{String(selected.extension || "file").toUpperCase()} · {formatBytes(selected.size)} · v{selected.version || 1}</small>
+                      </div>
                       <button type="button" aria-label="Close preview" onClick={() => setSelected(null)}><X size={16} /></button>
                     </header>
                     <div className="vault-preview-content">
@@ -561,7 +615,6 @@ function DocumentVault({ embedded = false }) {
                       {!!selected.tags?.length && <div className="vault-preview-tags"><span>Tags</span><div>{selected.tags.map((tag) => <small key={tag}>{tag}</small>)}</div></div>}
                     </div>
                     <div className="vault-preview-actions">
-                      <button type="button" onClick={() => void downloadDocument(selected)}><Download size={15} />Download</button>
                       <button type="button" onClick={() => void toggleFavorite()}><Heart size={15} fill={selected.favorite ? "currentColor" : "none"} />{selected.favorite ? "Unfavorite" : "Favorite"}</button>
                       <button type="button" onClick={startEdit}><Settings2 size={15} />Edit details</button>
                       {canManageAccess && <button type="button" onClick={() => setShowShareModal(true)}><Users size={15} />Share</button>}

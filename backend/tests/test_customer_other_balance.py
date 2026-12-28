@@ -34,6 +34,35 @@ def test_summary_splits_invoices_and_other_balance(monkeypatch):
     assert result["invoices_outstanding"] == 100
     assert result["other_balance"] == 250.5
     assert "audit" not in result["invoices"][0]
+    assert result["orders"] == []
+    assert result["deliveries"] == []
+
+
+def test_summary_exposes_full_customer_orders_and_deliveries(monkeypatch):
+    orders = [
+        {"id": "o1", "status": "Delivered"},
+        {"id": "o2", "status": "To Send"},
+    ]
+    deliveries = [{"id": "d1", "status": "Delivered"}]
+
+    async def listall(name, *args, **kwargs):
+        if name == "orders":
+            return orders
+        if name == "deliveries":
+            return deliveries
+        return []
+
+    class DB:
+        customers = Customers({"id": "c1", "other_balance": 0})
+
+    monkeypatch.setattr(server, "db", DB)
+    monkeypatch.setattr(server, "listall", listall)
+    monkeypatch.setattr(server, "derive_status", lambda invoice: invoice.get("status", "issued"))
+    result = asyncio.run(server.customer_summary("c1", user={}))
+
+    assert result["orders"] == orders
+    assert result["deliveries"] == deliveries
+    assert result["open_orders"] == [orders[1]]
 
 def test_invoice_contact_update_only_changes_customer_phone_and_city(monkeypatch):
     customer = {"id": "c1", "name": "Acme", "phone": "old phone", "city": "Old city"}

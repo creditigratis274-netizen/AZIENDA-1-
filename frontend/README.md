@@ -31,7 +31,8 @@ and must confirm before the ERP saves it. Saving is a backend ERP operation,
 not a call to the AI Gateway or Manus API. Manus reads the saved reminder from
 the direct integration endpoints below. The dedicated “Nuovo ordine” flow can
 look up customer/product names to prepare a draft and creates an order only
-after the owner reviews the preview. “Create Order” submits the reviewed draft;
+after the owner reviews the preview. Product/customer typos are resolved only
+when the match is sufficiently close and unambiguous. “Create Order” submits the reviewed draft;
 “Download and Submit” attempts to download its PDF first and submits the order
 even if the download fails, showing an error notification. “Cancel” discards
 the draft without creating an order. In SUPERIQFOAM order drafts, a size and
@@ -39,6 +40,7 @@ quantity without a product name default to Simple; “mix” and “mix color”
 mean Simple. “Ribbon” or “pink” selects Ribbon Pink, while “black” selects
 Ribbon Black. The selected category is matched against the active product
 catalog before the draft can be submitted.
+The custom PDF drafting skill and its backend endpoint have been removed.
 
 ## Manus reminders integration
 

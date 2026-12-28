@@ -116,73 +116,6 @@
   background: #eceef1;
 }
 
-.assistant-hud {
-  filter: drop-shadow(0 0 18px rgb(45 202 255 / 28%));
-}
-
-.assistant-hud .hud-rotor-slow,
-.assistant-hud .hud-rotor-reverse,
-.assistant-hud .hud-rotor-fast,
-.assistant-hud .hud-particles {
-  transform-box: fill-box;
-  transform-origin: center;
-}
-
-.assistant-hud .hud-rotor-slow {
-  animation: assistant-hud-spin 42s linear infinite;
-}
-
-.assistant-hud .hud-rotor-reverse {
-  animation: assistant-hud-spin 32s linear infinite reverse;
-}
-
-.assistant-hud .hud-rotor-fast {
-  animation: assistant-hud-spin 24s linear infinite;
-}
-
-.assistant-hud .hud-particles {
-  animation: assistant-hud-spin 100s linear infinite reverse;
-}
-
-.assistant-hud-listening {
-  filter: drop-shadow(0 0 24px rgb(45 202 255 / 44%));
-}
-
-.assistant-hud-listening .hud-rotor-slow { animation-duration: 28s; }
-.assistant-hud-listening .hud-rotor-reverse { animation-duration: 24s; }
-.assistant-hud-listening .hud-rotor-fast { animation-duration: 17s; }
-
-.assistant-hud-speaking {
-  filter: drop-shadow(0 0 34px rgb(45 202 255 / 58%));
-}
-
-.assistant-hud-speaking .hud-rotor-slow { animation-duration: 20s; }
-.assistant-hud-speaking .hud-rotor-reverse { animation-duration: 16s; }
-.assistant-hud-speaking .hud-rotor-fast { animation-duration: 11s; }
-.assistant-hud-speaking .hud-aura { animation: assistant-hud-pulse 1.2s ease-in-out infinite; }
-
-.assistant-hud-thinking .hud-rotor-slow { animation-duration: 12s; }
-.assistant-hud-thinking .hud-rotor-reverse { animation-duration: 9s; }
-.assistant-hud-thinking .hud-rotor-fast { animation-duration: 7s; }
-
-@keyframes assistant-hud-spin {
-  to { transform: rotate(360deg); }
-}
-
-@keyframes assistant-hud-pulse {
-  50% { opacity: .34; }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .assistant-hud .hud-rotor-slow,
-  .assistant-hud .hud-rotor-reverse,
-  .assistant-hud .hud-rotor-fast,
-  .assistant-hud .hud-particles,
-  .assistant-hud .hud-aura {
-    animation: none;
-  }
-}
-
 .invoice-auto-download > :not(.invoice-auto-download-status) {
   visibility: hidden;
 }
@@ -386,6 +319,8 @@ main table:not(.border-slate-300):not(.border-slate-800) tbody tr:hover {
 
 .phone-optimized {
   width: min(100%, 430px);
+  min-width: 0;
+  height: 100dvh;
   margin-inline: auto;
   border-inline: 1px solid hsl(var(--border));
   box-shadow: 0 0 32px rgb(15 23 42 / 0.14);
@@ -397,6 +332,9 @@ main table:not(.border-slate-300):not(.border-slate-800) tbody tr:hover {
 
 .phone-optimized .app-content {
   padding-left: 0 !important;
+  width: 100%;
+  min-width: 0;
+  overflow-x: hidden;
 }
 
 .phone-optimized .phone-menu-button {
@@ -417,18 +355,85 @@ main table:not(.border-slate-300):not(.border-slate-800) tbody tr:hover {
   padding: env(safe-area-inset-top) max(0.5rem, env(safe-area-inset-right)) 0 max(0.5rem, env(safe-area-inset-left));
 }
 
-.phone-optimized main [class*="grid-cols-2"],
-.phone-optimized main [class*="grid-cols-3"],
-.phone-optimized main [class*="grid-cols-4"],
-.phone-optimized main [class*="grid-cols-5"],
-.phone-optimized main [class*="grid-cols-6"],
-.phone-optimized main [class*="grid-cols-7"],
-.phone-optimized main [class*="grid-cols-8"],
-.phone-optimized main [class*="grid-cols-9"],
-.phone-optimized main [class*="grid-cols-10"],
-.phone-optimized main [class*="grid-cols-11"],
-.phone-optimized main [class*="grid-cols-12"] {
+.phone-optimized .mobile-topbar button {
+  min-width: 2.5rem;
+  min-height: 2.75rem;
+}
+
+.phone-optimized .phone-profile-info,
+.phone-optimized [data-testid="logout-btn"] span {
+  display: none !important;
+}
+
+.phone-optimized [data-testid="company-profile-menu"] {
+  width: 2.75rem;
+  justify-content: center;
+  padding-inline: 0.5rem;
+}
+
+.phone-optimized [data-testid="company-profile-menu"] > span {
+  display: none;
+}
+
+.phone-optimized main {
+  min-width: 0;
+  padding: 0.75rem max(0.75rem, env(safe-area-inset-right)) max(0.75rem, env(safe-area-inset-bottom)) max(0.75rem, env(safe-area-inset-left)) !important;
+  overscroll-behavior-y: contain;
+}
+
+.phone-optimized main .grid {
   grid-template-columns: minmax(0, 1fr) !important;
+}
+
+.phone-optimized main .luxury-card,
+.phone-optimized main .premium-card {
+  padding: 0.875rem !important;
+}
+
+.phone-optimized main :is(button, [role="button"], a):not([data-compact-touch]) {
+  min-height: 44px;
+}
+
+.phone-optimized main :is(input, select, textarea) {
+  max-width: 100%;
+  min-height: 44px;
+  font-size: 16px !important;
+}
+
+.phone-optimized main textarea {
+  min-height: 5.5rem;
+}
+
+.phone-optimized main table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-inline: contain;
+}
+
+.phone-optimized main .grv-horizontal-scroll > table {
+  display: table;
+  max-width: none;
+  overflow: visible;
+}
+
+.phone-optimized main :is(.overflow-x-auto, .overflow-x-scroll, .grv-horizontal-scroll) {
+  max-width: 100%;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-inline: contain;
+}
+
+body:has(.phone-optimized) .dialog-backdrop {
+  align-items: flex-start;
+  padding: max(0.5rem, env(safe-area-inset-top)) max(0.5rem, env(safe-area-inset-right)) max(0.5rem, env(safe-area-inset-bottom)) max(0.5rem, env(safe-area-inset-left));
+}
+
+body:has(.phone-optimized) .dialog-backdrop > .liquid-glass-surface {
+  width: min(100%, 430px);
+  max-width: 430px;
+  max-height: calc(100dvh - 1rem - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+  margin-block: 0;
 }
 
 @media screen and (max-width: 639px) {

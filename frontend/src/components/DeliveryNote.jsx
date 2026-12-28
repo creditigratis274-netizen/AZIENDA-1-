@@ -33,7 +33,7 @@ export const DeliveryNote = forwardRef(function DeliveryNote({ order, signature 
   const companyTelephone = settings.telephone || (isSuperIqFoam ? COMPANY.phones : "");
   const cell = "border border-slate-800 px-3 py-3";
   return (
-    <div ref={ref} dir={ur ? "rtl" : "ltr"} lang={lang} className="bg-white text-slate-950 mx-auto p-8 text-[16px] leading-7" style={{ width: 794, minHeight: 1123, boxSizing: "border-box", fontFamily: ur ? "'Noto Nastaliq Urdu','Jameel Noori Nastaleeq',Tahoma,sans-serif" : "Arial, sans-serif" }} data-testid="delivery-note">
+    <div ref={ref} dir={ur ? "rtl" : "ltr"} lang={lang} className="bg-white text-slate-950 mx-auto p-8 text-[16px] leading-7" style={{ width: 794, minHeight: 1123, boxSizing: "border-box", fontFamily: ur ? "'Noto Nastaliq Urdu','Jameel Noori Nastaleeq',Tahoma,sans-serif" : "Arial, sans-serif" }} data-testid="delivery-note" data-native-pdf-compatible={ur ? "false" : "true"}>
       <div className="flex justify-between items-start">
         <div>
           <p className="text-[30px] font-extrabold leading-tight" dir="ltr">{companyName}</p>
