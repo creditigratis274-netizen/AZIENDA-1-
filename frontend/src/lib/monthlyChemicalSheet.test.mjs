@@ -8,7 +8,14 @@ import {
   MONTHLY_SHEET_CHEMICALS,
   monthlyWeekCount,
   monthlySheetPayload,
+  suggestedChemicalKey,
 } from "./monthlyChemicalSheet.mjs";
+
+test("GRV chemical aliases recognize uppercase chemical names", () => {
+  assert.equal(suggestedChemicalKey("PPG Polyol"), "ppg");
+  assert.equal(suggestedChemicalKey("TDI Isocyanate"), "tdi");
+  assert.equal(suggestedChemicalKey("MCL"), "mcl");
+});
 
 test("monthly sheet chemical names are displayed in English", () => {
   assert.deepEqual(MONTHLY_SHEET_CHEMICALS.map(({ label }) => label), [

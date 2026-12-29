@@ -23685,6 +23685,57 @@ async def get_financial_report(
     return report
 
 
+@api.get("/reports/superiqfoam-performance")
+async def get_superiqfoam_performance_report(
+    end_date: str = Query(pattern=r"^\d{4}-\d{2}-\d{2}$"),
+    company_id: Optional[str] = None,
+    user=Depends(get_current_user),
+):
+    selected_company_id = financial_report_company(user, company_id)
+    if selected_company_id != DEFAULT_COMPANY_ID:
+        raise HTTPException(403, "The SUPERIQFOAM Performance Report is only available for Super IQ-Foam")
+    try:
+        report_end = date.fromisoformat(end_date)
+    except ValueError as error:
+        raise HTTPException(422, "Enter a valid report end date") from error
+    if report_end > local_today():
+        raise HTTPException(422, "The report end date cannot be in the future")
+
+    report_start = report_end.replace(day=1)
+    month = report_end.strftime("%Y-%m")
+    company_context = active_company_id.set(selected_company_id)
+    scoped_user = {**user, "_active_company_id": selected_company_id}
+    try:
+        financial, stock, prices, company_inventory, grvs, chemical_sheet, chemical_grvs = await asyncio.gather(
+            get_financial_report(
+                period="custom",
+                start_date=report_start.isoformat(),
+                end_date=report_end.isoformat(),
+                mode="expenses_only",
+                company_id=selected_company_id,
+                user=scoped_user,
+            ),
+            get_stock(scoped_user),
+            get_prices(scoped_user),
+            get_company_inventory(scoped_user),
+            get_grvs(user=scoped_user),
+            get_monthly_chemical_sheet(month=month, user=scoped_user),
+            get_monthly_chemical_sheet_grvs(month=month, user=scoped_user),
+        )
+    finally:
+        active_company_id.reset(company_context)
+    return {
+        "financial": financial,
+        "stock": stock,
+        "prices": prices,
+        "company_inventory": company_inventory,
+        "grvs": grvs,
+        "chemical_sheet": chemical_sheet,
+        "chemical_grvs": chemical_grvs,
+        "end_date": report_end.isoformat(),
+    }
+
+
 @api.get("/reports/financial/export.xlsx")
 async def export_financial_report(
     period: str = "monthly",
