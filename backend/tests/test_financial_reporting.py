@@ -55,47 +55,6 @@ def test_financial_report_company_filter_obeys_existing_company_access():
         server.financial_report_company(user, "iqfoam-whole-sallers")
     assert error.value.status_code == 403
 
-
-def test_superiqfoam_performance_report_aggregates_sources_in_company_scope(monkeypatch):
-    observed_company_ids = []
-    monkeypatch.setattr(server, "local_today", lambda: date(2026, 12, 31))
-
-    async def financial_report(**kwargs):
-        observed_company_ids.append(kwargs["user"]["_active_company_id"])
-        return {"company_id": kwargs["company_id"]}
-
-    async def scoped_source(user):
-        observed_company_ids.append(user["_active_company_id"])
-        return []
-
-    async def chemical_source(month, user):
-        observed_company_ids.append(user["_active_company_id"])
-        return {"month": month}
-
-    async def chemical_grv_source(month, user):
-        observed_company_ids.append(user["_active_company_id"])
-        return []
-
-    monkeypatch.setattr(server, "get_financial_report", financial_report)
-    monkeypatch.setattr(server, "get_stock", scoped_source)
-    monkeypatch.setattr(server, "get_prices", scoped_source)
-    monkeypatch.setattr(server, "get_company_inventory", scoped_source)
-    monkeypatch.setattr(server, "get_grvs", scoped_source)
-    monkeypatch.setattr(server, "get_monthly_chemical_sheet", chemical_source)
-    monkeypatch.setattr(server, "get_monthly_chemical_sheet_grvs", chemical_grv_source)
-
-    result = asyncio.run(server.get_superiqfoam_performance_report(
-        end_date="2026-12-15",
-        company_id="superiqfoam",
-        user={"role": "owner"},
-    ))
-
-    assert result["financial"]["company_id"] == "superiqfoam"
-    assert result["chemical_sheet"]["month"] == "2026-12"
-    assert result["end_date"] == "2026-12-15"
-    assert observed_company_ids == ["superiqfoam"] * 7
-
-
 def test_financial_record_dates_use_the_company_reporting_timezone():
     assert server.financial_record_date(
         {"date": "2026-10-31T23:30:00+00:00"},

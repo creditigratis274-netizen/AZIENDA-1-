@@ -11,7 +11,7 @@ export const MONTHLY_SHEET_CHEMICALS = [
 export function suggestedChemicalKey(product) {
   const name = String(product || "")
     .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[\\u0300-\\u036f]/g, "")
     .toLowerCase()
     .replace(/[^a-z0-9]/g, "");
   if (name.includes("ppg") || name.includes("poliol") || name.includes("polyol")) return "ppg";

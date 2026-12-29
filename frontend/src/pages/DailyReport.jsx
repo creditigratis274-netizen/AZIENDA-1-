@@ -6,8 +6,6 @@ import { api, apiError } from "@/lib/api";
 import { today, TZ } from "@/lib/format";
 import { createDailyReportPdf, downloadDailyReportPdf } from "@/lib/dailyReportPdf";
 import { downloadFinancialReportPdf } from "@/lib/financialReportPdf";
-import { buildSuperIqFoamPerformanceReport } from "@/lib/superIqFoamPerformanceReport.mjs";
-import { downloadSuperIqFoamPerformanceReportPdf } from "@/lib/superIqFoamPerformanceReportPdf.mjs";
 import { companyDailyReportName, companyProfileName } from "@/lib/company";
 import { useAuth } from "@/context/AuthContext";
 import { Btn } from "@/components/common";
@@ -563,137 +561,20 @@ function FinancialReport({ report, mode, onModeChange, category, onCategoryChang
   );
 }
 
-function PerformanceReport({ report, loading, onDownload, downloading }) {
-  const summary = report?.summary || {};
-  const amount = (value) => value == null ? "Unavailable" : formatMoney(value);
-  const metricCards = [
-    ["SENDING INVOICE", summary.invoices],
-    ["PAYMENTS RECEIVED", summary.payments],
-    ["CUSTOMER OUTSTANDING", summary.outstanding],
-    ["GRV VALUE", summary.grv],
-    ["STOCK VALUE (READY TO SELL)", summary.finishedStockValue],
-    ["REMAINING CHEMICAL", summary.chemicalValue],
-    ["REMAINING MATERIAL", summary.remainingMaterialValue],
-    ["COMPANY CAPITAL", summary.companyCapital],
-  ];
-  const profitRows = [
-    ["A. Sending Invoice Value (Sold)", "Sending Invoice", summary.invoices],
-    ["B. Payments Received (Collected)", "Payments Received", summary.payments],
-    ["C. Cost of Goods Received (GRV)", "− GRV", summary.grv == null ? null : -summary.grv],
-    ["D. Total Expenses", "− Operating Expenses", summary.operatingTotal == null ? null : -summary.operatingTotal],
-    ["PROFIT 1 — On Invoiced Sales", "Sending Invoice − GRV − Expenses", summary.profit1],
-    ["PROFIT 1B — On Collected Payments", "Payments Received − GRV − Expenses", summary.profit1b],
-    ["E. Stock Value (Ready to Sell)", "+ Stock value", summary.finishedStockValue],
-    ["F. Total Remaining Material", "+ Remaining material", summary.remainingMaterialValue],
-    ["PROFIT 2 — Comprehensive Method (Invoiced)", "Invoice + Stock Value + Remaining Material − GRV − Expenses", summary.profit2],
-    ["PROFIT 2B — Comprehensive Method (Collected)", "Payments + Stock Value + Remaining Material − GRV − Expenses", summary.profit2b],
-  ];
-  return (
-    <div className="space-y-4" aria-busy={loading} data-testid="superiqfoam-performance-report">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <p className="text-sm text-slate-600">Performance Report, Stock Inventory and Profit Calculation · {report?.start} — {report?.end}</p>
-        <Btn type="button" onClick={onDownload} disabled={!report || loading || downloading} data-testid="performance-report-download-pdf">
-          {downloading ? <RefreshCw size={16} className="animate-spin" /> : <Download size={16} />}
-          {downloading ? "Preparing PDF..." : "DOWNLOAD PERFORMANCE PDF"}
-        </Btn>
-      </div>
-      {loading && <div role="status" className="daily-report-loading">Generating SUPERIQFOAM performance report...</div>}
-      {!loading && !report && <div role="status" className="daily-report-loading">Select an end date to generate the report.</div>}
-      {report && <>
-        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 xl:grid-cols-8">
-          {metricCards.map(([label, value]) => (
-            <div className="rounded border border-slate-200 bg-white p-3" key={label}>
-              <span className="block text-[10px] font-bold text-slate-500">{label}</span>
-              <strong className="mt-1 block text-sm text-slate-900">{amount(value)}</strong>
-            </div>
-          ))}
-        </div>
-        <section className="overflow-x-auto rounded-lg border border-slate-200 bg-white p-4">
-          <h2 className="mb-3 font-bold text-slate-800">1. KEY VALUES SUMMARY (PERFORMANCE OVERVIEW)</h2>
-          <table className="w-full min-w-[700px] text-left text-xs">
-            <thead className="bg-slate-800 text-white"><tr><th className="p-2">Summary Item</th><th className="p-2">Details / Source Note</th><th className="p-2 text-right">Value (R)</th></tr></thead>
-            <tbody>
-              {[
-                ["Sending Invoice", "Total sales invoices issued", summary.invoices],
-                ["Payments Received", "Payments actually collected", summary.payments],
-                ["Customer Outstanding Balance", "Outstanding balance at report date", summary.outstanding],
-                ["GRV Value", "Goods Received Voucher (accepted goods / supplies)", summary.grv],
-                ["Stock Value (Ready to Sell)", `Confirmed Zone 2 selling-price value · ${summary.finishedStockPieces ?? "Unavailable"} Pcs`, summary.finishedStockValue],
-                ["Remaining Chemical Value (Available)", "Available chemical stock × most-used confirmed GRV price per kg", summary.chemicalValue],
-                ["Total Remaining Material Value", "Remaining chemical, glue, fabric and plastic valued from GRV prices", summary.remainingMaterialValue],
-                ["Company Capital", "Stock Value + Remaining Chemical + Remaining Material", summary.companyCapital],
-              ].map(([label, details, value]) => <tr className="border-b border-slate-200 even:bg-slate-50" key={label}><td className="p-2 font-semibold">{label}</td><td className="p-2">{details}</td><td className="p-2 text-right">{amount(value)}</td></tr>)}
-            </tbody>
-          </table>
-        </section>
-        <section className="overflow-x-auto rounded-lg border border-slate-200 bg-white p-4">
-          <h2 className="mb-3 font-bold text-slate-800">2. OPERATING EXPENSES</h2>
-          <table className="w-full min-w-[600px] text-left text-xs">
-            <thead className="bg-slate-800 text-white"><tr><th className="p-2">Expense Item</th><th className="p-2">Transcription Notes</th><th className="p-2 text-right">Amount (R)</th></tr></thead>
-            <tbody>
-              {report.expenseRows.map((row) => <tr className="border-b border-slate-200 even:bg-slate-50" key={row.label}><td className="p-2">{row.label}</td><td className="p-2">{row.label}</td><td className="p-2 text-right">{amount(row.amount)}</td></tr>)}
-              <tr className="bg-amber-50 font-bold"><td className="p-2">Total Expenses</td><td className="p-2">Business / fleet expenses + wages</td><td className="p-2 text-right">{amount(summary.operatingTotal)}</td></tr>
-            </tbody>
-          </table>
-        </section>
-        <section className="overflow-x-auto rounded-lg border border-slate-200 bg-white p-4">
-          <h2 className="mb-3 font-bold text-slate-800">3. RAW MATERIALS — FABRIC AND PLASTIC</h2>
-          <table className="w-full min-w-[650px] text-left text-xs">
-            <thead className="bg-slate-800 text-white"><tr><th className="p-2">Material</th><th className="p-2">Unit</th><th className="p-2 text-right">Received</th><th className="p-2 text-right">Available</th><th className="p-2 text-right">Unit Cost</th><th className="p-2 text-right">Available Value</th></tr></thead>
-            <tbody>
-              {report.materialRows.map((row) => <tr className="border-b border-slate-200 even:bg-slate-50" key={`${row.name}-${row.unit}`}><td className="p-2">{row.name}</td><td className="p-2">{row.unit}</td><td className="p-2 text-right">{row.received}</td><td className="p-2 text-right">{row.available ?? "Unavailable"}</td><td className="p-2 text-right">{amount(row.unitCost)}{row.unitCostGrvCount > 0 && <span className="block text-[10px] text-slate-500">Most-used · {row.unitCostGrvCount} GRVs</span>}</td><td className="p-2 text-right">{amount(row.availableValue)}</td></tr>)}
-              {!report.materialRows.length && <tr><td className="p-2" colSpan={6}>No recorded fabric or plastic items.</td></tr>}
-            </tbody>
-          </table>
-        </section>
-        <section className="overflow-x-auto rounded-lg border border-slate-200 bg-white p-4">
-          <h2 className="mb-3 font-bold text-slate-800">4. CHEMICAL CALCULATION</h2>
-          <table className="mb-4 w-full min-w-[650px] text-left text-xs">
-            <thead className="bg-slate-800 text-white"><tr><th className="p-2">Chemical</th><th className="p-2">Packaging</th><th className="p-2 text-right">Total Kg</th><th className="p-2 text-right">Unit Cost (/Kg)</th><th className="p-2 text-right">Total Cost (R)</th></tr></thead>
-            <tbody>{report.chemicalGrvRows.map((row, index) => <tr className="border-b border-slate-200 even:bg-slate-50" key={`${row.chemical}-${index}`}><td className="p-2">{row.chemical}</td><td className="p-2">{row.packaging || "—"}</td><td className="p-2 text-right">{row.totalKg ?? "Unavailable"}</td><td className="p-2 text-right">{row.unitCost == null ? "Unavailable" : `${amount(row.unitCost)} / Kg`}<span className="block text-[10px] text-slate-500">{row.unitCostSource}</span></td><td className="p-2 text-right">{amount(row.totalCost)}</td></tr>)}
-              {!report.chemicalGrvRows.length && <tr><td className="p-2" colSpan={5}>No confirmed chemical GRVs.</td></tr>}</tbody>
-          </table>
-          <table className="w-full min-w-[600px] text-left text-xs">
-            <thead className="bg-slate-800 text-white"><tr><th className="p-2">Substance</th><th className="p-2 text-right">Available (Kg)</th><th className="p-2 text-right">Reference Unit Cost</th><th className="p-2 text-right">Estimated Value (R)</th></tr></thead>
-            <tbody>{report.chemicalRows.map((row) => <tr className="border-b border-slate-200 even:bg-slate-50" key={row.substance}><td className="p-2">{row.substance}</td><td className="p-2 text-right">{row.availableKg ?? "Unavailable"}</td><td className="p-2 text-right">{row.unitCost == null ? "Unavailable" : `${amount(row.unitCost)} / Kg`}{row.unitCostGrvCount > 0 && <span className="block text-[10px] text-slate-500">Most-used · {row.unitCostGrvCount} GRVs</span>}</td><td className="p-2 text-right">{amount(row.estimatedValue)}</td></tr>)}</tbody>
-          </table>
-        </section>
-        <section className="overflow-x-auto rounded-lg border border-slate-200 bg-white p-4">
-          <h2 className="mb-3 font-bold text-slate-800">5. PROFIT CALCULATION (TWO COMPARISON METHODS)</h2>
-          <table className="w-full min-w-[700px] text-left text-xs">
-            <thead className="bg-slate-800 text-white"><tr><th className="p-2">Calculation Component</th><th className="p-2">Formula / Applied Logic</th><th className="p-2 text-right">Amount (R)</th></tr></thead>
-            <tbody>{profitRows.map(([label, formula, value]) => <tr className={`border-b border-slate-200 ${label.startsWith("PROFIT") ? "bg-amber-50 font-bold" : "even:bg-slate-50"}`} key={label}><td className="p-2">{label}</td><td className="p-2">{formula}</td><td className="p-2 text-right">{amount(value)}</td></tr>)}</tbody>
-          </table>
-        </section>
-        <section className="rounded-lg border border-slate-300 bg-slate-50 p-4 text-xs leading-5 text-slate-700">
-          <h2 className="mb-1 font-bold">Final arithmetic check</h2>
-          <p>Sending Invoice {amount(summary.invoices)}; Payments Received {amount(summary.payments)}; Customer Outstanding Balance {amount(summary.outstanding)}; GRV {amount(summary.grv)}; Stock Value {amount(summary.finishedStockValue)}; Remaining Material {amount(summary.remainingMaterialValue)}.</p>
-          {report.notes.map((note) => <p key={note}>{note}</p>)}
-        </section>
-      </>}
-    </div>
-  );
-}
-
 export default function DailyReport() {
   const { user } = useAuth();
   const [viewMode, setViewMode] = useState("daily");
   const [reportDate, setReportDate] = useState(today());
   const [weekDate, setWeekDate] = useState(today());
   const [monthValue, setMonthValue] = useState(today().slice(0, 7));
-  const [performanceEndDate, setPerformanceEndDate] = useState(today());
   const [accountingMode, setAccountingMode] = useState("expenses_only");
   const [transactionCategory, setTransactionCategory] = useState("all");
   const [reportCompany, setReportCompany] = useState(user?.company_id || "");
   const [report, setReport] = useState(null);
   const [financialReport, setFinancialReport] = useState(null);
-  const [performanceReport, setPerformanceReport] = useState(null);
   const [loading, setLoading] = useState(false);
   const [financialLoading, setFinancialLoading] = useState(false);
-  const [performanceLoading, setPerformanceLoading] = useState(false);
-  const [performanceDownloading, setPerformanceDownloading] = useState(false);
   const [error, setError] = useState("");
-  const [performanceError, setPerformanceError] = useState("");
   const [downloading, setDownloading] = useState(false);
   const [excludingPaymentId, setExcludingPaymentId] = useState("");
   const [voidingDepositId, setVoidingDepositId] = useState("");
@@ -706,7 +587,6 @@ export default function DailyReport() {
   const accessibleCompanies = Array.isArray(user?.company_ids) && user.company_ids.length
     ? user.company_ids
     : [user?.company_id].filter(Boolean);
-  const canViewSuperIqFoamReport = accessibleCompanies.includes("superiqfoam");
 
   useEffect(() => {
     if (!accessibleCompanies.includes(reportCompany)) {
@@ -773,7 +653,7 @@ export default function DailyReport() {
 
   const financialValue = viewMode === "monthly" ? monthValue : weekDate;
   useEffect(() => {
-    if (viewMode !== "weekly" && viewMode !== "monthly") return undefined;
+    if (viewMode === "daily") return undefined;
     let active = true;
     let requestInFlight = false;
     let refreshQueued = false;
@@ -827,36 +707,6 @@ export default function DailyReport() {
     };
   }, [viewMode, financialValue, accountingMode, reportCompany]);
 
-  useEffect(() => {
-    if (viewMode !== "performance") return undefined;
-    let active = true;
-    setPerformanceLoading(true);
-    setPerformanceReport(null);
-    setPerformanceError("");
-    api.getUncached("/reports/superiqfoam-performance", {
-      end_date: performanceEndDate,
-      company_id: "superiqfoam",
-    }, { timeout: 90000 }).then((data) => {
-      if (!active) return;
-      const reportData = buildSuperIqFoamPerformanceReport({
-        financial: data.financial,
-        stock: data.stock,
-        prices: data.prices,
-        companyInventory: data.company_inventory,
-        grvs: data.grvs,
-        chemicalSheet: data.chemical_sheet,
-        chemicalGrvs: data.chemical_grvs,
-        endDate: data.end_date,
-      });
-      setPerformanceReport(reportData);
-    }).catch((requestError) => {
-      if (active) setPerformanceError(apiError(requestError));
-    }).finally(() => {
-      if (active) setPerformanceLoading(false);
-    });
-    return () => { active = false; };
-  }, [viewMode, performanceEndDate]);
-
   const downloadPdf = async () => {
     setDownloading(true);
     try {
@@ -865,17 +715,6 @@ export default function DailyReport() {
       toast.error(apiError(pdfError));
     } finally {
       setDownloading(false);
-    }
-  };
-
-  const downloadPerformancePdf = async () => {
-    setPerformanceDownloading(true);
-    try {
-      await downloadSuperIqFoamPerformanceReportPdf(performanceReport);
-    } catch (pdfError) {
-      toast.error(apiError(pdfError));
-    } finally {
-      setPerformanceDownloading(false);
     }
   };
 
@@ -916,8 +755,8 @@ export default function DailyReport() {
     <div className="space-y-4">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
-          <h1 className="text-3xl font-bold text-slate-900 sm:text-4xl">{viewMode === "daily" ? "Daily Report" : viewMode === "performance" ? "SUPERIQFOAM Performance Report" : `${viewMode === "weekly" ? "Weekly" : "Monthly"} Financial Report`}</h1>
-          <p className="mt-1 text-base text-slate-600">{viewMode === "daily" ? companyName : viewMode === "performance" ? "SUPERIQFOAM · Performance, stock inventory and profit calculation" : `${companyProfileName(reportCompany)} · company-scoped financial summary`}</p>
+          <h1 className="text-3xl font-bold text-slate-900 sm:text-4xl">{viewMode === "daily" ? "Daily Report" : `${viewMode === "weekly" ? "Weekly" : "Monthly"} Financial Report`}</h1>
+          <p className="mt-1 text-base text-slate-600">{viewMode === "daily" ? companyName : companyProfileName(reportCompany)} {viewMode === "daily" ? "daily transaction summary" : "company-scoped financial summary"}</p>
         </div>
       </div>
       <nav className="flex gap-2 border-b border-slate-200 pb-2" aria-label="Report period">
@@ -930,25 +769,15 @@ export default function DailyReport() {
             setViewMode(period);
           }
         }} className={`rounded-lg px-5 py-3 text-base font-semibold capitalize ${viewMode === period ? "bg-slate-800 text-white" : "text-slate-600 hover:bg-slate-100"}`} data-testid={`report-period-${period}`}>{period}</button>)}
-        {canViewSuperIqFoamReport && <button type="button" onClick={() => {
-          if (viewMode !== "performance") {
-            setReport(null);
-            setFinancialReport(null);
-            setReportCompany("superiqfoam");
-            setError("");
-            setPerformanceError("");
-            setViewMode("performance");
-          }
-        }} className={`rounded-lg px-5 py-3 text-base font-semibold ${viewMode === "performance" ? "bg-slate-800 text-white" : "text-slate-600 hover:bg-slate-100"}`} data-testid="report-period-performance">SUPERIQFOAM</button>}
       </nav>
       <div className="flex flex-wrap items-end gap-4 rounded-xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5" data-report-controls>
         <label className="block min-w-[220px]">
-          <span className="mb-2 flex items-center gap-2 text-sm font-bold uppercase tracking-wide text-slate-700"><CalendarDays size={17} className="text-primary" /> {viewMode === "daily" ? "Report Date" : viewMode === "weekly" ? "Select a date in the week" : viewMode === "performance" ? "Report end date" : "Report month"}</span>
+          <span className="mb-2 flex items-center gap-2 text-sm font-bold uppercase tracking-wide text-slate-700"><CalendarDays size={17} className="text-primary" /> {viewMode === "daily" ? "Report Date" : viewMode === "weekly" ? "Select a date in the week" : "Report month"}</span>
           <input
             type={viewMode === "monthly" ? "month" : "date"}
-            aria-label={viewMode === "monthly" ? "Report month" : viewMode === "performance" ? "Performance report end date" : "Report date"}
-            data-testid={viewMode === "performance" ? "performance-report-date" : "daily-report-date"}
-            value={viewMode === "daily" ? reportDate : viewMode === "weekly" ? weekDate : viewMode === "performance" ? performanceEndDate : monthValue}
+            aria-label={viewMode === "monthly" ? "Report month" : "Report date"}
+            data-testid="daily-report-date"
+            value={viewMode === "daily" ? reportDate : viewMode === "weekly" ? weekDate : monthValue}
             onChange={(event) => {
               const selected = event.target.value || (viewMode === "monthly" ? today().slice(0, 7) : today());
               if (viewMode === "daily") {
@@ -958,7 +787,6 @@ export default function DailyReport() {
                 setError("");
                 setReportDate(selected);
               } else if (viewMode === "weekly") setWeekDate(selected);
-              else if (viewMode === "performance") setPerformanceEndDate(selected);
               else setMonthValue(selected);
             }}
             className="w-full rounded-lg border border-slate-300 bg-slate-50 px-4 py-3 text-base font-semibold text-slate-800 shadow-inner outline-none transition focus:border-primary focus:bg-white focus:ring-2 focus:ring-primary/20"
@@ -986,7 +814,7 @@ export default function DailyReport() {
           {downloading ? "Preparing PDF..." : "DOWNLOAD COMPANY PDF"}
         </Btn>}
       </div>
-      {(viewMode === "weekly" || viewMode === "monthly") && (
+      {viewMode !== "daily" && (
         <p role="status" className="text-lg font-bold text-red-600" data-testid="financial-report-refresh-info">
           This report loads when opened and automatically refreshes every day at 6:00 PM (South Africa time) while this page is open.
         </p>
@@ -996,12 +824,6 @@ export default function DailyReport() {
         <div role="alert" className="flex items-start gap-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
           <AlertCircle size={17} className="mt-0.5 shrink-0" />
           <span>{error}</span>
-        </div>
-      )}
-      {viewMode === "performance" && performanceError && (
-        <div role="alert" className="flex items-start gap-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
-          <AlertCircle size={17} className="mt-0.5 shrink-0" />
-          <span>{performanceError}</span>
         </div>
       )}
       {viewMode === "daily" && report?.unassigned_fuel_expenses?.length > 0 && (
@@ -1050,13 +872,7 @@ export default function DailyReport() {
           voidingDepositId={voidingDepositId}
         />
       </div>}
-      {viewMode === "performance" && <PerformanceReport
-        report={performanceReport}
-        loading={performanceLoading}
-        onDownload={downloadPerformancePdf}
-        downloading={performanceDownloading}
-      />}
-      {(viewMode === "weekly" || viewMode === "monthly") && <FinancialReport
+      {viewMode !== "daily" && <FinancialReport
         report={financialReport}
         mode={accountingMode}
         onModeChange={setAccountingMode}
