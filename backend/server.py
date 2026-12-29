@@ -18039,8 +18039,11 @@ async def dashboard(
     period: str = "month",
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
+    profit_formula: str = "papa",
     user=Depends(get_current_user),
 ):
+    if profit_formula not in ("papa", "zuny"):
+        raise HTTPException(422, "profit_formula must be papa or zuny")
     (period_start, period_end), (previous_start, previous_end) = dashboard_period_ranges(
         period, start_date, end_date,
     )
@@ -18057,14 +18060,18 @@ async def dashboard(
     )
     if period == "custom":
         financial_tasks = [
-            asyncio.create_task(dashboard_financial_period(*bounds, user=user))
+            asyncio.create_task(dashboard_financial_period(
+                *bounds, user=user, profit_formula=profit_formula,
+            ))
             for bounds in financial_ranges
         ]
         financial_batch_task = None
     else:
         financial_tasks = None
         financial_batch_task = asyncio.create_task(
-            dashboard_financial_periods(financial_ranges, user=user),
+            dashboard_financial_periods(
+                financial_ranges, user=user, profit_formula=profit_formula,
+            ),
         )
     fleet_filters = vehicle_operational_filters()
     active_order_vehicle_filter = fleet_filters["orders"]
@@ -22944,7 +22951,10 @@ def build_financial_report(start, end, mode, *, invoices, payments, linked_payme
                            stock_value_zone2_status="available",
                            chemical_stock_value=Decimal("0"),
                            chemical_stock_value_unvalued_count=0,
-                           chemical_stock_value_status="available"):
+                           chemical_stock_value_status="available",
+                           profit_formula="papa"):
+    if profit_formula not in ("papa", "zuny"):
+        raise ValueError("profit_formula must be papa or zuny")
     invoices = unique_financial_records(invoices)
     payments = unique_financial_records(payments)
     linked_payments = unique_financial_records(linked_payments)
@@ -23384,7 +23394,7 @@ def build_financial_report(start, end, mode, *, invoices, payments, linked_payme
     # participate in the official OWNER PROFIT deduction.
     total_expenses = r2(expense_total + salary_total + grv_total)
     reported_sales = None if sales_history_unverifiable_count else revenue
-    final_profit = owner_actual_profit(
+    papa_profit = owner_actual_profit(
         outstanding=pending_total,
         payments_received=payment_total,
         stock_value=stock_value_zone2 if stock_value_available else None,
@@ -23393,7 +23403,23 @@ def build_financial_report(start, end, mode, *, invoices, payments, linked_payme
         grv=grv_total,
         salaries=salary_total,
     )
+    zuny_profit = owner_actual_profit(
+        outstanding=pending_total,
+        payments_received=payment_total,
+        stock_value=Decimal("0"),
+        sales=reported_sales,
+        expenses=expense_total,
+        grv=grv_total,
+        salaries=salary_total,
+    )
+    final_profit = zuny_profit if profit_formula == "zuny" else papa_profit
     profit_margin = owner_profit_margin(final_profit, reported_sales)
+    formula_label = "Formula Zuny" if profit_formula == "zuny" else "Formula Papa"
+    formula_text = (
+        "OWNER PROFIT = OUTSTANDING BALANCES + PAYMENTS RECEIVED - SALES - EXPENSES - GRV - SALARIES"
+        if profit_formula == "zuny"
+        else "OWNER PROFIT = OUTSTANDING BALANCES + PAYMENTS RECEIVED + STOCK VALUE - SALES - EXPENSES - GRV - SALARIES"
+    )
     if final_profit is None:
         unavailable_reasons = []
         if sales_history_unverifiable_count:
@@ -23402,16 +23428,13 @@ def build_financial_report(start, end, mode, *, invoices, payments, linked_payme
             unavailable_reasons.append("historical outstanding balance is unverifiable")
         if payment_total is None:
             unavailable_reasons.append("Payments Received history is incomplete")
-        if not stock_value_available:
+        if profit_formula == "papa" and not stock_value_available:
             unavailable_reasons.append("Zone 2 stock value is restricted or incomplete")
         if grv_manual_review_rows:
             unavailable_reasons.append("confirmed GRV totals require manual review")
-        profit_status = f"OWNER PROFIT unavailable: {', '.join(unavailable_reasons)}."
+        profit_status = f"{formula_label} OWNER PROFIT unavailable: {', '.join(unavailable_reasons)}."
     else:
-        profit_status = (
-            "OWNER PROFIT: Outstanding Balances + Payments Received + Stock Value "
-            "- Sales - Expenses - GRV - Salaries."
-        )
+        profit_status = f"{formula_label} OWNER PROFIT: {formula_text.removeprefix('OWNER PROFIT = ')}."
 
     daily = {}
     for offset in range((end - start).days + 1):
@@ -23493,12 +23516,18 @@ def build_financial_report(start, end, mode, *, invoices, payments, linked_payme
             "owner_profit": final_profit,
             "final_profit": final_profit,
             "profit_status": profit_status,
-            "profit_formula": "OWNER PROFIT = OUTSTANDING BALANCES + PAYMENTS RECEIVED + STOCK VALUE - SALES - EXPENSES - GRV - SALARIES",
+            "profit_formula_key": profit_formula,
+            "profit_formula_label": formula_label,
+            "profit_formula": formula_text,
+            "owner_profit_papa": papa_profit,
+            "owner_profit_zuny": zuny_profit,
+            "owner_profit_margin_papa": owner_profit_margin(papa_profit, reported_sales),
+            "owner_profit_margin_zuny": owner_profit_margin(zuny_profit, reported_sales),
             "overlap_note": "Sales and outstanding balances may overlap because outstanding balances are unpaid portions of invoices already included in sales.",
             "historical_cost_unavailable_count": len(unavailable_rows),
         },
         "accounting_notes": [
-            "OWNER PROFIT = Outstanding Balances + Payments Received + Stock Value − Sales − Expenses − GRV − Salaries.",
+            f"{formula_label}: {formula_text.replace(' - ', ' − ')}.",
             "Sales include both standard and Express Website invoices; opening balances are excluded from Sales and included in outstanding BLN when still due.",
             "Outstanding Balance is reconstructed at the selected period end. If invoice/payment history is incomplete, it is marked unavailable rather than replaced with today's balance.",
             "Zone 2 stock value uses current ledger quantities and active, confirmed selling prices for the selected company. Price history is not available for a historical stock valuation.",
@@ -23528,10 +23557,13 @@ async def get_financial_report(
     company_id: Optional[str] = None,
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
+    profit_formula: str = "papa",
     user=Depends(get_current_user),
 ):
     if mode not in ("expenses_only", "full_production_cost"):
         raise HTTPException(422, "Mode must be expenses_only or full_production_cost")
+    if profit_formula not in ("papa", "zuny"):
+        raise HTTPException(422, "profit_formula must be papa or zuny")
     if period == "custom":
         try:
             start = date.fromisoformat(str(start_date or ""))
@@ -23627,6 +23659,7 @@ async def get_financial_report(
             chemical_stock_value=chemical_value["value"],
             chemical_stock_value_unvalued_count=chemical_value["unvalued_count"],
             chemical_stock_value_status=chemical_value["status"],
+            profit_formula=profit_formula,
         )
 
     try:
@@ -23660,6 +23693,7 @@ async def export_financial_report(
     company_id: Optional[str] = None,
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
+    profit_formula: str = "papa",
     user=Depends(get_current_user),
 ):
     report = await get_financial_report(
@@ -23669,6 +23703,7 @@ async def export_financial_report(
         company_id=company_id,
         start_date=start_date,
         end_date=end_date,
+        profit_formula=profit_formula,
         user=user,
     )
     selected_company_id = report["company_id"]
@@ -23917,6 +23952,7 @@ def dashboard_financial_totals(
     zone2_stock=None,
     zone2_stock_status="restricted",
     zone2_stock_unpriced_count=0,
+    profit_formula="papa",
 ):
     start_date = date.fromisoformat(str(start)[:10])
     end_date = date.fromisoformat(str(end)[:10])
@@ -23961,6 +23997,7 @@ def dashboard_financial_totals(
         zone2_stock=zone2_stock,
         zone2_stock_status=zone2_stock_status,
         zone2_stock_unpriced_count=zone2_stock_unpriced_count,
+        profit_formula=profit_formula,
     )
     return {
         "total_invoiced": None if sales_unverified_count else issued_total,
@@ -24003,7 +24040,10 @@ def profit_from_records(
     zone2_stock=None,
     zone2_stock_status="restricted",
     zone2_stock_unpriced_count=0,
+    profit_formula="papa",
 ):
+    if profit_formula not in ("papa", "zuny"):
+        raise ValueError("profit_formula must be papa or zuny")
     start_date = date.fromisoformat(str(since)[:10])
     end_date = date.fromisoformat(str(until)[:10]) if until else None
 
@@ -24136,7 +24176,7 @@ def profit_from_records(
             profit_unavailable_reasons.append(f"Historical Outstanding: {detail}")
         else:
             profit_excluded_reasons.append(f"Outstanding Balances: {detail}")
-    if zone2_stock_status != "available":
+    if profit_formula == "papa" and zone2_stock_status != "available":
         detail = (
             f"{zone2_stock_unpriced_count} Zone 2 stock item(s) without an active confirmed selling price were omitted"
             if zone2_stock_unpriced_count
@@ -24181,7 +24221,7 @@ def profit_from_records(
     restricted_inputs = []
     if outstanding_status == "restricted":
         restricted_inputs.append("Outstanding Balances")
-    if zone2_stock_status == "restricted":
+    if profit_formula == "papa" and zone2_stock_status == "restricted":
         restricted_inputs.append("Zone 2 Stock Value")
     if restricted_inputs:
         actual_profit = None
@@ -24195,7 +24235,9 @@ def profit_from_records(
         actual_profit = owner_actual_profit(
             outstanding=outstanding if outstanding is not None else Decimal("0"),
             payments_received=revenue_known_total,
-            stock_value=zone2_stock if zone2_stock is not None else Decimal("0"),
+            stock_value=(
+                zone2_stock if zone2_stock is not None else Decimal("0")
+            ) if profit_formula == "papa" else Decimal("0"),
             sales=sales_component,
             expenses=expense_total,
             grv=grv_total,
@@ -24260,13 +24302,24 @@ def profit_from_records(
             else "unavailable"
         ),
         "owner_profit_margin": profit_margin,
+        "profit_formula_key": profit_formula,
+        "profit_formula_label": "Formula Zuny" if profit_formula == "zuny" else "Formula Papa",
         "label": (
-            "OWNER PROFIT — Outstanding Balances + Payments Received + Stock Value "
-            "- Sales - Expenses - GRV - Salaries"
+            (
+                "OWNER PROFIT — Outstanding Balances + Payments Received "
+                "- Sales - Expenses - GRV - Salaries"
+                if profit_formula == "zuny"
+                else "OWNER PROFIT — Outstanding Balances + Payments Received + Stock Value "
+                "- Sales - Expenses - GRV - Salaries"
+            )
             if actual_profit is not None
             else "OWNER PROFIT unavailable because one or more required inputs are restricted"
         ),
-        "basis": "invoice dates, month-end outstanding balance, current Zone 2 stock at selling price, expense dates, buying dates, salary period & GRV receipt dates",
+        "basis": (
+            "invoice dates, month-end outstanding balance, expense dates, buying dates, salary period & GRV receipt dates"
+            if profit_formula == "zuny"
+            else "invoice dates, month-end outstanding balance, current Zone 2 stock at selling price, expense dates, buying dates, salary period & GRV receipt dates"
+        ),
     }
 
 async def dashboard_vehicle_licence_alerts(today):
@@ -24467,7 +24520,7 @@ async def dashboard_invoice_outstanding_by_id(invoices):
         )
     return balances
 
-async def dashboard_financial_periods(periods, user=None):
+async def dashboard_financial_periods(periods, user=None, profit_formula="papa"):
     unique_periods = sorted({tuple(period) for period in periods})
     starts = [date.fromisoformat(bounds[0]) for bounds in unique_periods]
     ends = [date.fromisoformat(bounds[1]) for bounds in unique_periods]
@@ -24546,6 +24599,7 @@ async def dashboard_financial_periods(periods, user=None):
                 zone2_stock_unpriced_count=contexts[
                     date.fromisoformat(period[1])
                 ]["stock_value"].get("unpriced_count", 0),
+                profit_formula=profit_formula,
             )
             if user is not None else dashboard_financial_totals(
                 period[0],
@@ -24562,6 +24616,7 @@ async def dashboard_financial_periods(periods, user=None):
                 salary_resolved_piecework_count=salaries_by_period[period].get(
                     "resolved_piecework_reference_count", 0,
                 ),
+                profit_formula=profit_formula,
             )
         )
         for period in unique_periods
@@ -24575,7 +24630,7 @@ async def dashboard_completed_orders_in_period(start, end):
     )
     return len({record["id"] for record in records if record.get("id")})
 
-async def dashboard_financial_period(start, end, user=None):
+async def dashboard_financial_period(start, end, user=None, profit_formula="papa"):
     bounds = date.fromisoformat(str(start)[:10]), date.fromisoformat(str(end)[:10])
     invoices, payments, expenses, vehicle_records, buyings, grvs, salaries = await asyncio.gather(
         financial_period_records(
@@ -24638,6 +24693,7 @@ async def dashboard_financial_period(start, end, user=None):
         zone2_stock_unpriced_count=(
             context["stock_value"].get("unpriced_count", 0) if context else 0
         ),
+        profit_formula=profit_formula,
     )
 
 async def load_profit_records():

@@ -4,6 +4,7 @@ import {
   conventionalOperatingProfit,
   ownerDefinedMargin,
   ownerDefinedProfit,
+  ownerDefinedProfitWithoutStock,
   percentChange,
   periodReportParams,
   recentMonthKeys,
@@ -11,6 +12,11 @@ import {
 
 test("OWNER PROFIT adds outstanding, payments and stock before subtracting sales, expenses, GRV and salaries", () => {
   assert.equal(ownerDefinedProfit(412750.25, 125000, 742500, 2573513.78, 900000, 200000, 145320.5), -2538584.03);
+});
+
+test("Formula Zuny does not require or include stock value", () => {
+  assert.equal(ownerDefinedProfitWithoutStock(412750.25, 125000, 2573513.78, 900000, 200000, 145320.5), -3281084.03);
+  assert.equal(ownerDefinedProfitWithoutStock(100, null, 20, 10, 5, 2), null);
 });
 
 test("owner-defined profit and margin remain unavailable for incomplete or zero-sales data", () => {

@@ -937,6 +937,43 @@ def test_owner_profit_uses_requested_formula_and_keeps_chemical_value_separate()
     assert report["summary"]["profit_margin"] == 225.0
 
 
+def test_zuny_owner_profit_excludes_stock_value_and_does_not_require_stock_valuation():
+    report = server.build_financial_report(
+        date(2026, 10, 1), date(2026, 10, 31), "expenses_only",
+        invoices=[{
+            "id": "invoice-1", "number": "100", "date": "2026-10-15",
+            "status": "issued", "total": 200, "amount_paid": 100,
+        }],
+        payments=[{
+            "id": "paid-invoice-1", "invoice_id": "invoice-1",
+            "date": "2026-10-20", "amount": 100,
+        }],
+        linked_payments=[{
+            "id": "paid-invoice-1", "invoice_id": "invoice-1",
+            "date": "2026-10-20", "amount": 100,
+        }],
+        expenses=[{"id": "expense-1", "date": "2026-10-15", "amount": 10}],
+        vehicle_records=[],
+        buyings=[],
+        grvs=[{
+            "id": "grv-1", "received_date": "2026-10-15",
+            "status": "completed", "total_including_vat": 30,
+        }],
+        invoice_movements=[], salary_rows=[{"gross_salary": 10}],
+        stock_value_zone2=None,
+        stock_value_zone2_status="restricted",
+        profit_formula="zuny",
+    )
+
+    summary = report["summary"]
+    assert summary["owner_profit"] == -50
+    assert summary["owner_profit_papa"] is None
+    assert summary["profit_formula_key"] == "zuny"
+    assert summary["profit_formula_label"] == "Formula Zuny"
+    assert "STOCK VALUE" not in summary["profit_formula"]
+    assert summary["profit_status"].startswith("Formula Zuny OWNER PROFIT:")
+
+
 def test_owner_actual_profit_and_margin_follow_exact_formula():
     actual_profit = server.owner_actual_profit(
         outstanding=120000,
