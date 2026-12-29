@@ -1550,7 +1550,7 @@ export default function InvoiceList({ express = false }) {
           )}
           {stockPreview?.has_shortage && (
             <p className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700" role="alert">
-              Stock is insufficient. Missing pieces will be recorded as PCS OUT after explicit confirmation.
+              Stock is insufficient. The shortage will be recorded after explicit confirmation.
             </p>
           )}
           {stockPreview && (

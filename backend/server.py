@@ -116,6 +116,29 @@ def local_recovery_mode_enabled():
     )
 
 
+# Each startup task has its own switch. A task runs only when recovery mode is
+# off AND its switch is set to "true". A missing or misspelled switch keeps the
+# task off.
+STARTUP_TASK_SWITCHES = {
+    "scheduled_backups": "ERP_ENABLE_SCHEDULED_BACKUPS",
+    "reminders": "ERP_ENABLE_REMINDERS",
+    "startup_setup": "ERP_ENABLE_STARTUP_SETUP",
+    "legacy_migration": "ERP_ENABLE_LEGACY_MIGRATION",
+    "delivery_note_cleanup": "ERP_ENABLE_DELIVERY_NOTE_CLEANUP",
+}
+
+
+def startup_task_enabled(task):
+    if local_recovery_mode_enabled():
+        return False
+    switch = STARTUP_TASK_SWITCHES[task]
+    return os.environ.get(switch, "").strip().casefold() == "true"
+
+
+def startup_task_states():
+    return {task: startup_task_enabled(task) for task in STARTUP_TASK_SWITCHES}
+
+
 @app.exception_handler(RequestValidationError)
 async def validation_error_handler(request: Request, exc: RequestValidationError):
     errors = [{"type": e.get("type"), "loc": list(e.get("loc", [])), "msg": e.get("msg")} for e in exc.errors()]
@@ -125,7 +148,11 @@ api = APIRouter(prefix="/api")
 
 @api.get("/health")
 async def api_health():
-    return {"status": "ok", "local_recovery_mode": local_recovery_mode_enabled()}
+    return {
+        "status": "ok",
+        "local_recovery_mode": local_recovery_mode_enabled(),
+        "startup_tasks": startup_task_states(),
+    }
 
 
 backup_scheduler_task = None
@@ -603,6 +630,7 @@ def enforce_superiqfoam_read_only(request, user):
             "/api/auth/logout",
             "/api/auth/device",
             "/api/intercompany/invoices/send",
+            "/api/stock/yassine-uncle/update",
         }
         and not request.url.path.startswith(GOOGLE_SHEETS_API_PREFIX)
         and not request.url.path.startswith("/api/notifications/")
@@ -955,6 +983,11 @@ async def require_supervisor_for_company_write(request, user):
     if (
         request.method.upper() == "POST"
         and request.url.path == "/api/intercompany/invoices/send"
+    ):
+        return
+    if (
+        request.method.upper() == "POST"
+        and request.url.path == "/api/stock/yassine-uncle/update"
     ):
         return
     if request.method in ("GET", "HEAD", "OPTIONS") or user.get("role") == "owner" \
@@ -1311,6 +1344,7 @@ def public_user(u):
             "can_skip_supervisor_approval": can_skip_supervisor_approval(u),
             "can_edit_invoices_without_supervisor": can_edit_invoice_without_supervisor(u),
             "is_primary_owner": canonical_email(u.get("email")) == canonical_email(os.environ["ADMIN_EMAIL"]),
+            "yassine_uncle_checked_stock_authorized": bool(u.get("yassine_uncle_checked_stock_authorized", False)),
             "is_worker": is_worker,
             "is_worker_account": is_worker_account,
             "is_stock_only_worker": is_worker and u.get("worker_stock_only", False),
@@ -8341,6 +8375,28 @@ class StockIn(BaseModel):
         return value
 
 
+class YassineUncleStockLineIn(BaseModel):
+    product: str = Field(min_length=1, max_length=120)
+    size: str = Field(min_length=1, max_length=120)
+    verified_quantity: float = Field(ge=0)
+
+    @field_validator("verified_quantity")
+    @classmethod
+    def yassine_stock_quantity_must_be_finite(cls, value):
+        if not math.isfinite(value):
+            raise ValueError("Verified quantity must be finite")
+        return r2(value)
+
+
+class YassineUncleStockUpdateIn(BaseModel):
+    idempotency_key: str = Field(min_length=8, max_length=128)
+    items: List[YassineUncleStockLineIn] = Field(min_length=1, max_length=500)
+
+
+class YassineUncleAccessIn(BaseModel):
+    authorized: bool
+
+
 RIGHT_STOCK_UPDATE_ITEMS = [
     ("Simple", "760x50", 150),
     ("Simple", "760x75", 305),
@@ -8415,6 +8471,30 @@ RIGHT_STOCK_PRODUCT_ALIASES = {
     "white drum": {"white drum"},
     "candy": {"candy"},
 }
+
+DAILY_STOCK_ENTRY_ITEMS = [
+    ("Simple", "760x50"), ("Simple", "760x75"), ("Simple", "760x100"),
+    ("Simple", "760x120"), ("Simple", "760x150"), ("Simple", "910x50"),
+    ("Simple", "910x75"), ("Simple", "910x100"), ("Simple", "910x120"),
+    ("Simple", "910x150"), ("Simple", "1070x50"), ("Simple", "1070x75"),
+    ("Simple", "1070x100"), ("Simple", "1070x120"), ("Simple", "1070x150"),
+    ("Simple", "1370x50"), ("Simple", "1370x75"), ("Simple", "1370x100"),
+    ("Simple", "1370x120"), ("Simple", "1370x150"), ("Ribbon Pink", "760x100"),
+    ("Ribbon Pink", "760x120"), ("Ribbon Pink", "760x150"), ("Ribbon Pink", "910x100"),
+    ("Ribbon Pink", "910x120"), ("Ribbon Pink", "910x125"), ("Ribbon Pink", "910x150"),
+    ("Ribbon Pink", "1070x100"), ("Ribbon Pink", "1070x120"), ("Ribbon Pink", "1070x125"),
+    ("Ribbon Pink", "1070x150"), ("Ribbon Pink", "1370x100"), ("Ribbon Pink", "1370x120"),
+    ("Ribbon Pink", "1370x150"), ("Strong Boy", "760x100"), ("Strong Boy", "760x125"),
+    ("Strong Boy", "760x150"), ("Strong Boy", "910x100"), ("Strong Boy", "910x125"),
+    ("Strong Boy", "910x150"), ("Strong Boy", "1070x100"), ("Strong Boy", "1070x125"),
+    ("Strong Boy", "1370x125"), ("Uncovered", "910x100"), ("Uncovered", "1070x100"),
+    ("Uncovered", "1370x100"), ("Candy", "760x100"), ("Candy", "910x100"),
+    ("Candy", "910x120"), ("Candy", "910x125"), ("Candy", "1070x100"),
+    ("Candy", "1070x120"), ("Candy", "1370x100"), ("Candy", "1370x120"),
+    ("Ribbon Black", "760x100"), ("Ribbon Black", "760x120"), ("Ribbon Black", "760x150"),
+    ("Ribbon Black", "910x100"), ("Ribbon Black", "910x120"), ("Ribbon Black", "910x150"),
+    ("Ribbon Black", "1070x100"), ("Ribbon Black", "1070x120"), ("Ribbon Black", "1070x150"),
+]
 
 def valid_ean13(value):
     if not isinstance(value, str) or not re.fullmatch(r"[0-9]{13}", value):
@@ -9495,6 +9575,352 @@ async def get_stock(user=Depends(get_current_user)):
     return [stock_for_user(item, user) for item in items]
 
 
+def require_yassine_uncle_stock_access(user):
+    if user.get("is_worker"):
+        raise HTTPException(403, "Workers cannot use Yassine Uncle checked stock updates")
+    company_id = user.get("_active_company_id") or user.get("company_id")
+    if company_id != DEFAULT_COMPANY_ID:
+        raise HTTPException(403, "Yassine Uncle checked stock updates are only available in SuperIQFoam")
+    if is_global_owner_account(user):
+        return
+    if user.get("_active_role") not in ("admin",) or not user.get("yassine_uncle_checked_stock_authorized", False):
+        raise HTTPException(403, "Yassine Uncle checked stock updates are not authorized for this account")
+
+
+@api.get("/stock/yassine-uncle/access")
+async def get_yassine_uncle_stock_access(user=Depends(get_current_user)):
+    require_global_owner(user)
+    company_id = user.get("_active_company_id") or user.get("company_id")
+    if company_id != DEFAULT_COMPANY_ID:
+        raise HTTPException(403, "Yassine Uncle access is only available in SuperIQFoam")
+    cursor = base_db.users.find({
+        "is_worker": {"$ne": True},
+        "active": {"$ne": False},
+        f"company_roles.{DEFAULT_COMPANY_ID}": "admin",
+    }, {"_id": 0, "id": 1, "name": 1, "username": 1, "email": 1,
+        "yassine_uncle_checked_stock_authorized": 1})
+    admins = await cursor.to_list(500)
+    return {
+        "admins": [
+            {
+                "id": admin["id"],
+                "name": admin.get("name") or admin.get("username") or admin.get("email") or "Administrator",
+                "authorized": bool(admin.get("yassine_uncle_checked_stock_authorized", False)),
+            }
+            for admin in admins
+        ]
+    }
+
+
+@api.put("/stock/yassine-uncle/access/{admin_id}")
+async def set_yassine_uncle_stock_access(
+    admin_id: str,
+    body: YassineUncleAccessIn,
+    user=Depends(get_current_user),
+):
+    require_global_owner(user)
+    company_id = user.get("_active_company_id") or user.get("company_id")
+    if company_id != DEFAULT_COMPANY_ID:
+        raise HTTPException(403, "Yassine Uncle access is only available in SuperIQFoam")
+    admin = await base_db.users.find_one({
+        "id": admin_id,
+        "is_worker": {"$ne": True},
+        f"company_roles.{DEFAULT_COMPANY_ID}": "admin",
+        "active": {"$ne": False},
+    }, {"_id": 0, "id": 1})
+    if not admin:
+        raise HTTPException(404, "SuperIQFoam administrator not found")
+    await base_db.users.update_one(
+        {"id": admin_id},
+        {"$set": {"yassine_uncle_checked_stock_authorized": body.authorized}},
+    )
+    await log_audit(
+        "yassine_uncle_checked_stock_access",
+        admin_id,
+        "authorized" if body.authorized else "revoked",
+        user,
+        after={"company_id": DEFAULT_COMPANY_ID, "authorized": body.authorized},
+    )
+    return {"id": admin_id, "authorized": body.authorized}
+
+
+def yassine_uncle_stock_identity_key(product, size):
+    return f"{right_stock_product_key(product)}|{right_stock_size_key(size)}"
+
+
+def yassine_uncle_request_fingerprint(items):
+    normalized = sorted(
+        (
+            right_stock_product_key(item.product),
+            right_stock_size_key(item.size),
+            str(r2(item.verified_quantity)),
+        )
+        for item in items
+    )
+    return json.dumps(normalized, ensure_ascii=False, separators=(",", ":"))
+
+
+@api.post("/stock/yassine-uncle/update")
+async def update_yassine_uncle_checked_stock(
+    body: YassineUncleStockUpdateIn,
+    user=Depends(get_current_user),
+):
+    require_yassine_uncle_stock_access(user)
+
+    normalized_lines = []
+    seen = set()
+    for line in body.items:
+        key = yassine_uncle_stock_identity_key(line.product, line.size)
+        if key in seen:
+            raise HTTPException(422, "The same product and size can only appear once in a checked stock update")
+        seen.add(key)
+        normalized_lines.append(line)
+
+    company_context = active_company_id.set(DEFAULT_COMPANY_ID)
+    try:
+        existing = await db.stock_checked_updates.find_one(
+            {"idempotency_key": body.idempotency_key},
+            {"_id": 0},
+        )
+        if existing:
+            if existing.get("request_fingerprint") != yassine_uncle_request_fingerprint(normalized_lines):
+                raise HTTPException(409, "This idempotency key was already used with different stock quantities")
+            return {**existing, "already_applied": True}
+
+        initial_stocks = await listall("stock", limit=None)
+        matches = {}
+        for line in normalized_lines:
+            records = [
+                stock for stock in initial_stocks
+                if same_stock_identity(stock, line.product, line.size, DEFAULT_COMPANY_ID)
+            ]
+            matches[yassine_uncle_stock_identity_key(line.product, line.size)] = records
+
+        initial_ids = sorted({
+            stock["id"]
+            for records in matches.values()
+            for stock in records
+        })
+        async with StockLock(initial_ids):
+            existing = await db.stock_checked_updates.find_one(
+                {"idempotency_key": body.idempotency_key},
+                {"_id": 0},
+            )
+            if existing:
+                if existing.get("request_fingerprint") != yassine_uncle_request_fingerprint(normalized_lines):
+                    raise HTTPException(409, "This idempotency key was already used with different stock quantities")
+                return {**existing, "already_applied": True}
+
+            stocks = await listall("stock", limit=None)
+            movements_by_stock = await stock_movements_for_stock_ids(initial_ids)
+            report_items = []
+            for line in normalized_lines:
+                key = yassine_uncle_stock_identity_key(line.product, line.size)
+                records = [
+                    stock for stock in stocks
+                    if same_stock_identity(stock, line.product, line.size, DEFAULT_COMPANY_ID)
+                ]
+                if not records:
+                    created = await insert("stock", {
+                        "product": line.product,
+                        "size": line.size,
+                        "opening": 0,
+                        "threshold": 0,
+                    })
+                    records = [created]
+                    stocks.append(created)
+                    movements_by_stock[created["id"]] = []
+                elif matches[key] and sorted(stock["id"] for stock in records) != sorted(
+                    stock["id"] for stock in matches[key]
+                ):
+                    raise HTTPException(409, "Stock products changed while preparing the checked update")
+
+                primary = max(
+                    records,
+                    key=lambda item: (str(item.get("created_at") or ""), str(item.get("id") or "")),
+                )
+                previous_quantity = r2(sum(
+                    float(apply_stock_movements(
+                        dict(stock),
+                        movements_by_stock.get(stock["id"], []),
+                    )["current"])
+                    for stock in records
+                ))
+
+                targets = [(primary, r2(line.verified_quantity))]
+                targets.extend((stock, r2(0)) for stock in records if stock is not primary)
+                movement_ids = []
+                for stock, target_quantity in targets:
+                    current_quantity = float(apply_stock_movements(
+                        dict(stock),
+                        movements_by_stock.get(stock["id"], []),
+                    )["current"])
+                    delta = r2(target_quantity - current_quantity)
+                    if not delta:
+                        continue
+                    movement = await post_movement(
+                        stock,
+                        "adjustment_in" if delta > 0 else "adjustment_out",
+                        abs(delta),
+                        user,
+                        reason="Yassine Uncle checked stock update",
+                        reference=body.idempotency_key,
+                        notes=f"Physical stock count set to {target_quantity} for {stock['product']} {stock['size']}.",
+                        dedupe_key=f"yassine-uncle:{body.idempotency_key}:{stock['id']}",
+                        allow_negative=True,
+                        extra={"checked_update_idempotency_key": body.idempotency_key},
+                    )
+                    await log_audit(
+                        "stock_movement",
+                        movement["id"],
+                        "posted",
+                        user,
+                        after=movement,
+                        reason="Yassine Uncle checked stock update",
+                    )
+                    movements_by_stock.setdefault(stock["id"], []).append(movement)
+                    movement_ids.append(movement["id"])
+
+                report_items.append({
+                    "product": primary.get("product") or line.product,
+                    "size": primary.get("size") or line.size,
+                    "previous_quantity": previous_quantity,
+                    "verified_quantity": r2(line.verified_quantity),
+                    "movement_ids": movement_ids,
+                })
+
+            resulting_stocks = await listall("stock", sort=("product", 1), limit=None)
+            resulting_movements = await stock_movements_for_stock_ids([
+                stock["id"] for stock in resulting_stocks
+            ])
+            resulting_snapshot = {}
+            for stock in resulting_stocks:
+                quantity = r2(float(apply_stock_movements(
+                    dict(stock),
+                    resulting_movements.get(stock["id"], []),
+                )["current"]))
+                key = yassine_uncle_stock_identity_key(stock["product"], stock["size"])
+                resulting_snapshot[key] = r2(resulting_snapshot.get(key, 0) + quantity)
+            resulting_stock = [
+                {
+                    "product": stock["product"],
+                    "size": stock["size"],
+                    "quantity": resulting_snapshot[yassine_uncle_stock_identity_key(stock["product"], stock["size"])],
+                }
+                for stock in resulting_stocks
+            ]
+            resulting_stock = list({
+                (item["product"].casefold(), right_stock_size_key(item["size"])): item
+                for item in resulting_stock
+            }.values())
+
+            report_id = new_id()
+            checked_at = now_iso()
+            report = {
+                "id": report_id,
+                "company_id": DEFAULT_COMPANY_ID,
+                "company_name": "SUPERIQFOAM",
+                "checked_at": checked_at,
+                "checked_date": checked_at[:10],
+                "verifier_name": "Yassine Uncle",
+                "submitted_by_user_id": user.get("id", ""),
+                "submitted_by_name": worker_display_name(user),
+                "submitted_by_email": user.get("email", ""),
+                "items": report_items,
+                "resulting_stock": resulting_stock,
+                "idempotency_key": body.idempotency_key,
+                "request_fingerprint": yassine_uncle_request_fingerprint(normalized_lines),
+            }
+            await insert("stock_checked_updates", report)
+            await log_audit(
+                "stock_checked_update",
+                report_id,
+                "confirmed",
+                user,
+                after=report,
+                reason="Yassine Uncle checked stock update",
+            )
+            return {**report, "already_applied": False}
+    finally:
+        active_company_id.reset(company_context)
+
+
+@api.get("/stock/yassine-uncle/history")
+async def get_yassine_uncle_checked_stock_history(
+    checked_date: Optional[str] = None,
+    user=Depends(get_current_user),
+):
+    require_yassine_uncle_stock_access(user)
+    query = {}
+    if checked_date:
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", checked_date):
+            raise HTTPException(422, "Use a valid YYYY-MM-DD checked date")
+        query["checked_date"] = checked_date
+    reports = await listall(
+        "stock_checked_updates",
+        query,
+        sort=("checked_at", -1),
+        limit=500,
+    )
+    return {"reports": reports}
+
+
+@api.get("/stock/yassine-uncle/history/{report_id}")
+async def get_yassine_uncle_checked_stock_report(
+    report_id: str,
+    user=Depends(get_current_user),
+):
+    require_yassine_uncle_stock_access(user)
+    report = await db.stock_checked_updates.find_one({"id": report_id}, {"_id": 0})
+    if not report:
+        raise HTTPException(404, "Stock update report not found")
+    return report
+
+
+@api.delete("/stock/yassine-uncle/history/{report_id}")
+async def delete_yassine_uncle_checked_stock_report(
+    report_id: str,
+    user=Depends(get_current_user),
+):
+    require_yassine_uncle_stock_access(user)
+
+    company_context = active_company_id.set(DEFAULT_COMPANY_ID)
+    try:
+        report = await db.stock_checked_updates.find_one({"id": report_id}, {"_id": 0})
+        if not report:
+            raise HTTPException(404, "Stock update report not found")
+
+        movement_ids = sorted({
+            movement_id
+            for item in (report.get("items") or [])
+            for movement_id in (item.get("movement_ids") or [])
+            if movement_id
+        })
+        if movement_ids:
+            await db.stock_movements.delete_many({"id": {"$in": movement_ids}})
+            await db.audit_log.delete_many({
+                "entity": "stock_movement",
+                "entity_id": {"$in": movement_ids},
+            })
+
+        result = await db.stock_checked_updates.delete_one({"id": report_id})
+        if not result.deleted_count:
+            raise HTTPException(404, "Stock update report not found")
+
+        await log_audit(
+            "stock_checked_update",
+            report_id,
+            "permanently_deleted",
+            user,
+            before=report,
+            after={"deleted": True, "movement_ids_removed": movement_ids},
+            reason="Yassine Uncle checked stock history deleted",
+        )
+        return {"ok": True, "deleted": True, "movement_ids_removed": movement_ids}
+    finally:
+        active_company_id.reset(company_context)
+
+
 def right_stock_product_key(product):
     return re.sub(r"[^a-z0-9]", "", str(product or "").casefold())
 
@@ -9589,7 +10015,7 @@ def production_quantity_components(line):
 class DailyStockCountLine(BaseModel):
     product: str = Field(min_length=1, max_length=120)
     size: str = Field(min_length=1, max_length=80)
-    made_today: int = Field(default=0, ge=0)
+    made_today: Optional[int] = Field(default=None, ge=0)
     quantity: Optional[float] = Field(default=None, ge=0)
 
     @field_validator("made_today", "quantity")
@@ -9627,12 +10053,6 @@ class PcsOutEditIn(BaseModel):
 class PcsOutIn(BaseModel):
     production_date: str = Field(default_factory=today_str, pattern=r"^\d{4}-\d{2}-\d{2}$")
     quantity: int = Field(gt=0)
-    product: Optional[str] = None
-    size: Optional[str] = None
-    category: Optional[str] = None
-    stock_id: Optional[str] = None
-    record_id: Optional[str] = None
-    automatic: bool = False
 
     @field_validator("production_date")
     @classmethod
@@ -9664,10 +10084,12 @@ class DailyStockReconciliationIn(BaseModel):
 
 def daily_stock_count_specs(stock_items):
     specs = {}
-    for product, size, _quantity in RIGHT_STOCK_UPDATE_ITEMS:
+    for product, size in DAILY_STOCK_ENTRY_ITEMS:
         canonical_product = right_stock_canonical_product(product)
         key = daily_stock_identity_key(canonical_product, size)
         specs.setdefault(key, {"product": canonical_product, "size": size, "records": []})
+    white_drum_key = daily_stock_identity_key("White Drum", "1000L")
+    specs[white_drum_key] = {"product": "White Drum", "size": "1000L", "records": []}
     for stock in stock_items:
         product = right_stock_canonical_product(stock.get("product"))
         size = str(stock.get("size") or "").strip()
@@ -9706,28 +10128,24 @@ def daily_stock_movement_summary(movements):
 def pcs_out_daily_totals(records):
     legacy_totals = {}
     daily_aggregates = {}
-    automatic_totals = {}
     for record in records:
         report_date = record.get("production_date") or record.get("date")
         if not report_date:
             continue
         quantity = int(record.get("quantity") or 0)
+        if record.get("record_type") == "automatic_stock_shortage" or record.get("automatic"):
+            continue
         if record.get("record_type") == "daily_aggregate":
             daily_aggregates[report_date] = quantity
-        elif record.get("record_type") == "automatic_stock_shortage" or record.get("automatic"):
-            automatic_totals[report_date] = automatic_totals.get(report_date, 0) + quantity
         else:
             legacy_totals[report_date] = legacy_totals.get(report_date, 0) + quantity
     result = {}
-    for report_date in legacy_totals.keys() | daily_aggregates.keys() | automatic_totals.keys():
+    for report_date in legacy_totals.keys() | daily_aggregates.keys():
         manual = daily_aggregates.get(report_date)
         if manual is not None:
-            result[report_date] = manual + automatic_totals.get(report_date, 0)
+            result[report_date] = manual
         else:
-            result[report_date] = (
-                automatic_totals.get(report_date, 0)
-                or legacy_totals.get(report_date, 0)
-            )
+            result[report_date] = legacy_totals.get(report_date, 0)
     return result
 
 
@@ -9857,8 +10275,6 @@ async def get_daily_stock_reconciliation(user, report_date=None):
     try:
         selected_date = report_date or today_str()
         _validate_grv_date(selected_date)
-        if selected_date != today_str():
-            raise HTTPException(400, "Daily stock reconciliation is available for today only")
         return await daily_stock_reconciliation_data(selected_date)
     finally:
         active_company_id.reset(company_context)
@@ -10157,7 +10573,6 @@ async def confirm_outgoing_deduction(body: StockOutgoingDeductionIn, user=Depend
         active_company_id.reset(company_context)
 
 
-@api.get("/stock/pcs-out")
 async def get_pcs_out(user, production_date=None):
     company_id = user.get("_active_company_id") or user.get("company_id")
     if company_id not in {profile["id"] for profile in COMPANY_PROFILES}:
@@ -10177,12 +10592,6 @@ async def get_pcs_out(user, production_date=None):
             "production_date": selected_date,
             "quantity": pcs_out_daily_totals(records).get(selected_date, 0),
         }
-        automatic_records = [
-            record for record in records
-            if record.get("record_type") == "automatic_stock_shortage" or record.get("automatic")
-        ]
-        if automatic_records:
-            result["records"] = sorted(automatic_records, key=lambda record: record.get("id", ""))
         return result
     finally:
         active_company_id.reset(company_context)
@@ -10411,8 +10820,8 @@ async def update_daily_stock_reconciliation(
         raise HTTPException(403, "Daily stock reconciliation is only available in SuperIQFoam")
     require_global_owner(user)
     _validate_grv_date(body.report_date)
-    if body.report_date != today_str():
-        raise HTTPException(400, "Daily stock reconciliation is available for today only")
+    if body.report_date > today_str():
+        raise HTTPException(400, "A production date cannot be in the future")
 
     company_context = active_company_id.set(DEFAULT_COMPANY_ID)
     try:
@@ -10458,41 +10867,29 @@ async def update_daily_stock_reconciliation(
                 daily_stock_identity_key(line.get("product"), line.get("size")): line
                 for line in (before_record or {}).get("counts", [])
             }
-            daily_entry_conflicts = [
-                {
-                    "product": line.product,
-                    "size": line.size,
-                    "quantity": line.made_today,
-                }
-                for line in body.counts
-                if line.made_today > 0
-                and production_quantity_components(previous_counts.get(
-                    daily_stock_identity_key(line.product, line.size), {},
-                ))[1] > 0
-            ]
-            if daily_entry_conflicts:
-                raise HTTPException(409, {
-                    "message": "These products already have a Stock Entry for this production date. "
-                               "Do not enter the same production in Compile Stock.",
-                    "conflicts": daily_entry_conflicts,
-                })
             changed_count = 0
             duplicate_records_zeroed = 0
             created_count = 0
             saved_counts = []
             for spec in specs:
                 key = daily_stock_identity_key(spec["product"], spec["size"])
+                submitted_quantity = submitted[key].quantity
+                previous_quantity = previous_counts.get(key, {}).get("quantity")
                 target_quantity = (
-                    r2(submitted[key].quantity)
-                    if submitted[key].quantity is not None else None
+                    r2(submitted_quantity)
+                    if submitted_quantity is not None
+                    else r2(previous_quantity) if previous_quantity is not None else None
                 )
-                target_compile_quantity = r2(submitted[key].made_today)
                 _previous_compile_quantity, daily_entry_quantity, previous_total_quantity = (
                     production_quantity_components(previous_counts.get(key, {}))
                 )
-                target_total_quantity = (
-                    target_compile_quantity or daily_entry_quantity
+                target_daily_entry_quantity = (
+                    daily_entry_quantity
+                    if submitted[key].made_today is None
+                    else r2(submitted[key].made_today)
                 )
+                target_compile_quantity = r2(_previous_compile_quantity)
+                target_total_quantity = r2(target_compile_quantity + target_daily_entry_quantity)
                 records = spec["records"]
                 before_quantity = sum(
                     float(apply_stock_movements(
@@ -10547,7 +10944,7 @@ async def update_daily_stock_reconciliation(
                     changed_count += 1
 
                 physical_adjustment = 0.0
-                if target_quantity is not None:
+                if submitted_quantity is not None and target_quantity is not None:
                     stock_targets = (
                         [(primary, target_quantity)]
                         + [(stock, 0) for stock in records if stock is not primary]
@@ -10592,7 +10989,7 @@ async def update_daily_stock_reconciliation(
                     "size": spec["size"],
                     "made_today": target_total_quantity,
                     "compile_made_today": target_compile_quantity,
-                    "daily_entry_quantity": daily_entry_quantity,
+                    "daily_entry_quantity": target_daily_entry_quantity,
                     "quantity": target_quantity,
                     "book_quantity_before": r2(before_quantity),
                     "adjustment": physical_adjustment,
@@ -10600,6 +10997,7 @@ async def update_daily_stock_reconciliation(
                 })
 
             record_data = {
+                "company_id": company_id,
                 "report_date": body.report_date,
                 "counts": saved_counts,
                 "adjusted_items": changed_count,
@@ -24908,10 +25306,69 @@ class AssistantOrderSubmitIn(BaseModel):
 
 
 ASSISTANT_CHAT_SYSTEM_MESSAGE = (
-    "You are a helpful conversational assistant. Always reply in English, regardless of the language used by the user. "
-    "Be clear, direct, and honest about uncertainty. You do not have access to this company's ERP, "
-    "cannot look up live business data, and cannot perform actions or modify records. Do not claim otherwise."
+    "You are a helpful conversational assistant. Reply in the same language as the user. "
+    "Be clear, direct, and honest about uncertainty. You can explain the verified, read-only OWNER PROFIT "
+    "summary supplied in the system context, but do not claim access to other live ERP data or the ability "
+    "to perform actions or modify records."
 )
+
+ASSISTANT_PROFIT_QUERY_RE = re.compile(
+    r"\b(?:owner\s+profit|profit|profitto|profitti|utile|utili|guadagno|guadagni|"
+    r"margin|margine|margini|redditivita)\b",
+    re.IGNORECASE,
+)
+
+
+async def _assistant_owner_profit_context(user):
+    current_date = today_str()
+    report = await get_financial_report(
+        period="custom",
+        start_date=f"{current_date[:7]}-01",
+        end_date=current_date,
+        mode="expenses_only",
+        user=user,
+    )
+    summary = report["summary"]
+    values = {
+        "period": {"start": report["start"], "end": report["end"]},
+        "currency": "ZAR",
+        "formula": summary["profit_formula"],
+        "inputs": {
+            "outstanding_balances": summary["pending_payments"],
+            "payments_received": summary["payments_received"],
+            "zone_2_stock_value_at_current_selling_prices": summary["stock_value_zone2"],
+            "sales": summary["total_invoices"],
+            "business_and_fleet_expenses": summary["expenses"],
+            "grv": summary["grv"],
+            "calculated_salaries": summary["salaries"],
+        },
+        "owner_profit": summary["owner_profit"],
+        "profit_margin_percent": summary["owner_profit_margin"],
+        "profit_status": summary["profit_status"],
+        "input_status": {
+            "sales": summary["sales_status"],
+            "payments_received": summary["payments_received_status"],
+            "outstanding_balances": summary["historical_outstanding_status"],
+            "zone_2_stock_value": summary["stock_value_zone2_status"],
+            "unpriced_zone_2_stock_items": summary["stock_value_zone2_unpriced_count"],
+            "grvs_requiring_manual_review": summary["grv_manual_review_count"],
+        },
+        "accounting_notes": [
+            "Stock value uses current Zone 2 quantities and confirmed selling prices, not a historical valuation.",
+            "Sales include Standard and Express invoices; opening balances are excluded from sales.",
+            "Buying records are not deducted separately to avoid double-counting amounts transferred to GRVs.",
+            "COGS and chemical inventory value are not part of this OWNER PROFIT formula.",
+            "Outstanding balances can overlap with sales because they are unpaid invoice amounts; this overlap is intentional.",
+        ],
+    }
+    return (
+        "Verified OWNER PROFIT report data for the current month-to-date follows as JSON. "
+        "Use these exact values to explain the calculation, list every input with its amount, "
+        "show the formula and result, and mention the report period. If any value is null or "
+        "a status is incomplete/restricted, explain that instead of estimating it. "
+        "Do not invent values or substitute other periods.\n"
+        + json.dumps(values, ensure_ascii=False, default=str)
+    )
 
 
 @api.post("/assistant/chat")
@@ -24925,6 +25382,10 @@ async def assistant_chat(body: AssistantIn, user=Depends(get_current_user)):
     except AssistantGatewayError as error:
         raise HTTPException(503, str(error)) from error
 
+    system_message = ASSISTANT_CHAT_SYSTEM_MESSAGE
+    if ASSISTANT_PROFIT_QUERY_RE.search(text):
+        system_message += "\n\n" + await _assistant_owner_profit_context(user)
+
     session_id = body.session_id
     history = []
     if session_id:
@@ -24937,7 +25398,7 @@ async def assistant_chat(body: AssistantIn, user=Depends(get_current_user)):
         history.reverse()
 
     messages = [
-        {"role": "system", "content": ASSISTANT_CHAT_SYSTEM_MESSAGE},
+        {"role": "system", "content": system_message},
         *[
             {"role": item["role"], "content": item.get("content", "")}
             for item in history
@@ -26288,6 +26749,28 @@ async def get_daily_prod(
             "monthly_chemical_sheets", {"id": {"$regex": id_pattern}},
         )
     merged_rows = merge_monthly_sheet_production(daily_records, monthly_sheets)
+    covered_piece_dates = [
+        (
+            record.get("period_start") or record.get("date", ""),
+            record.get("period_end") or record.get("date", ""),
+        )
+        for record in merged_rows
+    ]
+    for pieces in pieces_report["rows"]:
+        report_date = pieces["date"]
+        if not pieces["stock_received"] and not pieces["pcs_out"]:
+            continue
+        if any(start <= report_date <= end for start, end in covered_piece_dates):
+            continue
+        merged_rows.append({
+            "id": f"piece-production:{report_date}",
+            "date": report_date,
+            "blocks": [],
+            "total_blocks": 0,
+            "notes": "",
+            "source": "piece_production",
+        })
+    merged_rows.sort(key=lambda row: (row.get("date") or "", row.get("id") or ""), reverse=True)
     total = len(merged_rows)
     selected_rows = merged_rows if page is None else merged_rows[(page - 1) * page_size:page * page_size]
 
@@ -26791,6 +27274,7 @@ async def seed():
 
     for coll, keys, kw in (("payments", "idempotency_key", {"unique": True, "sparse": True}),
                            ("stock_movements", "dedupe_key", {"unique": True, "sparse": True}),
+                           ("stock_checked_updates", "idempotency_key", {"unique": True, "sparse": True}),
                            ("expenses", "source_key", {"unique": True, "sparse": True}),
                            ("invoices", [("google_sheets_spreadsheet_id", 1), ("google_sheets_source_row_id", 1)], {"unique": True, "sparse": True}),
                            ("payments", [("google_sheets_spreadsheet_id", 1), ("google_sheets_source_row_id", 1)], {"unique": True, "sparse": True}),
@@ -27235,33 +27719,43 @@ async def on_startup():
             "Local recovery mode enabled; database initialization and background jobs are skipped"
         )
         return
-    startup_company = active_company_id.set(DEFAULT_COMPANY_ID)
-    try:
-        await seed()
-    finally:
-        active_company_id.reset(startup_company)
-    try:
-        await initialize_multi_company()
-    except OperationFailure as error:
-        logging.warning("Multi-company initialization incomplete (index or setup conflict): %s", error)
-    legacy_migration_task = asyncio.create_task(run_legacy_migration_in_background())
-    try:
-        await initialize_workflow_indexes()
-    except OperationFailure as error:
-        logging.warning("Workflow indexes not fully created: %s", error)
-    try:
-        await create_startup_feed_indexes()
-    except OperationFailure as error:
-        logging.warning("Notification/intercompany indexes not fully created: %s", error)
-    fleet_notification_scheduler_task = asyncio.create_task(
-        scheduled_fleet_notification_loop()
-    )
-    calendar_reminder_scheduler_task = asyncio.create_task(
-        scheduled_calendar_reminder_loop()
-    )
-    invoiced_delivery_note_cleanup_task = asyncio.create_task(
-        scheduled_invoiced_delivery_note_cleanup_loop()
-    )
+    tasks = startup_task_states()
+    logging.warning("Startup task switches: %s", tasks)
+    if tasks["startup_setup"]:
+        startup_company = active_company_id.set(DEFAULT_COMPANY_ID)
+        try:
+            await seed()
+        finally:
+            active_company_id.reset(startup_company)
+        try:
+            await initialize_multi_company()
+        except OperationFailure as error:
+            logging.warning("Multi-company initialization incomplete (index or setup conflict): %s", error)
+    if tasks["legacy_migration"]:
+        legacy_migration_task = asyncio.create_task(run_legacy_migration_in_background())
+    if tasks["startup_setup"]:
+        try:
+            await initialize_workflow_indexes()
+        except OperationFailure as error:
+            logging.warning("Workflow indexes not fully created: %s", error)
+        try:
+            await create_startup_feed_indexes()
+        except OperationFailure as error:
+            logging.warning("Notification/intercompany indexes not fully created: %s", error)
+    if tasks["reminders"]:
+        fleet_notification_scheduler_task = asyncio.create_task(
+            scheduled_fleet_notification_loop()
+        )
+        calendar_reminder_scheduler_task = asyncio.create_task(
+            scheduled_calendar_reminder_loop()
+        )
+    if tasks["delivery_note_cleanup"]:
+        invoiced_delivery_note_cleanup_task = asyncio.create_task(
+            scheduled_invoiced_delivery_note_cleanup_loop()
+        )
+    if not tasks["scheduled_backups"]:
+        logging.warning("Scheduled backups are switched off (ERP_ENABLE_SCHEDULED_BACKUPS is not true)")
+        return
     status = backup_runtime_status()
     if status["configured"] and status["tools_available"]:
         backup_scheduler_task = asyncio.create_task(scheduled_backup_loop(

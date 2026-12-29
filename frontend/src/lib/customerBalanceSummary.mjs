@@ -3,6 +3,21 @@ const toCents = (amount) => {
   return Number.isFinite(value) ? Math.round(value * 100) : 0;
 };
 
+const SUPERIQFOAM_INTERCOMPANY_CUSTOMERS = new Set([
+  "IQ FOAM MANUFACTURE",
+  "IQ PLASTICS",
+  "IQFOAM MANUFACTURING",
+  "IQFOAM WHOLESALERS",
+]);
+
+export const filterSuperIQFoamBalanceCustomers = (customers, excludeIntercompanyCustomers) => (
+  excludeIntercompanyCustomers
+    ? customers.filter((customer) => !SUPERIQFOAM_INTERCOMPANY_CUSTOMERS.has(
+      String(customer.name || "").trim().toUpperCase(),
+    ))
+    : customers
+);
+
 export const calculateInvoicePaymentBreakdownCents = (paymentAmount, outstandingAmount) => {
   const paidCents = Math.max(0, toCents(paymentAmount));
   const outstandingCents = Math.max(0, toCents(outstandingAmount));

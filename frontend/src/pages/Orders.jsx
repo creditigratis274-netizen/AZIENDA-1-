@@ -8,7 +8,6 @@ import { useRef } from "react";
 import { useAuth } from "@/context/AuthContext";
 import { DeliveryNote, orderLines } from "@/components/DeliveryNote";
 import { elementToPdf, printElement, printElements } from "@/lib/pdf";
-import BarcodeScanner from "@/components/BarcodeScanner";
 import {
   invoiceMatchesCustomer,
   invoiceOrderItems,
@@ -34,7 +33,7 @@ const P_META = {
   Low: "bg-slate-100 text-slate-500 border-slate-200", Normal: "bg-blue-50 text-blue-700 border-blue-200",
   High: "bg-orange-50 text-orange-700 border-orange-200", Urgent: "bg-red-50 text-red-700 border-red-200",
 };
-const blank = () => ({ customer_id: "", customer_name: "", customer_address: "", customer_phone: "", customer_email: "", invoice_id: "", invoice_number: "", destination: "", products: "", items: [{ qty: "", category: "", size: "" }], priority: "Normal", status: "To Send", expected_ship_date: "", vehicle_id: "", notes: "" });
+const blank = () => ({ customer_id: "", customer_name: "", customer_address: "", customer_phone: "", customer_email: "", invoice_id: "", invoice_number: "", destination: "", products: "", items: [{ qty: "", category: "Simple", size: "" }], priority: "Normal", status: "To Send", expected_ship_date: "", vehicle_id: "", notes: "" });
 const WIDTHS = ["760", "910", "1070", "1370"];
 const STANDARD_SIZES = WIDTHS.flatMap((width) => ["50", "75", "100", "120", "150"].map((height) => `${width}x${height}`));
 const RIBBON_SIZES = WIDTHS.flatMap((width) => ["100", "120", "150"].map((height) => `${width}x${height}`));
@@ -323,6 +322,7 @@ export default function Orders() {
     && (user?.is_owner || user?.is_company_owner || user?.role === "owner" || user?._active_role === "owner");
   const products = useMemo(() => {
     const byName = new Map();
+    byName.set("simple", "Simple");
     stock.forEach(({ product }) => {
       const name = String(product || "").trim();
       if (!name) return;
@@ -532,7 +532,7 @@ export default function Orders() {
         invoice_id: "",
         invoice_number: "",
         destination: c?.city || c?.address || "",
-        items: [{ qty: "", category: "", size: "" }],
+        items: [{ qty: "", category: "Simple", size: "" }],
         products: "",
       };
     });
@@ -561,7 +561,7 @@ export default function Orders() {
           invoice_id: "",
           invoice_number: "",
           destination: "",
-          items: [{ qty: "", category: "", size: "" }],
+          items: [{ qty: "", category: "Simple", size: "" }],
           products: "",
         } : {}),
       };
@@ -575,7 +575,7 @@ export default function Orders() {
         ...current,
         invoice_id: "",
         invoice_number: "",
-        items: [{ qty: "", category: "", size: "" }],
+        items: [{ qty: "", category: "Simple", size: "" }],
         products: "",
       } : current);
       return;
@@ -598,7 +598,10 @@ export default function Orders() {
       }
     }
 
-    const items = invoiceOrderItems(detail);
+    const invoiceItems = invoiceOrderItems(detail);
+    const items = invoiceItems.length
+      ? invoiceItems
+      : [{ qty: "", category: "Simple", size: "" }];
     setModal((current) => current?.invoice_id === invoice.id ? {
       ...current,
       invoice_id: detail.id || invoice.id,
@@ -631,39 +634,6 @@ export default function Orders() {
       else await api.post("/orders", payload);
       toast.success("Order saved"); setModal(null); setPage(1); load();
     } catch (e) { toast.error(apiError(e)); }
-  };
-
-  const scanOrderProduct = async (code) => {
-    try {
-      const product = await api.post("/products/scan", {
-        code,
-        scan_id: globalThis.crypto?.randomUUID?.(),
-      });
-      const category = products.find((item) => item.trim().toLowerCase() === product.product.trim().toLowerCase());
-      if (!category || !sizesForProduct(category).includes(product.dimensions)) {
-        toast.error(`${product.product} · ${product.dimensions} is not available in this order catalog`);
-        return;
-      }
-      setModal((current) => {
-        if (!current) return current;
-        const items = [...(current.items || [])];
-        const existingIndex = items.findIndex((item) =>
-          item.category === category && item.size === product.dimensions
-        );
-        if (existingIndex >= 0) {
-          items[existingIndex] = { ...items[existingIndex], qty: Number(items[existingIndex].qty || 0) + 1 };
-        } else {
-          const emptyIndex = items.findIndex((item) => !item.category && !item.size && !item.description);
-          const scannedItem = { qty: 1, category, size: product.dimensions };
-          if (emptyIndex >= 0) items[emptyIndex] = { ...items[emptyIndex], ...scannedItem };
-          else items.push(scannedItem);
-        }
-        return { ...current, items };
-      });
-      toast.success(`${product.product} · ${product.dimensions} added to this order`);
-    } catch (error) {
-      toast.error(apiError(error));
-    }
   };
 
   const advance = async (o) => {
@@ -791,7 +761,7 @@ export default function Orders() {
                     order={o}
                     onView={() => { setVisibleInvoiceItems(50); void openOrder(o); }}
                     onNote={() => setNote(o)}
-                    onEdit={() => setModal({ ...o, items: o.items?.length ? o.items : [{ qty: "", category: "", size: "" }], expected_ship_date: o.expected_ship_date || "" })}
+                    onEdit={() => setModal({ ...o, items: o.items?.length ? o.items.map((item) => ({ ...item, category: item.category || "Simple" })) : [{ qty: "", category: "Simple", size: "" }], expected_ship_date: o.expected_ship_date || "" })}
                     onAdvance={() => advance(o)}
                     onCancel={() => remove(o)}
                     onPurge={() => purge(o)}
@@ -822,7 +792,7 @@ export default function Orders() {
                       order={o}
                       onView={() => { setVisibleInvoiceItems(50); void openOrder(o); }}
                       onNote={() => setNote(o)}
-                      onEdit={() => setModal({ ...o, items: o.items?.length ? o.items : [{ qty: "", category: "", size: "" }], expected_ship_date: o.expected_ship_date || "" })}
+                      onEdit={() => setModal({ ...o, items: o.items?.length ? o.items.map((item) => ({ ...item, category: item.category || "Simple" })) : [{ qty: "", category: "Simple", size: "" }], expected_ship_date: o.expected_ship_date || "" })}
                       onAdvance={() => advance(o)}
                       onCancel={() => remove(o)}
                       onPurge={() => purge(o)}
@@ -956,20 +926,12 @@ export default function Orders() {
               ))}
             </Select>}
             <Input label="City / Destination *" value={modal.destination} onChange={(e) => setModal({ ...modal, destination: e.target.value })} data-testid="order-destination-input" />
-            <Select label="Priority" value={modal.priority} onChange={(e) => setModal({ ...modal, priority: e.target.value })} data-testid="order-priority-select">
-              {PRIORITIES.map((p) => <option key={p}>{p}</option>)}
-            </Select>
             <Select label="Status" value={modal.status} onChange={(e) => setModal({ ...modal, status: e.target.value })} data-testid="order-status-select">
               {STATUSES.map((s) => <option key={s} value={s}>{statusLabel(s)}</option>)}
             </Select>
             <Input label="Expected Ship Date" type="date" value={modal.expected_ship_date} onChange={(e) => setModal({ ...modal, expected_ship_date: e.target.value })} data-testid="order-ship-date-input" />
-            <Select label="Assigned Vehicle" value={modal.vehicle_id} onChange={(e) => setModal({ ...modal, vehicle_id: e.target.value })} data-testid="order-vehicle-select">
-              <option value="">Not assigned</option>{vehicles.map((v) => <option key={v.id} value={v.id}>{v.name}{v.length ? ` (${v.length})` : ""}</option>)}
-            </Select>
           </div>
           <div>
-            <p className="text-xs font-semibold text-slate-600 mb-1.5">Products (no prices)</p>
-            <div className="mb-3"><BarcodeScanner onScan={scanOrderProduct} dedupeWindowMs={0} label="Scan product to add it to this order" /></div>
             <div className="space-y-2">{modal.items.map((it, i) => {
               const set = (patch) => setModal({ ...modal, items: modal.items.map((x, k) => (k === i ? { ...x, ...patch } : x)) });
               return (
@@ -982,7 +944,7 @@ export default function Orders() {
                   <button onClick={() => setModal({ ...modal, items: modal.items.filter((_, k) => k !== i) })} className="text-slate-300 hover:text-red-600"><Trash2 size={15} /></button>
                 </div>);
             })}</div>
-            <Btn variant="outline" className="mt-2" onClick={() => setModal({ ...modal, items: [...modal.items, { qty: "", category: "", size: "" }] })} data-testid="order-add-item-btn"><Plus size={14} /> Add product</Btn>
+            <Btn variant="outline" className="mt-2" onClick={() => setModal({ ...modal, items: [...modal.items, { qty: "", category: "Simple", size: "" }] })} data-testid="order-add-item-btn"><Plus size={14} /> Add product</Btn>
           </div>
           <Textarea label="Notes" rows={2} value={modal.notes} onChange={(e) => setModal({ ...modal, notes: e.target.value })} data-testid="order-notes-input" />
           <div className="flex justify-end gap-2"><Btn variant="outline" onClick={() => setModal(null)}>Cancel</Btn><Btn onClick={save} data-testid="save-order-btn">Save Order</Btn></div>
