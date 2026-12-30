@@ -22,8 +22,8 @@ const report = {
     stock_ready_to_sell: 1031567,
     stock_ready_pcs: 5342,
     remaining_chemical: 722535.3,
-    remaining_material: 775435.3,
-    company_inventory: 775435.3,
+    remaining_material: 52900,
+    company_inventory: 52900,
     company_capital: 1807002.3,
   },
   expenses: {
@@ -77,9 +77,9 @@ const report = {
   profit: {
     invoiced: 456424,
     collected: -140009,
-    comprehensive_invoiced: 5119970.6,
+    comprehensive_invoiced: 4397435.3,
     comprehensive_collected: 1666993.3,
-    owner_profit: 5119970.6,
+    owner_profit: 4397435.3,
     owner_expenses_excluding_wages: 182803,
     owner_wages: 105000,
   },
@@ -93,13 +93,13 @@ const report = {
       "Chemicals Received is R 0,00 for selected period.",
       "Rounding difference is R 0,01.",
       "OWNER PROFIT wage check: Wages are included in Total Expenses and are excluded from its expense subtotal before the separate Wages deduction.",
-      "OWNER PROFIT capital check: Stock Ready to Sell is added separately as requested, although Company Capital already includes Stock Ready to Sell and Remaining Material (including Remaining Chemical & Glue).",
+      "OWNER PROFIT capital check: Stock Ready to Sell, Remaining Chemical and Company Inventory are included once each.",
     ],
   },
   notes: [
     "GLUE reference is R 40,00 per kg; 25 kg equals R 1.000,00.",
     "OWNER PROFIT excludes the Wages line from Total Expenses, then subtracts Wages separately so salaries are deducted once.",
-    "OWNER PROFIT adds Stock Ready to Sell and Company Capital separately as requested; Company Capital already includes Stock Ready to Sell and Remaining Material, including Remaining Chemical & Glue.",
+    "OWNER PROFIT adds Stock Ready to Sell, Remaining Chemical and Company Inventory separately; each is counted once.",
   ],
   explanations: {
     capital: "Company Capital follows the requested formula.",
@@ -128,7 +128,7 @@ test("performance report PDF always exports exactly three pages", async () => {
   assert.ok(content.includes("COMPANY INVENTORY"));
   assert.ok(content.includes("STOCK VALUE"));
   assert.ok(content.includes(
-    "OWNER PROFIT calculation: R 2.590.433,00 + R 722.535,30 + R 775.435,30 + R 1.031.567,00 = R 5.119.970,60",
+    "OWNER PROFIT calculation: R 2.590.433,00 + R 722.535,30 + R 52.900,00 + R 1.031.567,00 = R 4.397.435,30",
   ));
   assert.ok(content.includes("(1 Roll) Tj"));
   assert.ok(content.includes("TOTAL RAW MATERIALS"));
@@ -177,8 +177,8 @@ test("performance report PDF reconciles the requested arithmetic example and ful
       grv_value: 0,
       stock_ready_to_sell: 886556,
       remaining_chemical: 144045,
-      remaining_material: 150130,
-      company_inventory: 150130,
+      remaining_material: 6085,
+      company_inventory: 6085,
       company_capital: 1036686,
     },
     expenses: {
@@ -196,7 +196,7 @@ test("performance report PDF reconciles the requested arithmetic example and ful
       ...report.profit,
       invoiced: 6928.65,
       collected: 28233.65,
-      comprehensive_invoiced: 1191068,
+      comprehensive_invoiced: 1047023,
       comprehensive_collected: 1064919.65,
       owner_expenses_excluding_wages: 1000,
       owner_wages: 2408.35,
@@ -213,7 +213,7 @@ test("performance report PDF reconciles the requested arithmetic example and ful
   assert.ok(pageThree.includes("REMAINING CHEMICAL"));
   assert.ok(pageThree.includes("COMPANY INVENTORY"));
   assert.ok(pageThree.includes("STOCK VALUE"));
-  assert.ok(content.includes("R 1.191.068,00"));
+  assert.ok(content.includes("R 1.047.023,00"));
   assert.ok(content.includes("R 3.408,35"));
   assert.ok(content.includes("R 1.000,00"));
   assert.ok(content.includes("R 2.408,35"));
@@ -224,12 +224,12 @@ test("performance report PDF reconciles the requested arithmetic example and ful
     "Profit 1B: R 31.642,00 - R 0,00 - R 3.408,35 = R 28.233,65",
   ));
   assert.ok(content.includes(
-    "Profit 2: R 10.337,00 + R 144.045,00 + R 150.130,00 + R 886.556,00 = R 1.191.068,00",
+    "Profit 2: R 10.337,00 + R 144.045,00 + R 6.085,00 + R 886.556,00 = R 1.047.023,00",
   ));
   assert.ok(content.includes(
-    "Profit 2B: R 28.233,65 + R 886.556,00 + R 150.130,00 = R 1.064.919,65",
+    "Profit 2B: R 28.233,65 + R 886.556,00 + R 144.045,00 + R 6.085,00 = R 1.064.919,65",
   ));
   assert.ok(pageThree.includes(
-    "OWNER PROFIT calculation: R 10.337,00 + R 144.045,00 + R 150.130,00 + R 886.556,00 = R 1.191.068,00",
+    "OWNER PROFIT calculation: R 10.337,00 + R 144.045,00 + R 6.085,00 + R 886.556,00 = R 1.047.023,00",
   ));
 });

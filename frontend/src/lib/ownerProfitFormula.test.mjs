@@ -16,8 +16,8 @@ const report = {
     invoiced: 2590433,
     grv_value: 1846206,
     remaining_chemical: 722535.3,
-    remaining_material: 775435.3,
-    company_inventory: 775435.3,
+    remaining_material: 52900,
+    company_inventory: 52900,
   },
   expenses: {
     total: 287803,
@@ -35,10 +35,11 @@ test("available Owner Profit formulas recalculate with the report's raw values",
   const expected = new Map([
     ["cash_basis_owner_profit", -140009],
     ["zuny_1", 456424],
-    ["comprehensive_profit_2_invoiced", 5119970.6],
+    ["comprehensive_profit_2_invoiced", 4397435.3],
   ]);
   assert.equal(OWNER_PROFIT_FORMULAS[0].id, DEFAULT_OWNER_PROFIT_FORMULA_ID);
   assert.equal(OWNER_PROFIT_FORMULAS.length, 3);
+  assert.equal(new Set(OWNER_PROFIT_FORMULAS.map((formula) => formula.id)).size, OWNER_PROFIT_FORMULAS.length);
   assert.ok(!OWNER_PROFIT_FORMULAS.some((formula) => formula.id === "custom_owner_formula"));
   assert.ok(!OWNER_PROFIT_FORMULAS.some((formula) => formula.id === "owner_profit_no_double_count_net"));
   assert.ok(!OWNER_PROFIT_FORMULAS.some((formula) => formula.id === "comprehensive_profit_2b_collected"));
@@ -71,9 +72,9 @@ test("Owner Profit formulas match the requested cent-precision audit example", (
       company_capital: 1036686,
       invoiced: 10337,
       grv_value: 0,
-      remaining_material: 150130,
+      remaining_material: 6085,
       remaining_chemical: 144045,
-      company_inventory: 150130,
+      company_inventory: 6085,
     },
     expenses: {
       total: 3408.35,
@@ -87,7 +88,7 @@ test("Owner Profit formulas match the requested cent-precision audit example", (
   const expected = new Map([
     ["cash_basis_owner_profit", 28233.65],
     ["zuny_1", 6928.65],
-    ["comprehensive_profit_2_invoiced", 1191068],
+    ["comprehensive_profit_2_invoiced", 1047023],
   ]);
 
   for (const [formulaId, value] of expected) {
@@ -97,7 +98,7 @@ test("Owner Profit formulas match the requested cent-precision audit example", (
 
 test("applying a formula updates the report value and replaces formula-specific audit notes", () => {
   const comprehensive = applyOwnerProfitFormula(report, DEFAULT_OWNER_PROFIT_FORMULA_ID);
-  assert.equal(comprehensive.profit.owner_profit, 5119970.6);
+  assert.equal(comprehensive.profit.owner_profit, 4397435.3);
 
   const cash = applyOwnerProfitFormula(comprehensive, "cash_basis_owner_profit");
   assert.equal(cash.profit.owner_profit, -140009);

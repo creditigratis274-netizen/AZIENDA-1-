@@ -151,7 +151,7 @@ function drawKpis(pdf, report, y) {
     ["STOCK READY TO SELL", report.kpis.stock_ready_to_sell,
       report.kpis.stock_ready_pcs == null ? "" : `${quantity(report.kpis.stock_ready_pcs, 0)} Pcs ready`],
     ["REMAINING CHEMICAL", report.kpis.remaining_chemical, ""],
-    ["REMAINING MATERIAL", report.kpis.remaining_material, ""],
+    ["COMPANY INVENTORY (REMAINING MATERIAL)", report.kpis.company_inventory ?? report.kpis.remaining_material, ""],
     ["COMPANY CAPITAL (NET / RECONCILED)", report.kpis.company_capital, ""],
     ["OWNER PROFIT", report.owner_profit_formula?.value ?? report.profit.owner_profit, ""],
   ];
@@ -376,7 +376,7 @@ function drawPageThree(pdf, report) {
   pdf.setFontSize(7);
   pdf.setTextColor(...COLORS.text);
   pdf.text(pdf.splitTextToSize(
-    "Profit 1 compares invoiced sales with GRV cost and operating expenses. Profit 1B substitutes collected payments. Profit 2 and Profit 2B add Stock Ready to Sell and Total Remaining Material to the corresponding base result.",
+    "Profit 1 compares invoiced sales with GRV cost and operating expenses. Profit 1B substitutes collected payments. Profit 2 and Profit 2B add Stock Ready to Sell, Remaining Chemical and Company Inventory to the corresponding base result.",
     WIDTH - 2,
   ), MARGIN + 1, 43);
   const rows = [
@@ -387,7 +387,8 @@ function drawPageThree(pdf, report) {
     { label: "PROFIT 1 On Invoiced Sales", amount: money(report.profit.invoiced), bold: true, color: COLORS.navy },
     { label: "PROFIT 1B - On Collected Payments", amount: money(report.profit.collected), bold: true, color: COLORS.navy },
     { label: "E. Stock Ready to Sell", amount: signedMoney(report.kpis.stock_ready_to_sell, "+ ") },
-    { label: "F. Total Remaining Material", amount: signedMoney(report.kpis.remaining_material, "+ ") },
+    { label: "F. Remaining Chemical", amount: signedMoney(report.kpis.remaining_chemical, "+ ") },
+    { label: "G. Company Inventory (Remaining Material)", amount: signedMoney(report.kpis.company_inventory ?? report.kpis.remaining_material, "+ ") },
     { label: "PROFIT 2 Comprehensive Method (Invoiced)", amount: money(report.profit.comprehensive_invoiced), bold: true, color: COLORS.green },
     { label: "PROFIT 2B - Comprehensive Method (Collected)", amount: money(report.profit.comprehensive_collected), bold: true, color: COLORS.green },
   ];
@@ -487,7 +488,10 @@ function drawPageThree(pdf, report) {
       report.kpis.stock_ready_to_sell,
     ], "+", report.profit.comprehensive_invoiced),
     arithmeticLine("Profit 2B", [
-      report.profit.collected, report.kpis.stock_ready_to_sell, report.kpis.remaining_material,
+      report.profit.collected,
+      report.kpis.stock_ready_to_sell,
+      report.kpis.remaining_chemical,
+      report.kpis.company_inventory ?? report.kpis.remaining_material,
     ], "+", report.profit.comprehensive_collected),
   ];
   pdf.setFont("helvetica", "normal");

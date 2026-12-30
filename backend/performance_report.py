@@ -58,7 +58,7 @@ REFERENCE_SAMPLE = {
     "expenses": Decimal("287803.00"),
     "stock": Decimal("1031567.00"),
     "remaining_chemicals": Decimal("722535.30"),
-    "remaining_material": Decimal("775435.30"),
+    "remaining_material": Decimal("52900.00"),
     "available_fabric": Decimal("52900.00"),
 }
 
@@ -80,10 +80,7 @@ OWNER_PROFIT_FORMULAS = (
     {
         "id": "cash_basis_owner_profit",
         "name": "Cash-Basis Owner Profit",
-        "expression": (
-            "PAYMENTS RECEIVED - GRV VALUE "
-            "- EXPENSES (EXCLUDING SALARIES) - SALARIES"
-        ),
+        "expression": "PAYMENTS RECEIVED - GRV VALUE - EXPENSES (EXCLUDING SALARIES) - SALARIES",
         "terms": (
             ("PAYMENTS RECEIVED", "payments_received", 1),
             ("GRV VALUE", "grv_value", -1),
@@ -505,6 +502,38 @@ def _available_plastic(company_items, cost, warnings):
     }, quantity, seen
 
 
+def _other_company_inventory_value(company_items, warnings):
+    total = ZERO
+    complete = True
+    for row in company_items or []:
+        if (
+            _classify_chemical(row)
+            or _classify_fabric(row)
+            or _classify_plastic(row)
+        ):
+            continue
+        line_value = _decimal(row.get("line_value"))
+        if line_value is not None:
+            total += line_value
+            continue
+        quantity = _first_quantity(
+            row, ("total", "available_qty", "daily_remaining_quantity", "loose_units"),
+        )
+        unit_cost = _decimal(row.get("unit_cost"))
+        if quantity == ZERO:
+            continue
+        if quantity is not None and unit_cost is not None:
+            total += quantity * unit_cost
+            continue
+        complete = False
+        name = str(row.get("name") or row.get("product") or "unnamed item")
+        warnings.append(
+            f"Company Inventory item {name} has no confirmed unit cost; "
+            "Remaining Material is incomplete."
+        )
+    return total, complete
+
+
 def _expense_report(financial, warnings):
     transactions = (financial or {}).get("transactions") or {}
     source_expenses = transactions.get("expenses") or []
@@ -852,28 +881,34 @@ def build_performance_report(
          if row["name"] != "Total Fabric" and row["available_value"] is not None),
         ZERO,
     )
+    other_inventory_value, other_inventory_complete = _other_company_inventory_value(
+        company_items, warnings,
+    )
     known_material_values = [
         value for value in (
-            known_chemical_available_value if has_known_chemical_value else None,
             known_fabric_available_value if has_known_fabric_value else None,
             plastic_total_available_value,
+            other_inventory_value,
         ) if value is not None
     ]
     remaining_material_complete = (
-        total_chemical_available_value is not None
-        and fabric_total_available_value is not None
+        len(fabric_seen) == len(FABRIC_NAMES)
         and plastic_total_available_value is not None
+        and other_inventory_complete
     )
     remaining_material = (
         _round(sum(known_material_values, ZERO)) if known_material_values else None
     )
     if remaining_material is not None and not remaining_material_complete:
         warnings.append(
-            "Remaining Material is a partial subtotal; one or more live material balances are unavailable."
+            "Remaining Material (Company Inventory) is a partial subtotal; "
+            "one or more non-chemical inventory balances or costs are unavailable."
         )
     company_capital = (
-        _round(stock_ready + remaining_material)
-        if stock_ready is not None and remaining_material is not None
+        _round(stock_ready + remaining_material + remaining_chemical_value)
+        if stock_ready is not None
+        and remaining_material is not None
+        and remaining_chemical_value is not None
         else None
     )
     wages = next(
@@ -955,13 +990,18 @@ def build_performance_report(
         else None
     )
     profit2_collected = (
-        _round(profit1_collected + stock_ready + remaining_material)
-        if profit1_collected is not None and stock_ready is not None and remaining_material is not None
+        _round(
+            profit1_collected + stock_ready + remaining_material + remaining_chemical_value
+        )
+        if profit1_collected is not None
+        and stock_ready is not None
+        and remaining_material is not None
+        and remaining_chemical_value is not None
         else None
     )
 
     _check(
-        warnings, checks, "Remaining Material = Chemicals & Glue + Fabric + Plastic",
+        warnings, checks, "Remaining Material = Non-chemical Company Inventory",
         remaining_material,
         _round(sum(known_material_values, ZERO)) if known_material_values else None,
     )
@@ -970,10 +1010,13 @@ def build_performance_report(
         fabric_total_available_value, REFERENCE_SAMPLE["available_fabric"],
     )
     _check(
-        warnings, checks, "Company Capital (Net / Reconciled) = Stock + Remaining Material",
+        warnings, checks,
+        "Company Capital (Net / Reconciled) = Stock + Remaining Material + Remaining Chemical",
         company_capital,
-        _round(stock_ready + remaining_material)
-        if stock_ready is not None and remaining_material is not None else None,
+        _round(stock_ready + remaining_material + remaining_chemical_value)
+        if stock_ready is not None
+        and remaining_material is not None
+        and remaining_chemical_value is not None else None,
     )
     _check(
         warnings, checks,         f"{owner_profit_formula['name']} applies its selected formula",
@@ -1002,10 +1045,13 @@ def build_performance_report(
         and stock_ready is not None else None,
     )
     _check(
-        warnings, checks, "Profit 2B = Profit 1B + Stock + Remaining Material",
+        warnings, checks, "Profit 2B = Profit 1B + Stock + Remaining Chemical + Company Inventory",
         profit2_collected,
-        _round(profit1_collected + stock_ready + remaining_material)
-        if profit1_collected is not None and stock_ready is not None and remaining_material is not None else None,
+        _round(profit1_collected + stock_ready + remaining_material + remaining_chemical_value)
+        if profit1_collected is not None
+        and stock_ready is not None
+        and remaining_material is not None
+        and remaining_chemical_value is not None else None,
     )
     sample_checks = []
     sample_profit1 = _round(
@@ -1024,12 +1070,18 @@ def build_performance_report(
     )
     _check(
         warnings, sample_checks, "Reference Profit 2 arithmetic",
-        _round(sample_profit1 + REFERENCE_SAMPLE["stock"] + REFERENCE_SAMPLE["remaining_material"]),
+        _round(
+            sample_profit1 + REFERENCE_SAMPLE["stock"]
+            + REFERENCE_SAMPLE["remaining_material"] + REFERENCE_SAMPLE["remaining_chemicals"]
+        ),
         Decimal("2263426.30"),
     )
     _check(
         warnings, sample_checks, "Reference Profit 2B arithmetic",
-        _round(sample_profit1_collected + REFERENCE_SAMPLE["stock"] + REFERENCE_SAMPLE["remaining_material"]),
+        _round(
+            sample_profit1_collected + REFERENCE_SAMPLE["stock"]
+            + REFERENCE_SAMPLE["remaining_material"] + REFERENCE_SAMPLE["remaining_chemicals"]
+        ),
         Decimal("1666993.30"),
     )
     checks.extend({**check, "reference": True} for check in sample_checks)
@@ -1041,10 +1093,11 @@ def build_performance_report(
         "GLUE reference cost is R 40,00 per kg; 25 kg therefore values at R 1.000,00. GLUE inventory quantities are in kg."
     )
     notes.append(
-        "Remaining Material includes Remaining Chemical & Glue, available fabric and plastic. Each component is counted once."
+        "Remaining Material is Company Inventory value excluding Remaining Chemical & Glue. "
+        "Available fabric, plastic and other priced non-chemical items are counted here."
     )
     notes.append(
-        "Company Capital (Net / Reconciled) = Stock Ready to Sell + Remaining Material; chemical, glue, fabric and plastic are counted once."
+        "Company Capital (Net / Reconciled) = Stock Ready to Sell + Remaining Material (Company Inventory) + Remaining Chemical."
     )
     notes.extend(formula_notes)
     configured_versions = [*REFERENCE_UNIT_COSTS, *(reference_unit_cost_versions or [])]
@@ -1146,9 +1199,9 @@ def build_performance_report(
         "explanations": {
             "profit_1": "Profit 1 compares sales earned during the selected period with received GRV cost and operating expenses.",
             "profit_1b": "Profit 1B uses collected payments instead of invoiced sales, with the same GRV and expense deductions.",
-            "profit_2": "Profit 2 adds current Stock Ready to Sell and all Remaining Material to Profit 1.",
-            "profit_2b": "Profit 2B adds current Stock Ready to Sell and all Remaining Material to Profit 1B.",
+            "profit_2": "Profit 2 adds current Stock Ready to Sell, Remaining Chemical and Company Inventory to Profit 1.",
+            "profit_2b": "Profit 2B adds current Stock Ready to Sell, Remaining Chemical and Company Inventory to Profit 1B.",
             "owner_profit": owner_profit_formula["expression"],
-            "capital": "Company Capital (Net / Reconciled) = Stock Ready to Sell + Remaining Material. Remaining Material contains Remaining Chemical & Glue, fabric and plastic, each counted once.",
+            "capital": "Company Capital (Net / Reconciled) = Stock Ready to Sell + Remaining Material (Company Inventory) + Remaining Chemical.",
         },
     }

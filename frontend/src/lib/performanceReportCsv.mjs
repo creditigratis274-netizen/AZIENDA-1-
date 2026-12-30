@@ -33,7 +33,7 @@ export function createPerformanceReportCsv(report) {
     grv_value: "GRV Value",
     stock_ready_to_sell: "Stock Ready to Sell",
     remaining_chemical: "Remaining Chemical",
-    remaining_material: "Remaining Material",
+    remaining_material: "Company Inventory (Remaining Material)",
     company_capital: "Company Capital (Net / Reconciled)",
   };
   for (const [key, label] of Object.entries(kpiLabels)) {

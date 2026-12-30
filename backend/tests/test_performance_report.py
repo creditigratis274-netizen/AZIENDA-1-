@@ -151,8 +151,8 @@ def test_performance_report_matches_reference_calculations_and_fixed_costs():
         "stock_ready_to_sell": 1031567.0,
         "stock_ready_pcs": 5342.0,
         "remaining_chemical": 722535.3,
-        "remaining_material": 775435.3,
-        "company_inventory": 775435.3,
+        "remaining_material": 52900.0,
+        "company_inventory": 52900.0,
         "company_capital": 1807002.3,
     }
     assert report["expenses"]["total"] == 287803.0
@@ -176,6 +176,10 @@ def test_performance_report_matches_reference_calculations_and_fixed_costs():
     assert report["chemicals"]["total_received_value"] == 1216831.0
     assert report["chemicals"]["total_available_kg"] == 19547.0
     assert report["chemicals"]["total_available_value"] == 722535.3
+    assert report["material_status"] == "available"
+    assert report["kpis"]["remaining_material"] == 52900
+    assert report["kpis"]["company_inventory"] == 52900
+    assert report["kpis"]["company_capital"] == 1807002.3
     glue = next(row for row in report["chemicals"]["available"] if row["name"] == "GLUE")
     assert glue["unit_basis"] == "kg"
     assert glue["unit_cost"] == 40
@@ -185,9 +189,9 @@ def test_performance_report_matches_reference_calculations_and_fixed_costs():
     assert report["profit"] == {
         "invoiced": 456424.0,
         "collected": -140009.0,
-        "comprehensive_invoiced": 5119970.6,
+        "comprehensive_invoiced": 4397435.3,
         "comprehensive_collected": 1666993.3,
-        "owner_profit": 5119970.6,
+        "owner_profit": 4397435.3,
         "owner_expenses_excluding_wages": 182803.0,
         "owner_wages": 105000.0,
     }
@@ -228,7 +232,8 @@ def test_performance_report_reconciles_requested_arithmetic_and_input_coverage()
     assert report["fabric"]["rows"][-1]["available_value"] == 6050
     assert report["chemicals"]["total_available_value"] == 144045
     assert report["plastic"]["available_value"] == 35
-    assert report["kpis"]["remaining_material"] == 150130
+    assert report["kpis"]["remaining_material"] == 6085
+    assert report["kpis"]["company_inventory"] == 6085
     assert report["kpis"]["company_capital"] == 1036686
     assert report["expenses"]["total"] == 3408.35
     expense_rows = {row["name"]: row["amount"] for row in report["expenses"]["rows"]}
@@ -240,9 +245,9 @@ def test_performance_report_reconciles_requested_arithmetic_and_input_coverage()
     )
     assert report["profit"]["invoiced"] == 6928.65
     assert report["profit"]["collected"] == 28233.65
-    assert report["profit"]["comprehensive_invoiced"] == 1191068.0
+    assert report["profit"]["comprehensive_invoiced"] == 1047023.0
     assert report["profit"]["comprehensive_collected"] == 1064919.65
-    assert report["profit"]["owner_profit"] == 1191068.0
+    assert report["profit"]["owner_profit"] == 1047023.0
 
     selected_formula_values = {
         formula["id"]: formula["value"]
@@ -262,7 +267,7 @@ def test_performance_report_reconciles_requested_arithmetic_and_input_coverage()
     assert selected_formula_values == {
         "cash_basis_owner_profit": 28233.65,
         "zuny_1": 6928.65,
-        "comprehensive_profit_2_invoiced": 1191068.0,
+        "comprehensive_profit_2_invoiced": 1047023.0,
     }
 
     chemicals = {
@@ -279,18 +284,20 @@ def test_performance_report_reconciles_requested_arithmetic_and_input_coverage()
     for category in ("Home Expenses", "Factory", "Diesel", "Truck Repairs"):
         assert f"{category} is R 0,00" in warnings
     assert any(
-        check["label"] == "Company Capital (Net / Reconciled) = Stock + Remaining Material"
+        check["label"] == (
+            "Company Capital (Net / Reconciled) = Stock + Remaining Material + Remaining Chemical"
+        )
         and check["status"] == "pass"
         for check in report["audit"]["checks"]
     )
     checks_by_label = {check["label"]: check for check in report["audit"]["checks"]}
     for label in (
-        "Remaining Material = Chemicals & Glue + Fabric + Plastic",
-        "Company Capital (Net / Reconciled) = Stock + Remaining Material",
+        "Remaining Material = Non-chemical Company Inventory",
+        "Company Capital (Net / Reconciled) = Stock + Remaining Material + Remaining Chemical",
         "Profit 1 = Invoiced Sales - GRV - Expenses",
         "Profit 1B = Payments - GRV - Expenses",
         "Profit 2 = Total Sale + Remaining Chemical + Company Inventory + Stock Value",
-        "Profit 2B = Profit 1B + Stock + Remaining Material",
+        "Profit 2B = Profit 1B + Stock + Remaining Chemical + Company Inventory",
         "Operating expense details match ERP expense total",
         "Calculated wage details match ERP salary total",
     ):
@@ -309,7 +316,7 @@ def test_performance_report_recalculates_all_selectable_owner_profit_formulas():
     expected = {
         "cash_basis_owner_profit": -140009.0,
         "zuny_1": 456424.0,
-        "comprehensive_profit_2_invoiced": 5119970.6,
+        "comprehensive_profit_2_invoiced": 4397435.3,
     }
 
     assert OWNER_PROFIT_FORMULAS[0]["id"] == DEFAULT_OWNER_PROFIT_FORMULA_ID
@@ -358,9 +365,30 @@ def test_performance_report_includes_live_plastic_in_remaining_material_and_prof
     )
 
     assert report["plastic"]["available_value"] == 3500
-    assert report["kpis"]["remaining_material"] == 778935.3
-    assert report["profit"]["comprehensive_invoiced"] == 5123470.6
+    assert report["kpis"]["remaining_material"] == 56400
+    assert report["profit"]["comprehensive_invoiced"] == 4400935.3
     assert report["reconciliation"]["status"] == "pass"
+
+
+def test_unpriced_nonchemical_inventory_stays_out_of_material_subtotal_and_is_flagged():
+    financial, company_items, chemical_items = _report_inputs()
+    company_items.append({
+        "name": "Cotton Stock",
+        "category": "Other",
+        "total": 10,
+        "unit_cost": None,
+        "line_value": None,
+    })
+
+    report = build_performance_report(
+        financial, company_items, chemical_items, "2026-12-01", "2026-12-30", 5342,
+    )
+
+    assert report["kpis"]["remaining_chemical"] == 722535.3
+    assert report["kpis"]["remaining_material"] == 52900
+    assert report["material_status"] == "partial"
+    assert any("Cotton Stock has no confirmed unit cost" in warning
+               for warning in report["audit"]["warnings"])
 
 
 def test_performance_report_selects_reference_cost_version_by_effective_date():
@@ -401,7 +429,7 @@ def test_performance_report_marks_unavailable_erp_values_instead_of_zeroing_them
     )
 
     assert report["kpis"]["customer_outstanding"] is None
-    assert report["profit"]["owner_profit"] == 4707720.6
+    assert report["profit"]["owner_profit"] == 4191310.3
     assert report["chemicals"]["available"][1]["quantity_kg"] is None
     assert report["chemicals"]["total_available_value"] is None
     assert report["kpis"]["remaining_chemical"] == 516410.3
@@ -436,7 +464,7 @@ def test_performance_report_shows_known_remaining_material_when_live_rows_are_mi
         financial, company_items, chemical_items, "2026-12-01", "2026-12-30", 4368,
     )
 
-    assert report["kpis"]["remaining_material"] == 569310.3
+    assert report["kpis"]["remaining_material"] == 52900
     assert report["material_status"] == "partial"
     assert any("partial subtotal" in warning for warning in report["audit"]["warnings"])
     assert any("TDI" in warning for warning in report["audit"]["warnings"])

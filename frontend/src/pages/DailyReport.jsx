@@ -59,7 +59,7 @@ function performancePreExportChecks(report) {
   const comparison = report.snapshot_comparison || {};
   const differenceLabels = {
     company_capital: "Capital",
-    remaining_material: "Material",
+    remaining_material: "Company Inventory",
     grv_value: "GRV",
     operating_expenses: "Expenses",
   };
@@ -983,7 +983,7 @@ export default function DailyReport() {
             ["GRV VALUE", performanceReport.kpis.grv_value],
             ["STOCK READY TO SELL", performanceReport.kpis.stock_ready_to_sell],
             ["REMAINING CHEMICAL", performanceReport.kpis.remaining_chemical],
-            ["REMAINING MATERIAL", performanceReport.kpis.remaining_material],
+            ["COMPANY INVENTORY (REMAINING MATERIAL)", performanceReport.kpis.company_inventory ?? performanceReport.kpis.remaining_material],
             ["COMPANY CAPITAL (NET / RECONCILED)", performanceReport.kpis.company_capital],
             ["OWNER PROFIT", activeOwnerProfitFormula?.value],
           ].map(([label, value]) => {
@@ -993,7 +993,7 @@ export default function DailyReport() {
               {label === "STOCK READY TO SELL" && (
                 <p className="mt-1 text-xs text-slate-500">{formatPerformanceQuantity(performanceReport.kpis.stock_ready_pcs)} Pcs ready</p>
               )}
-              {label === "REMAINING MATERIAL" && performanceReport.material_status === "partial" && (
+              {label === "COMPANY INVENTORY (REMAINING MATERIAL)" && performanceReport.material_status === "partial" && (
                 <p className="mt-1 text-xs text-amber-700">Partial subtotal; see audit warnings</p>
               )}
               {label === "REMAINING CHEMICAL" && performanceReport.chemical_status === "partial" && (
