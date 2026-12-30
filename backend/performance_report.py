@@ -9,6 +9,10 @@ REFERENCE_UNIT_COSTS = (
         "version": "reference-2026-12-30-v1",
         "valid_from": "2026-01-01",
         "currency": "ZAR",
+        "unit_basis": {
+            "fabric_per_roll": "roll",
+            "chemicals_per_kg": "kg",
+        },
         "fabric_per_roll": {
             "Black": Decimal("2000.00"),
             "Pink": Decimal("2000.00"),
@@ -29,14 +33,14 @@ REFERENCE_UNIT_COSTS = (
 )
 
 CHEMICAL_ALIASES = {
-    "PPG": {"PPG"},
-    "TDI": {"TDI"},
-    "MCL": {"MCL"},
-    "AMINE": {"AMINE"},
+    "PPG": {"PPG", "POLYPROPYLENE GLYCOL"},
+    "TDI": {"TDI", "TOLUENE DIISOCYANATE"},
+    "MCL": {"MCL", "METHYLENE CHLORIDE"},
+    "AMINE": {"AMINE", "AMINE RESIN"},
     "SILICONE": {"SILICONE"},
     "BLUE PIGMENT": {"BLUE PIGMENT", "PIGMENT BLUE"},
-    "T9": {"T9"},
-    "GLUE": {"GLUE"},
+    "T9": {"T9", "T9 CATALYST"},
+    "GLUE": {"GLUE", "ADHESIVE"},
 }
 FABRIC_NAMES = ("Black", "Pink", "Simple")
 AVAILABLE_CHEMICAL_NAMES = ("PPG", "TDI", "MCL", "AMINE", "T9", "GLUE")
@@ -58,6 +62,87 @@ REFERENCE_SAMPLE = {
     "available_fabric": Decimal("52900.00"),
 }
 
+DEFAULT_OWNER_PROFIT_FORMULA_ID = "custom_owner_formula"
+OWNER_PROFIT_FORMULAS = (
+    {
+        "id": DEFAULT_OWNER_PROFIT_FORMULA_ID,
+        "name": "Custom Owner Formula",
+        "expression": (
+            "CUSTOMER OUTSTANDING + PAYMENTS RECEIVED + STOCK READY TO SELL + COMPANY CAPITAL "
+            "+ SENDING INVOICE - (Total Expenses - Wages) - GRV VALUE - Wages"
+        ),
+        "terms": (
+            ("CUSTOMER OUTSTANDING", "customer_outstanding", 1),
+            ("PAYMENTS RECEIVED", "payments_received", 1),
+            ("STOCK READY TO SELL", "stock_ready_to_sell", 1),
+            ("COMPANY CAPITAL", "company_capital", 1),
+            ("SENDING INVOICE", "invoiced", 1),
+            ("EXPENSES (EXCLUDING WAGES)", "expenses_excluding_wages", -1),
+            ("GRV VALUE", "grv_value", -1),
+            ("WAGES", "wages", -1),
+        ),
+    },
+    {
+        "id": "owner_profit_no_double_count_net",
+        "name": "Owner Profit (No Double Count - Net)",
+        "expression": (
+            "CUSTOMER OUTSTANDING + PAYMENTS RECEIVED + STOCK READY TO SELL "
+            "+ (COMPANY CAPITAL_net - STOCK READY TO SELL) - SENDING INVOICE "
+            "- Total Expenses - GRV VALUE"
+        ),
+        "terms": (
+            ("CUSTOMER OUTSTANDING", "customer_outstanding", 1),
+            ("PAYMENTS RECEIVED", "payments_received", 1),
+            ("STOCK READY TO SELL", "stock_ready_to_sell", 1),
+            ("COMPANY CAPITAL_net", "company_capital", 1),
+            ("STOCK READY TO SELL (netted from capital)", "stock_ready_to_sell", -1),
+            ("SENDING INVOICE", "invoiced", -1),
+            ("TOTAL EXPENSES", "total_expenses", -1),
+            ("GRV VALUE", "grv_value", -1),
+        ),
+    },
+    {
+        "id": "cash_basis_owner_profit",
+        "name": "Cash-Basis Owner Profit",
+        "expression": "PAYMENTS RECEIVED - GRV VALUE - Total Expenses",
+        "terms": (
+            ("PAYMENTS RECEIVED", "payments_received", 1),
+            ("GRV VALUE", "grv_value", -1),
+            ("TOTAL EXPENSES", "total_expenses", -1),
+        ),
+    },
+    {
+        "id": "comprehensive_profit_2_invoiced",
+        "name": "Comprehensive Profit 2 (Invoiced)",
+        "expression": (
+            "SENDING INVOICE + STOCK READY TO SELL + REMAINING MATERIAL "
+            "- GRV VALUE - Total Expenses"
+        ),
+        "terms": (
+            ("SENDING INVOICE", "invoiced", 1),
+            ("STOCK READY TO SELL", "stock_ready_to_sell", 1),
+            ("REMAINING MATERIAL", "remaining_material", 1),
+            ("GRV VALUE", "grv_value", -1),
+            ("TOTAL EXPENSES", "total_expenses", -1),
+        ),
+    },
+    {
+        "id": "comprehensive_profit_2b_collected",
+        "name": "Comprehensive Profit 2B (Collected)",
+        "expression": (
+            "PAYMENTS RECEIVED + STOCK READY TO SELL + REMAINING MATERIAL "
+            "- GRV VALUE - Total Expenses"
+        ),
+        "terms": (
+            ("PAYMENTS RECEIVED", "payments_received", 1),
+            ("STOCK READY TO SELL", "stock_ready_to_sell", 1),
+            ("REMAINING MATERIAL", "remaining_material", 1),
+            ("GRV VALUE", "grv_value", -1),
+            ("TOTAL EXPENSES", "total_expenses", -1),
+        ),
+    },
+)
+
 
 def _decimal(value):
     if value is None or value == "":
@@ -77,6 +162,15 @@ def _json_number(value):
     return float(_round(value)) if value is not None else None
 
 
+def _format_zar(value):
+    rounded = _round(value)
+    if rounded is None:
+        return "Unavailable"
+    formatted = f"{abs(rounded):,.2f}"
+    formatted = formatted.replace(",", "\0").replace(".", ",").replace("\0", ".")
+    return f"- R {formatted}" if rounded < ZERO else f"R {formatted}"
+
+
 def _label(value):
     return " ".join(re.findall(r"[A-Z0-9]+", str(value or "").upper()))
 
@@ -85,12 +179,53 @@ def _report_amount(summary, key):
     return _decimal((summary or {}).get(key))
 
 
+def calculate_owner_profit_formula(formula_id, values):
+    selected_id = formula_id or DEFAULT_OWNER_PROFIT_FORMULA_ID
+    formula = next(
+        (item for item in OWNER_PROFIT_FORMULAS if item["id"] == selected_id),
+        None,
+    )
+    if formula is None:
+        raise ValueError(f"Unknown Owner Profit formula: {selected_id}")
+    terms = [
+        {
+            "label": label,
+            "sign": "+" if sign > 0 else "-",
+            "value": _json_number(values.get(key)),
+        }
+        for label, key, sign in formula["terms"]
+    ]
+    amounts = [
+        _decimal(values.get(key))
+        for _label_value, key, _sign in formula["terms"]
+    ]
+    result = (
+        _round(sum(
+            (amount * sign for amount, (_label_value, _key, sign) in zip(amounts, formula["terms"])),
+            ZERO,
+        ))
+        if all(amount is not None for amount in amounts)
+        else None
+    )
+    return {
+        "id": formula["id"],
+        "name": formula["name"],
+        "expression": formula["expression"],
+        "components": terms,
+        "value": _json_number(result),
+    }
+
+
 def _first_quantity(row, fields):
     for field in fields:
         value = _decimal(row.get(field))
         if value is not None:
             return value
     return None
+
+
+def _is_kilogram_unit(value):
+    return _label(value) in {"KG", "KGS", "KGR", "KILOGRAM", "KILOGRAMS"}
 
 
 def _chemical_received_quantity(line):
@@ -110,19 +245,35 @@ def _chemical_received_quantity(line):
 
 
 def _classify_chemical(row):
-    text = _label(" ".join(str(row.get(field) or "") for field in (
-        "chemical", "name", "product", "category", "description",
-    )))
+    aliases = row.get("aliases") or []
+    if not isinstance(aliases, (list, tuple, set)):
+        aliases = [aliases]
+    text = _label(" ".join([
+        *(str(row.get(field) or "") for field in (
+            "chemical", "name", "product", "category", "description",
+        )),
+        *(str(alias or "") for alias in aliases),
+    ]))
     for chemical, aliases in CHEMICAL_ALIASES.items():
         if any(_label(alias) in text for alias in aliases):
             return chemical
     return None
 
 
+def canonical_chemical_name(value, aliases=None):
+    return _classify_chemical({"chemical": value, "aliases": aliases or []})
+
+
 def _classify_fabric(row):
-    text = _label(" ".join(str(row.get(field) or "") for field in (
-        "name", "product", "category", "description", "size",
-    )))
+    aliases = row.get("aliases") or []
+    if not isinstance(aliases, (list, tuple, set)):
+        aliases = [aliases]
+    text = _label(" ".join([
+        *(str(row.get(field) or "") for field in (
+            "name", "product", "category", "description", "size",
+        )),
+        *(str(alias or "") for alias in aliases),
+    ]))
     if not any(token in text for token in ("FABRIC", "FABBRIC", "CLOTH")):
         return None
     if "PLASTIC" in text:
@@ -156,7 +307,7 @@ def resolve_reference_cost_version(end_date, configured_versions=None):
         version for version in versions
         if str(version.get("valid_from") or "") <= end_date
     ]
-    return max(
+    selected = max(
         valid_versions,
         key=lambda version: (
             str(version.get("valid_from") or ""),
@@ -167,6 +318,12 @@ def resolve_reference_cost_version(end_date, configured_versions=None):
         versions,
         key=lambda version: str(version.get("valid_from") or ""),
     )
+    if not selected.get("unit_basis"):
+        return {
+            **selected,
+            "unit_basis": dict(REFERENCE_UNIT_COSTS[0]["unit_basis"]),
+        }
+    return selected
 
 
 def _chemical_received(grv_rows, costs, warnings):
@@ -223,8 +380,10 @@ def _available_chemicals(chemical_items, company_items, costs, warnings):
     quantities = {name: ZERO for name in AVAILABLE_CHEMICAL_NAMES}
     seen = set()
     for row in chemical_items or []:
+        if row.get("migrated_to_company_inventory"):
+            continue
         name = _classify_chemical(row)
-        if name not in quantities:
+        if name not in quantities or name == "GLUE":
             continue
         quantity = _decimal(row.get("available_quantity"))
         if quantity is None:
@@ -234,30 +393,51 @@ def _available_chemicals(chemical_items, company_items, costs, warnings):
             quantity = max(ZERO, (capacity or ZERO) * (count or ZERO) - used)
         quantities[name] += quantity
         seen.add(name)
-    if "GLUE" not in seen:
-        for row in company_items or []:
-            name = _classify_chemical(row)
-            if name != "GLUE":
-                continue
-            quantity = _decimal(row.get("total"))
-            if quantity is None:
-                quantity = _first_quantity(row, ("daily_remaining_quantity", "loose_units"))
-            if quantity is not None:
-                quantities["GLUE"] += quantity
-                seen.add("GLUE")
-    missing = [name for name in AVAILABLE_CHEMICAL_NAMES if name not in seen]
+    non_kg_glue_units = set()
+    for row in company_items or []:
+        if _classify_chemical(row) != "GLUE":
+            continue
+        if not _is_kilogram_unit(row.get("unit")):
+            non_kg_glue_units.add(str(row.get("unit") or "unspecified"))
+            continue
+        quantity = _decimal(row.get("total"))
+        if quantity is None:
+            quantity = _first_quantity(row, ("daily_remaining_quantity", "loose_units"))
+        if quantity is not None:
+            quantities["GLUE"] += quantity
+            seen.add("GLUE")
+    missing = [
+        name for name in AVAILABLE_CHEMICAL_NAMES
+        if name != "GLUE" and name not in seen
+    ]
     if missing:
         warnings.append(
-            "No current ERP stock record was found for: " + ", ".join(missing) + "."
+            "No current Chemicals inventory record was found for: "
+            + ", ".join(missing)
+            + ". Verify the seed, code mapping and aliases."
         )
+    if "GLUE" not in seen:
+        if non_kg_glue_units:
+            warnings.append(
+                "GLUE is in Company Inventory but not in kg ("
+                + ", ".join(sorted(non_kg_glue_units))
+                + "); its reference cost cannot be applied without a verified conversion."
+            )
+        else:
+            warnings.append(
+                "No current Company Inventory record was found for GLUE. "
+                "Verify the seed, code mapping and aliases."
+            )
     rows = [
         {
             "name": name,
             "quantity_kg": _json_number(quantities[name]) if name in seen else None,
             "unit_cost": _json_number(costs[name]),
             "value": _json_number(quantities[name] * costs[name]) if name in seen else None,
+            "unit_basis": "kg",
             "unit_cost_note": (
-                "R 1,000 per 25 kg unit = R 40 per kg"
+                f"{_format_zar(costs[name])} per kg = "
+                f"{_format_zar(costs[name] * Decimal('25'))} per 25 kg unit"
                 if name == "GLUE" else ""
             ),
         }
@@ -314,7 +494,9 @@ def _available_fabric(company_items, costs, warnings):
     missing = [name for name in FABRIC_NAMES if name not in seen]
     if missing:
         warnings.append(
-            "No current ERP fabric-roll record was found for: " + ", ".join(missing) + "."
+            "No current Company Inventory fabric-roll record was found for: "
+            + ", ".join(missing)
+            + ". Verify the inventory seed, code mapping and aliases."
         )
     return [
         {
@@ -346,7 +528,10 @@ def _available_plastic(company_items, cost, warnings):
         quantity += current
         seen = True
     if not seen:
-        warnings.append("No current ERP Plastic roll record was found.")
+        warnings.append(
+            "No current Company Inventory Plastic roll record was found. "
+            "Verify the inventory seed, code mapping and aliases."
+        )
     return {
         "name": "Plastic",
         "received_rolls": None,
@@ -362,7 +547,9 @@ def _expense_report(financial, warnings):
     source_expenses = transactions.get("expenses") or []
     salary_rows = transactions.get("salaries") or []
     by_category = {name: ZERO for name in EXPENSE_CATEGORIES}
+    by_category_notes = {name: [] for name in EXPENSE_CATEGORIES}
     other = ZERO
+    other_notes = []
     missing_count = 0
     source_expense_total = ZERO
     has_expense_wages = False
@@ -395,10 +582,24 @@ def _expense_report(financial, warnings):
                 matched = "Truck Repairs"
         if matched:
             by_category[matched] += amount
+            note = next((
+                str(row.get(field)).strip()
+                for field in ("review_note", "revision_note", "notes", "note", "description", "reference")
+                if row.get(field) is not None and str(row.get(field)).strip()
+            ), "")
+            if note and note not in by_category_notes[matched]:
+                by_category_notes[matched].append(note)
             if matched == "Wages":
                 has_expense_wages = True
         else:
             other += amount
+            note = next((
+                str(row.get(field)).strip()
+                for field in ("review_note", "revision_note", "notes", "note", "description", "reference")
+                if row.get(field) is not None and str(row.get(field)).strip()
+            ), "")
+            if note and note not in other_notes:
+                other_notes.append(note)
     salary_total = ZERO
     for row in salary_rows:
         amount = _decimal(row.get("amount"))
@@ -415,13 +616,29 @@ def _expense_report(financial, warnings):
             by_category["Wages"] = salary_total
     if missing_count:
         warnings.append(f"{missing_count} operating expense or salary record(s) have no valid amount.")
-    rows = [
-        {"name": name, "amount": _json_number(by_category[name])}
-        for name in EXPENSE_CATEGORIES
-    ]
-    if other:
-        rows.append({"name": "Other Operating Expenses", "amount": _json_number(other)})
     salary_source_used = salary_total > 0 and not has_expense_wages
+    rows = []
+    for name in EXPENSE_CATEGORIES:
+        notes = by_category_notes[name]
+        if notes:
+            note = "; ".join(notes)
+        elif name == "Wages" and salary_source_used:
+            note = "Calculated payroll for selected period"
+        elif by_category[name] == ZERO:
+            note = "No expense entries in selected period"
+        else:
+            note = "Expenses recorded in selected period"
+        rows.append({
+            "name": name,
+            "amount": _json_number(by_category[name]),
+            "note": note,
+        })
+    if other:
+        rows.append({
+            "name": "Other Operating Expenses",
+            "amount": _json_number(other),
+            "note": "; ".join(other_notes) or "Expenses recorded in selected period",
+        })
     total = None if missing_count else source_expense_total + (
         salary_total if salary_source_used else ZERO
     )
@@ -446,12 +663,13 @@ def _check(warnings, checks, label, actual, expected):
         "difference": _json_number(difference),
     })
     if not passed:
-        warnings.append(f"{label} differs from its formula by R {difference:,.2f}.")
+        warnings.append(f"{label} differs from its formula by {_format_zar(difference)}.")
 
 
 def build_performance_report(
     financial, company_items, chemical_items, start_date, end_date, stock_ready_pcs=None,
     reference_unit_cost_versions=None,
+    owner_profit_formula_id=DEFAULT_OWNER_PROFIT_FORMULA_ID,
 ):
     financial = financial or {}
     summary = financial.get("summary") or {}
@@ -459,6 +677,16 @@ def build_performance_report(
     warnings = []
     notes = []
     checks = []
+    if not company_items:
+        warnings.append(
+            "Company Inventory returned no stock records. Verify the selected company, "
+            "inventory seed, code mapping and aliases."
+        )
+    if not chemical_items:
+        warnings.append(
+            "Chemicals inventory returned no stock records. Verify the selected company, "
+            "chemical seed, code mapping and aliases."
+        )
     reference = resolve_reference_cost_version(end_date, reference_unit_cost_versions)
     fabric_costs = {
         name: _decimal(value) for name, value in reference["fabric_per_roll"].items()
@@ -528,6 +756,16 @@ def build_performance_report(
     total_received_value = sum(
         (_decimal(row["value"]) or ZERO for row in chemicals_received), ZERO,
     ) if total_received_complete else None
+    if total_received_value is None:
+        warnings.append(
+            f"Chemicals Received is unavailable for {start_date} to {end_date}. "
+            "Verify the YYYY-MM-DD date filter and resolve incomplete GRV chemical quantities."
+        )
+    elif total_received_value == ZERO:
+        warnings.append(
+            f"Chemicals Received is {_format_zar(ZERO)} for {start_date} to {end_date}. "
+            "Verify the YYYY-MM-DD date filter and GRV chemical records/mappings."
+        )
     chemicals_received.append({
         "name": "Total Chemicals Received",
         "quantity_kg": _json_number(total_received_kg),
@@ -559,6 +797,17 @@ def build_performance_report(
     customer_outstanding = _report_amount(summary, "pending_payments")
     grv_value = _report_amount(summary, "grv")
     stock_ready = _report_amount(summary, "stock_value_zone2")
+    report_period = f"{start_date} to {end_date}"
+    if grv_value is None:
+        warnings.append(
+            f"GRV VALUE is unavailable for {report_period}. "
+            "Verify the YYYY-MM-DD date filter and resolve confirmed GRV records requiring review."
+        )
+    elif grv_value == ZERO:
+        warnings.append(
+            f"GRV VALUE is {_format_zar(ZERO)} for {report_period}. "
+            "Verify the YYYY-MM-DD date filter and confirmed GRV records."
+        )
     if summary.get("sales_status") == "incomplete":
         total_invoices = None
         warnings.append("Invoice history is incomplete; invoiced sales are unavailable.")
@@ -571,7 +820,14 @@ def build_performance_report(
     if summary.get("grv_manual_review_count", 0):
         grv_value = None
         warnings.append("Confirmed GRV totals require manual review; GRV Value is unavailable.")
-    if summary.get("stock_value_zone2_status") != "available":
+    stock_value_status = summary.get("stock_value_zone2_status")
+    if stock_value_status == "incomplete":
+        unpriced_count = summary.get("stock_value_zone2_unpriced_count", 0)
+        warnings.append(
+            "Stock Ready to Sell is a subtotal at confirmed selling prices; "
+            f"{unpriced_count} stock item(s) lack a confirmed active price."
+        )
+    elif stock_value_status != "available":
         stock_ready = None
         warnings.append("Stock Ready to Sell is restricted or incomplete.")
     reported_expenses = _report_amount(summary, "expenses")
@@ -586,20 +842,151 @@ def build_performance_report(
                 warnings, checks, "Calculated wage details match ERP salary total",
                 salary_total, reported_salaries,
             )
+    if total_expenses is None:
+        warnings.append(
+            f"Operating Expenses total is unavailable for {report_period}. "
+            "Review operating expense and salary records with missing amounts."
+        )
+    elif total_expenses == ZERO:
+        warnings.append(
+            f"Operating Expenses total is {_format_zar(ZERO)} for {report_period}. "
+            "Verify the YYYY-MM-DD date filter and expense records."
+        )
+    for row in expense_rows:
+        if _decimal(row["amount"]) == ZERO:
+            warnings.append(
+                f"{row['name']} is {_format_zar(ZERO)} for {report_period}. "
+                "Verify whether the period contains no activity or records were excluded by the date filter."
+            )
 
     chemicals_available = total_chemical_available_value
-    remaining_material = (
-        _round(chemicals_available + fabric_total_available_value + plastic_total_available_value)
+    has_known_chemical_value = any(
+        row["name"] != "Total Available Chemical & Glue" and row["value"] is not None
+        for row in available_chemicals
+    )
+    known_chemical_available_value = sum(
+        (
+            _decimal(row["value"]) for row in available_chemicals
+            if row["name"] != "Total Available Chemical & Glue" and row["value"] is not None
+        ),
+        ZERO,
+    )
+    remaining_chemical_value = (
+        chemicals_available
         if chemicals_available is not None
+        else known_chemical_available_value if has_known_chemical_value else None
+    )
+    if remaining_chemical_value is not None and chemicals_available is None:
+        warnings.append(
+            "Remaining Chemical is a partial subtotal; one or more live chemical balances are unavailable."
+        )
+    has_known_fabric_value = any(
+        row["name"] != "Total Fabric" and row["available_value"] is not None
+        for row in fabric_rows
+    )
+    known_fabric_available_value = sum(
+        (_decimal(row["available_value"]) for row in fabric_rows
+         if row["name"] != "Total Fabric" and row["available_value"] is not None),
+        ZERO,
+    )
+    known_material_values = [
+        value for value in (
+            known_chemical_available_value if has_known_chemical_value else None,
+            known_fabric_available_value if has_known_fabric_value else None,
+            plastic_total_available_value,
+        ) if value is not None
+    ]
+    remaining_material_complete = (
+        total_chemical_available_value is not None
         and fabric_total_available_value is not None
         and plastic_total_available_value is not None
-        else None
     )
+    remaining_material = (
+        _round(sum(known_material_values, ZERO)) if known_material_values else None
+    )
+    if remaining_material is not None and not remaining_material_complete:
+        warnings.append(
+            "Remaining Material is a partial subtotal; one or more live material balances are unavailable."
+        )
     company_capital = (
-        _round(stock_ready + chemicals_available + remaining_material)
-        if stock_ready is not None and chemicals_available is not None and remaining_material is not None
+        _round(stock_ready + remaining_material)
+        if stock_ready is not None and remaining_material is not None
         else None
     )
+    wages = next(
+        (_decimal(row["amount"]) for row in expense_rows if row["name"] == "Wages"),
+        None,
+    )
+    expenses_excluding_wages = (
+        _round(total_expenses - wages)
+        if total_expenses is not None and wages is not None and total_expenses >= wages
+        else None
+    )
+    owner_profit_formula = calculate_owner_profit_formula(
+        owner_profit_formula_id,
+        {
+            "customer_outstanding": customer_outstanding,
+            "payments_received": payments_received,
+            "stock_ready_to_sell": stock_ready,
+            "company_capital": company_capital,
+            "invoiced": total_invoices,
+            "expenses_excluding_wages": expenses_excluding_wages,
+            "total_expenses": total_expenses if expenses_complete else None,
+            "grv_value": grv_value,
+            "wages": wages,
+            "remaining_material": remaining_material,
+        },
+    )
+    owner_profit = _decimal(owner_profit_formula["value"])
+    if not expenses_complete:
+        owner_profit = None
+        owner_profit_formula["value"] = None
+    formula_component_values = [
+        _decimal(component["value"])
+        for component in owner_profit_formula["components"]
+    ]
+    owner_profit_expected = (
+        _round(sum(
+            (
+                amount if component["sign"] == "+" else -amount
+                for amount, component in zip(
+                    formula_component_values, owner_profit_formula["components"],
+                )
+            ),
+            ZERO,
+        ))
+        if all(value is not None for value in formula_component_values)
+        else None
+    )
+    if owner_profit is None:
+        if total_expenses is not None and wages is not None and expenses_excluding_wages is None:
+            warnings.append(
+                "OWNER PROFIT is unavailable because Wages exceed Total Expenses; review payroll and expense records."
+            )
+        else:
+            warnings.append(
+                f"{owner_profit_formula['name']} is unavailable because one or more required report values are incomplete."
+            )
+    formula_audit_warnings = []
+    formula_notes = []
+    if owner_profit_formula["id"] == DEFAULT_OWNER_PROFIT_FORMULA_ID:
+        if wages not in (None, ZERO):
+            formula_audit_warnings.append(
+                "OWNER PROFIT wage check: Wages are included in Total Expenses and are excluded from its expense subtotal before the separate Wages deduction."
+            )
+        formula_audit_warnings.append(
+            "OWNER PROFIT capital check: Stock Ready to Sell is added separately as requested, although Company Capital already includes Stock Ready to Sell and Remaining Material (including Remaining Chemical & Glue)."
+        )
+        formula_notes.extend([
+            "Custom Owner Formula adds Sending Invoice and subtracts GRV Value; the dashboard breakdown and PDF arithmetic check use these same signs.",
+            "OWNER PROFIT excludes the Wages line from Total Expenses, then subtracts Wages separately so salaries are deducted once.",
+            "OWNER PROFIT adds Stock Ready to Sell and Company Capital separately as requested; Company Capital already includes Stock Ready to Sell and Remaining Material, including Remaining Chemical & Glue.",
+        ])
+    elif owner_profit_formula["id"] == "owner_profit_no_double_count_net":
+        formula_notes.append(
+            "OWNER PROFIT nets Stock Ready to Sell out of Company Capital before combining them, preventing the stock balance from being counted twice."
+        )
+    warnings.extend(formula_audit_warnings)
 
     profit1 = (
         _round(total_invoices - grv_value - total_expenses)
@@ -625,20 +1012,22 @@ def build_performance_report(
     _check(
         warnings, checks, "Remaining Material = Chemicals & Glue + Fabric + Plastic",
         remaining_material,
-        _round(chemicals_available + fabric_total_available_value + plastic_total_available_value)
-        if chemicals_available is not None
-        and fabric_total_available_value is not None
-        and plastic_total_available_value is not None else None,
+        _round(sum(known_material_values, ZERO)) if known_material_values else None,
     )
     _check(
         warnings, checks, "Live fabric inventory vs. base report snapshot",
         fabric_total_available_value, REFERENCE_SAMPLE["available_fabric"],
     )
     _check(
-        warnings, checks, "Company Capital = Stock + Chemicals + Remaining Material",
+        warnings, checks, "Company Capital (Net / Reconciled) = Stock + Remaining Material",
         company_capital,
-        _round(stock_ready + chemicals_available + remaining_material)
-        if stock_ready is not None and chemicals_available is not None and remaining_material is not None else None,
+        _round(stock_ready + remaining_material)
+        if stock_ready is not None and remaining_material is not None else None,
+    )
+    _check(
+        warnings, checks,         f"{owner_profit_formula['name']} applies its selected formula",
+        owner_profit,
+        owner_profit_expected,
     )
     _check(
         warnings, checks, "Profit 1 = Invoiced Sales - GRV - Expenses",
@@ -695,14 +1084,15 @@ def build_performance_report(
         "Revision note: Home Expenses uses the corrected R 37.087,00 figure; the crossed-out R 31.487,00 is not used."
     )
     notes.append(
-        "Glue note: the source wording is inconsistent. This report applies R 40,00/kg, equivalent to R 1.000,00 per 25 kg unit."
+        "GLUE reference cost is R 40,00 per kg; 25 kg therefore values at R 1.000,00. GLUE inventory quantities are in kg."
     )
     notes.append(
-        "Remaining Material includes available fabric and plastic rolls plus Remaining Chemical & Glue. GLUE stays in the chemical section."
+        "Remaining Material includes Remaining Chemical & Glue, available fabric and plastic. Each component is counted once."
     )
     notes.append(
-        "Company Capital follows the requested formula and therefore includes Remaining Chemical both directly and inside Remaining Material."
+        "Company Capital (Net / Reconciled) = Stock Ready to Sell + Remaining Material; chemical, glue, fabric and plastic are counted once."
     )
+    notes.extend(formula_notes)
     configured_versions = [*REFERENCE_UNIT_COSTS, *(reference_unit_cost_versions or [])]
     if not any(str(version.get("valid_from") or "") <= end_date for version in configured_versions):
         warnings.append(
@@ -721,6 +1111,7 @@ def build_performance_report(
             "chemicals_per_kg": {
                 name: _json_number(value) for name, value in chemical_costs.items()
             },
+            "unit_basis": dict(reference["unit_basis"]),
         },
         "kpis": {
             "invoiced": _json_number(total_invoices),
@@ -729,7 +1120,7 @@ def build_performance_report(
             "grv_value": _json_number(grv_value),
             "stock_ready_to_sell": _json_number(stock_ready),
             "stock_ready_pcs": _json_number(_decimal(stock_ready_pcs)),
-            "remaining_chemical": _json_number(chemicals_available),
+            "remaining_chemical": _json_number(remaining_chemical_value),
             "remaining_material": _json_number(remaining_material),
             "company_capital": _json_number(company_capital),
         },
@@ -771,12 +1162,26 @@ def build_performance_report(
             "total_available_kg": _json_number(total_chemical_available_kg),
             "total_available_value": _json_number(total_chemical_available_value),
         },
+        "material_status": (
+            "unavailable" if remaining_material is None
+            else "available" if remaining_material_complete
+            else "partial"
+        ),
+        "chemical_status": (
+            "unavailable" if remaining_chemical_value is None
+            else "available" if chemicals_available is not None
+            else "partial"
+        ),
         "profit": {
             "invoiced": _json_number(profit1),
             "collected": _json_number(profit1_collected),
             "comprehensive_invoiced": _json_number(profit2),
             "comprehensive_collected": _json_number(profit2_collected),
+            "owner_profit": _json_number(owner_profit),
+            "owner_expenses_excluding_wages": _json_number(expenses_excluding_wages),
+            "owner_wages": _json_number(wages),
         },
+        "owner_profit_formula": owner_profit_formula,
         "audit": {
             "status": "warning" if warnings else "pass",
             "warnings": warnings,
@@ -788,6 +1193,7 @@ def build_performance_report(
             "profit_1b": "Profit 1B uses collected payments instead of invoiced sales, with the same GRV and expense deductions.",
             "profit_2": "Profit 2 adds current Stock Ready to Sell and all Remaining Material to Profit 1.",
             "profit_2b": "Profit 2B adds current Stock Ready to Sell and all Remaining Material to Profit 1B.",
-            "capital": "Company Capital follows the requested formula: Stock Ready to Sell + Remaining Chemical + Remaining Material. Remaining Material already includes chemicals and glue, so that component is intentionally counted twice.",
+            "owner_profit": owner_profit_formula["expression"],
+            "capital": "Company Capital (Net / Reconciled) = Stock Ready to Sell + Remaining Material. Remaining Material contains Remaining Chemical & Glue, fabric and plastic, each counted once.",
         },
     }

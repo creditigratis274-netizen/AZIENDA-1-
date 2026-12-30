@@ -8,10 +8,14 @@ import { useAuth } from "@/context/AuthContext";
 import { Card, Btn, Input, Select, Badge, Modal, Empty } from "@/components/common";
 import { Boxes, Plus, ArrowUpDown, History, Undo2, Trash2, Search, X, ChevronDown, Download, Pencil } from "lucide-react";
 import { listViewState, loadListRequest } from "@/lib/listRequest.mjs";
-import { PRODUCT_RANGE_SECTIONS, REPORT_PRODUCT_NAMES, normalizeReportValue } from "@/lib/stockRangeReport.mjs";
+import { REPORT_PRODUCT_NAMES } from "@/lib/stockRangeReport.mjs";
 import { drawStockRangeReportPdf } from "@/lib/stockRangeReportPdf.mjs";
 import { canonicalStockProduct, deduplicateStockRows, normalizeStockLabel, uniqueStockCategories } from "@/lib/stockCatalog.mjs";
-import { DAILY_STOCK_ENTRY_LEFT_ROWS, DAILY_STOCK_ENTRY_RIGHT_ROWS } from "@/lib/dailyStockEntry.mjs";
+import {
+  DAILY_STOCK_CARD_TABLES,
+  DAILY_STOCK_ENTRY_LEFT_ROWS,
+  DAILY_STOCK_ENTRY_RIGHT_ROWS,
+} from "@/lib/dailyStockEntry.mjs";
 import { drawStockCardPdf } from "@/lib/stockCardPdf.mjs";
 
 const ProductIdentificationManager = lazy(() => import("@/components/ProductIdentificationManager"));
@@ -30,10 +34,6 @@ const STOCK_CATEGORY = {
   "Ribbon Pink": ["Ribbon Pink", "Ribbon"],
 };
 
-const DAILY_STOCK_CARD_TABLES = [
-  { rows: DAILY_STOCK_ENTRY_LEFT_ROWS, x: 29, columns: [0, 38, 146, 250, 347] },
-  { rows: DAILY_STOCK_ENTRY_RIGHT_ROWS, x: 384, columns: [0, 37, 145, 249, 347] },
-];
 const CHECKED_STOCK_CARD_PRODUCTS = {
   SIMPLE: "Simple",
   RIBBON: "Ribbon Pink",
@@ -50,7 +50,7 @@ function DailyStockJobOrderArtwork() {
       viewBox="0 0 768 823"
       role="img"
       aria-label="SUPER IQ FOAM - JOB ORDER CARD / DAILY REPORT"
-      className="block h-auto w-full select-none"
+      className="absolute inset-0 h-full w-full select-none"
       xmlns="http://www.w3.org/2000/svg"
     >
       <rect width="768" height="823" fill="#fff" />
@@ -421,35 +421,30 @@ export default function Stock() {
       setCheckedStockSaving(false);
     }
   };
-  const getRangeReportQuantity = (description, size) => {
-    const descriptionKey = normalizeReportValue(description);
-    const nameAliases = {
-      simple: ["simple", "standard", "simplemixcolor", "mixcolor"],
-      ribbon: ["ribbonblack", "ribbonbalck", "black", "ribbonpink", "ribbon"],
-      strongboy: ["strongboy"],
-      uncovered: ["uncovered", "uncoveredblue", "uncoveredblue16density"],
-      candy: ["candy"],
-      black: ["ribbonblack", "ribbonbalck", "black"],
-    }[descriptionKey];
-    if (!nameAliases) return "";
-    const names = new Set(nameAliases);
-    const matches = canonicalStock.filter((item) =>
-      names.has(normalizeReportValue(item.product))
-      && normalizeReportValue(item.size) === normalizeReportValue(size)
+  const getStockCardQuantity = (description, size) => {
+    const product = CHECKED_STOCK_CARD_PRODUCTS[description];
+    if (!product) return "";
+    const stock = canonicalStock.find((item) =>
+      normalizeStockLabel(canonicalStockProduct(item.product)) === normalizeStockLabel(product)
+      && normalizeCardSize(item.size) === normalizeCardSize(size)
     );
-    if (!matches.length) return "";
-    const quantity = matches.reduce((total, item) => total + Number(item.current || 0), 0);
-    return quantity.toLocaleString(undefined, { maximumFractionDigits: 2 });
+    if (!stock) return "";
+    return Number(stock.current || 0).toLocaleString(undefined, { maximumFractionDigits: 2 });
   };
   const downloadRangeReport = async ({ blank = false } = {}) => {
     if (downloadingRangeReport) return;
     setDownloadingRangeReport(true);
     try {
       const { jsPDF } = await import("jspdf");
-      const pdf = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
-      drawStockRangeReportPdf(pdf, PRODUCT_RANGE_SECTIONS, {
+      const sheetWidth = 210;
+      const pdf = new jsPDF({
+        orientation: "portrait",
+        unit: "mm",
+        format: [sheetWidth, sheetWidth * 823 / 768],
+      });
+      drawStockRangeReportPdf(pdf, {
         blank,
-        getQuantity: getRangeReportQuantity,
+        getQuantity: getStockCardQuantity,
       });
       pdf.save(blank ? "superiqfoam-stock-calculation-sheet.pdf" : "superiqfoam-current-stock.pdf");
       toast.success(blank ? "Stock calculation sheet downloaded" : "Current stock PDF downloaded");
@@ -1151,7 +1146,7 @@ export default function Stock() {
             </div>
 
             <div className="overflow-x-auto">
-              <div className="daily-job-card relative mx-auto w-full" data-testid="daily-job-order-card">
+              <div className="relative mx-auto h-[823px] w-[768px] overflow-hidden" data-testid="daily-job-order-card">
                 <DailyStockJobOrderArtwork />
                 <input
                   type="date"
@@ -1160,7 +1155,8 @@ export default function Stock() {
                   onChange={(event) => {
                     if (event.target.value) void openDailyCountSheet(event.target.value);
                   }}
-                  className="daily-card-date-input"
+                  className="absolute z-10 border-0 bg-transparent px-1 text-[10px] font-semibold text-slate-800 outline-none focus:ring-1 focus:ring-blue-500"
+                  style={{ left: "76.95%", top: "2.79%", width: "19.4%", height: "2.67%" }}
                   aria-label="Production date"
                   data-testid="daily-stock-entry-date"
                 />
@@ -1182,7 +1178,7 @@ export default function Stock() {
                             ? { ...item, made_today_input: event.target.value.replace(/\D/g, "") }
                             : item),
                         }))}
-                        className="daily-card-quantity-input"
+                        className="absolute z-10 border-0 bg-transparent px-1 text-right text-[11px] font-semibold leading-none text-slate-900 outline-none focus:bg-white/80 focus:ring-1 focus:ring-inset focus:ring-primary"
                         style={{
                           left: `${(tableIndex === 0 ? 327 : 681) / 768 * 100}%`,
                           top: `${(85 + rowIndex * rowPitch + 1) / 823 * 100}%`,
@@ -1298,13 +1294,14 @@ export default function Stock() {
                   Enter the physically verified quantities in the job order card. Leave unchecked items blank; 0 sets that stock quantity to zero.
                 </p>
                 <div className="overflow-x-auto">
-                  <div className="daily-job-card relative mx-auto w-full" data-testid="checked-stock-job-order-card">
+                  <div className="relative mx-auto h-[823px] w-[768px] overflow-hidden" data-testid="checked-stock-job-order-card">
                     <DailyStockJobOrderArtwork />
                     <input
                       type="date"
                       value={today()}
                       disabled
-                      className="daily-card-date-input"
+                      className="absolute z-10 border-0 bg-transparent px-1 text-[10px] font-semibold text-slate-800 outline-none"
+                      style={{ left: "76.95%", top: "2.79%", width: "19.4%", height: "2.67%" }}
                       aria-label="Checked stock date"
                     />
                     {DAILY_STOCK_CARD_TABLES.map(({ rows }, tableIndex) =>
@@ -1324,7 +1321,7 @@ export default function Stock() {
                               "verified_quantity",
                               event.target.value.replace(/\D/g, ""),
                             )}
-                            className="daily-card-quantity-input"
+                            className="absolute z-10 border-0 bg-transparent px-1 text-right text-[11px] font-semibold leading-none text-slate-900 outline-none focus:bg-white/80 focus:ring-1 focus:ring-inset focus:ring-primary"
                             style={{
                               left: `${(tableIndex === 0 ? 327 : 681) / 768 * 100}%`,
                               top: `${(85 + rowIndex * rowPitch + 1) / 823 * 100}%`,

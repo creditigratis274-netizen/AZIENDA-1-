@@ -12,6 +12,12 @@ import {
   validateDashboardResponse,
 } from "@/lib/dashboardFinancial.mjs";
 import {
+  applyOwnerProfitFormula,
+  calculateOwnerProfitFormula,
+  DEFAULT_OWNER_PROFIT_FORMULA_ID,
+  OWNER_PROFIT_FORMULAS,
+} from "@/lib/ownerProfitFormula.mjs";
+import {
   Receipt, Wallet, AlertTriangle, Boxes, Plus, UserPlus, CreditCard,
   PackagePlus, Factory, CalendarCheck, TrendingUp, ArrowRight, Banknote, ClipboardList, LockKeyhole,
   Pencil, Trash2,
@@ -124,29 +130,45 @@ const KPI_SPARKLINES = {
   zigzag: "M0 39C18 38 29 19 47 20S78 48 98 48S128 25 148 25S178 48 196 40S212 29 220 27",
 };
 
-function KPI({ title, value, icon: Icon, tint, onClick, comparison, sparkline = "default" }) {
+function KPI({ title, value, icon: Icon, tint, onClick, comparison, caption, sparkline = "default" }) {
   const sparklinePath = KPI_SPARKLINES[sparkline] || KPI_SPARKLINES.default;
   return (
     <div className="transition-transform duration-150 ease-out hover:-translate-y-0.5 active:scale-[0.995]">
-      <Card className="premium-card group p-5 cursor-pointer border-l-2 border-l-transparent hover:border-l-primary hover:shadow-md transition-all" onClick={onClick} data-testid={`kpi-${title.toLowerCase().replace(/\s/g, "-")}`}>
-        <div className="relative z-10 flex items-start justify-between">
-          <div>
-            <p className="text-[10px] font-bold text-slate-500 uppercase tracking-[0.13em]">{title}</p>
-            <p className="text-2xl font-semibold text-slate-900 mt-2 font-mono tabular-nums">{value}</p>
-            {comparison && <p className="mt-1 text-[11px] text-slate-500">{comparison}</p>}
+      <button
+        type="button"
+        onClick={onClick}
+        className="block w-full rounded-lg text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+        data-testid={`kpi-${title.toLowerCase().replace(/\s/g, "-")}`}
+      >
+        <Card className="premium-card group p-5 cursor-pointer border-l-2 border-l-transparent hover:border-l-primary hover:shadow-md transition-all">
+          <div className="relative z-10 flex items-start justify-between">
+            <div>
+              <p className="text-[10px] font-bold text-slate-500 uppercase tracking-[0.13em]">{title}</p>
+              <p className="text-2xl font-semibold text-slate-900 mt-2 font-mono tabular-nums">{value}</p>
+              {comparison && <p className="mt-1 text-[11px] text-slate-500">{comparison}</p>}
+              {caption && <p className="mt-1 text-[11px] font-semibold text-sky-700">{caption}</p>}
+            </div>
+            <div className={`h-10 w-10 rounded-md flex items-center justify-center transition-transform group-hover:translate-y-[-2px] ${tint}`}>
+              <Icon size={19} strokeWidth={1.8} />
+            </div>
           </div>
-          <div className={`h-10 w-10 rounded-md flex items-center justify-center transition-transform group-hover:translate-y-[-2px] ${tint}`}>
-            <Icon size={19} strokeWidth={1.8} />
-          </div>
-        </div>
-        <svg className={`dashboard-kpi-sparkline dashboard-kpi-sparkline-${sparkline}`} viewBox="0 0 220 70" preserveAspectRatio="none" aria-hidden="true">
-          <path d={`${sparklinePath}L220 70H0Z`} />
-          <path className="dashboard-kpi-sparkline-glow" d={sparklinePath} />
-          <path d={sparklinePath} />
-        </svg>
-      </Card>
+          <svg className={`dashboard-kpi-sparkline dashboard-kpi-sparkline-${sparkline}`} viewBox="0 0 220 70" preserveAspectRatio="none" aria-hidden="true">
+            <path d={`${sparklinePath}L220 70H0Z`} />
+            <path className="dashboard-kpi-sparkline-glow" d={sparklinePath} />
+            <path d={sparklinePath} />
+          </svg>
+        </Card>
+      </button>
     </div>
   );
+}
+
+function formatOwnerProfitMoney(value) {
+  if (value == null || !Number.isFinite(Number(value))) return "Unavailable";
+  return `R ${Number(value).toLocaleString("it-IT", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
 }
 
 function Section({ title, icon: Icon, children, action }) {
@@ -207,11 +229,19 @@ export default function Dashboard() {
   const nav = useNavigate();
   const { user } = useAuth();
   const dedicatedDomain = dedicatedCompanyDomain();
+  const isSuperIqFoamDashboard = user?.company_id?.toLowerCase() === "superiqfoam"
+    || dedicatedDomain?.companyId?.toLowerCase() === "superiqfoam";
   const [d, setD] = useState(null);
   const period = "month";
   const [loadingError, setLoadingError] = useState("");
   const [reload, setReload] = useState(0);
   const financialRequestId = useRef(0);
+  const [ownerProfitReport, setOwnerProfitReport] = useState(null);
+  const [ownerProfitReportLoading, setOwnerProfitReportLoading] = useState(false);
+  const [ownerProfitReportError, setOwnerProfitReportError] = useState("");
+  const [ownerFormulaSelectorOpen, setOwnerFormulaSelectorOpen] = useState(false);
+  const [ownerFormulaDraftId, setOwnerFormulaDraftId] = useState(DEFAULT_OWNER_PROFIT_FORMULA_ID);
+  const [ownerFormulaSaving, setOwnerFormulaSaving] = useState(false);
   const [workers, setWorkers] = useState([]);
   const [workerListLoading, setWorkerListLoading] = useState(false);
   const [workerListError, setWorkerListError] = useState("");
@@ -298,6 +328,40 @@ export default function Dashboard() {
     };
   }, [reload]);
 
+  useEffect(() => {
+    if (!isSuperIqFoamDashboard || !d?.period_start || !d?.period_end) {
+      setOwnerProfitReport(null);
+      setOwnerProfitReportError("");
+      setOwnerProfitReportLoading(false);
+      return undefined;
+    }
+    let active = true;
+    setOwnerProfitReport(null);
+    setOwnerProfitReportError("");
+    setOwnerProfitReportLoading(true);
+    api.getUncached("/reports/performance", {
+      start_date: d.period_start,
+      end_date: d.period_end,
+      company_id: "superiqfoam",
+    }).then((report) => {
+      if (active) {
+        setOwnerProfitReport(report);
+        setOwnerFormulaDraftId(
+          report.owner_profit_formula?.id
+            || report.owner_profit_setting?.owner_profit_formula_id
+            || DEFAULT_OWNER_PROFIT_FORMULA_ID,
+        );
+      }
+    }).catch((error) => {
+      if (active) setOwnerProfitReportError(apiError(error));
+    }).finally(() => {
+      if (active) setOwnerProfitReportLoading(false);
+    });
+    return () => {
+      active = false;
+    };
+  }, [d?.period_start, d?.period_end, isSuperIqFoamDashboard]);
+
   if (!d && loadingError) return (
     <div className="rounded-xl border border-red-200 bg-red-50 p-5" role="alert">
       <p className="font-semibold text-red-800">Dashboard could not be loaded.</p>
@@ -314,6 +378,13 @@ export default function Dashboard() {
 
   const periodProfit = d.period_profit || {};
   const previousProfit = d.previous_period_profit || {};
+  const activeOwnerProfitFormula = ownerProfitReport
+    ? ownerProfitReport.owner_profit_formula || calculateOwnerProfitFormula(
+      ownerProfitReport,
+      ownerProfitReport.owner_profit_setting?.owner_profit_formula_id
+        || DEFAULT_OWNER_PROFIT_FORMULA_ID,
+    )
+    : null;
   const comparison = (value, previous, status, previousStatus) => compareDashboardAmounts(
     value,
     previous,
@@ -323,6 +394,50 @@ export default function Dashboard() {
   const periodRange = `${fmtDate(d.period_start)} – ${fmtDate(d.period_end)}`;
   const previousRange = `${fmtDate(d.previous_period_start)} – ${fmtDate(d.previous_period_end)}`;
   const empty = (t) => <p className="text-sm text-slate-400 py-3">{t}</p>;
+  const openOwnerFormulaSelector = () => {
+    setOwnerFormulaSelectorOpen(true);
+    if (!isSuperIqFoamDashboard) {
+      setOwnerProfitReportError("Formula selection is available only in the SUPERIQFOAM workspace.");
+      return;
+    }
+    if (!ownerProfitReport) {
+      setOwnerFormulaDraftId(DEFAULT_OWNER_PROFIT_FORMULA_ID);
+      if (ownerProfitReportError) setReload((value) => value + 1);
+      return;
+    }
+    setOwnerFormulaDraftId(activeOwnerProfitFormula?.id || DEFAULT_OWNER_PROFIT_FORMULA_ID);
+  };
+  const applyOwnerFormulaSelection = async () => {
+    if (!ownerProfitReport || ownerFormulaSaving) return;
+    const previousReport = ownerProfitReport;
+    setOwnerProfitReport(applyOwnerProfitFormula(previousReport, ownerFormulaDraftId));
+    setOwnerFormulaSaving(true);
+    try {
+      const saved = await api.put("/reports/performance/settings", {
+        company_id: "superiqfoam",
+        owner_profit_formula_id: ownerFormulaDraftId,
+      });
+      setOwnerProfitReport((current) => current ? {
+        ...current,
+        owner_profit_setting: {
+          ...current.owner_profit_setting,
+          owner_profit_formula_id: saved.owner_profit_formula_id,
+          updated_by: saved.updated_by,
+          updated_at: saved.updated_at,
+        },
+      } : current);
+      setOwnerFormulaSelectorOpen(false);
+      toast.success(`${saved.selected_formula.name} applied and saved.`);
+    } catch (error) {
+      setOwnerProfitReport(previousReport);
+      toast.error(`Could not save Owner Profit formula: ${apiError(error)}`);
+    } finally {
+      setOwnerFormulaSaving(false);
+    }
+  };
+  const ownerFormulaPreviewReport = ownerProfitReport && ownerFormulaSelectorOpen
+    ? applyOwnerProfitFormula(ownerProfitReport, ownerFormulaDraftId)
+    : null;
   const saveWorker = async (event) => {
     event.preventDefault();
     if (workerSaving) return;
@@ -897,8 +1012,33 @@ export default function Dashboard() {
           <KPI title="GRV Purchases" value={formatDashboardAmount(periodProfit.grv_expenses, periodProfit.grv_status)} comparison={comparison(periodProfit.grv_expenses, previousProfit.grv_expenses, periodProfit.grv_status, previousProfit.grv_status)} icon={Boxes} tint="bg-indigo-50 text-indigo-600" onClick={() => nav("/grv")} sparkline="zigzag" />
           <KPI title="Calculated Salaries" value={formatDashboardAmount(periodProfit.salaries, periodProfit.salaries_status)} comparison={comparison(periodProfit.salaries, previousProfit.salaries, periodProfit.salaries_status, previousProfit.salaries_status)} icon={Banknote} tint="bg-amber-50 text-amber-600" onClick={() => nav("/attendance")} sparkline="down" />
           <KPI title="Expenses" value={formatDashboardAmount(periodProfit.expenses, periodProfit.expenses_status)} comparison={comparison(periodProfit.expenses, previousProfit.expenses, periodProfit.expenses_status, previousProfit.expenses_status)} icon={Banknote} tint="bg-orange-50 text-orange-600" onClick={() => nav("/expenses")} sparkline="down" />
-          <KPI title="OWNER PROFIT" value={formatDashboardAmount(periodProfit.profit, periodProfit.profit_status)} comparison={comparison(periodProfit.profit, previousProfit.profit, periodProfit.profit_status, previousProfit.profit_status)} icon={Wallet} tint={periodProfit.profit < 0 ? "bg-red-50 text-red-600" : "bg-emerald-50 text-emerald-700"} onClick={() => nav("/expenses")} sparkline="up" />
+          <KPI
+            title="OWNER PROFIT"
+            value={isSuperIqFoamDashboard
+              ? ownerProfitReport
+                ? formatOwnerProfitMoney(activeOwnerProfitFormula?.value)
+                : ownerProfitReportLoading ? "Loading..." : "Unavailable"
+              : formatDashboardAmount(periodProfit.profit, periodProfit.profit_status)}
+            comparison={!isSuperIqFoamDashboard
+              ? comparison(periodProfit.profit, previousProfit.profit, periodProfit.profit_status, previousProfit.profit_status)
+              : undefined}
+            caption={isSuperIqFoamDashboard
+              ? activeOwnerProfitFormula?.name || (ownerProfitReportLoading ? "Loading formula..." : "Formula unavailable")
+              : undefined}
+              icon={Wallet}
+            tint={(activeOwnerProfitFormula?.value ?? periodProfit.profit) < 0
+              ? "bg-red-50 text-red-600"
+              : "bg-emerald-50 text-emerald-700"}
+            onClick={openOwnerFormulaSelector}
+            sparkline="up"
+          />
         </div>
+        {isSuperIqFoamDashboard && ownerProfitReportError && (
+          <p role="alert" className="mt-2 flex flex-wrap items-center gap-2 text-xs text-amber-800" data-testid="dashboard-owner-profit-error">
+            Could not load the SUPER IQ-FOAM Owner Profit formula: {ownerProfitReportError}
+            <button type="button" onClick={() => setReload((value) => value + 1)} className="font-semibold underline">Retry</button>
+          </p>
+        )}
         {!!periodProfit.grv_manual_review_count && <p className="mt-2 text-xs text-amber-800" role="status">
           {periodProfit.grv_manual_review_count} confirmed GRV(s) without a valid Total Including VAT are excluded from financial totals and need manual review.
         </p>}
@@ -921,8 +1061,96 @@ export default function Dashboard() {
         {periodProfit.profit_status === "partial" && !!periodProfit.profit_excluded_reasons?.length && <p className="mt-2 text-xs text-amber-800" role="status">
           OWNER PROFIT is calculated from available values; {periodProfit.profit_excluded_reasons.join("; ")}. Missing amounts were not estimated.
         </p>}
-        <p className="mt-2 text-xs text-slate-400">OWNER PROFIT = Outstanding Balances + Payments Received + Stock Value − Sales − Expenses − GRV − Salaries.</p>
+        <p className="mt-2 break-words text-xs text-slate-400">
+          {isSuperIqFoamDashboard && activeOwnerProfitFormula
+            ? `OWNER PROFIT formula: ${activeOwnerProfitFormula.expression}`
+            : isSuperIqFoamDashboard
+              ? "OWNER PROFIT formula is loading or unavailable."
+              : "OWNER PROFIT = Outstanding Balances + Payments Received + Stock Value − Sales − Expenses − GRV − Salaries."}
+        </p>
       </section>
+      {ownerFormulaSelectorOpen && (
+        <Modal
+          open={ownerFormulaSelectorOpen}
+          onClose={() => !ownerFormulaSaving && setOwnerFormulaSelectorOpen(false)}
+          title="Owner Profit Formula Selector"
+          wide
+        >
+          <div data-testid="owner-profit-formula-modal">
+            <p className="text-sm text-slate-600">
+              Dashboard period: {d.period_start} — {d.period_end}. Choose and preview a formula before saving it for the dashboard and Performance Report PDF.
+            </p>
+            <fieldset className="mt-4 space-y-2">
+              <legend className="mb-2 text-sm font-bold text-slate-800">Available formulas</legend>
+              {OWNER_PROFIT_FORMULAS.map((formula, index) => (
+                <label key={formula.id} className={`flex cursor-pointer gap-3 rounded-lg border p-3 ${ownerFormulaDraftId === formula.id ? "border-sky-400 bg-sky-50" : "border-slate-200 hover:bg-slate-50"}`}>
+                  <input
+                    type="radio"
+                    name="owner-profit-formula-dashboard"
+                    value={formula.id}
+                    checked={ownerFormulaDraftId === formula.id}
+                    onChange={() => setOwnerFormulaDraftId(formula.id)}
+                    disabled={!ownerProfitReport}
+                    className="mt-1"
+                    data-testid={`owner-profit-formula-option-${formula.id}`}
+                  />
+                  <span className="min-w-0">
+                    <span className="block font-semibold text-slate-900">
+                      {formula.name}{index === 0 ? " · Default" : ""}
+                    </span>
+                    <span className="mt-1 block break-words text-xs text-slate-600">{formula.expression}</span>
+                  </span>
+                </label>
+              ))}
+            </fieldset>
+            {!ownerProfitReport && (
+              <p role={ownerProfitReportError ? "alert" : "status"} className={`mt-4 rounded-lg border p-3 text-sm ${ownerProfitReportError ? "border-red-200 bg-red-50 text-red-700" : "border-slate-200 bg-slate-50 text-slate-600"}`}>
+                {ownerProfitReportError
+                  ? `Could not load preview values: ${ownerProfitReportError}`
+                  : "Loading dashboard-period values for the formula preview..."}
+                {ownerProfitReportError && isSuperIqFoamDashboard && <button type="button" onClick={() => setReload((value) => value + 1)} className="ml-2 font-semibold underline">Retry</button>}
+              </p>
+            )}
+            {ownerFormulaPreviewReport && <section aria-label="Live Owner Profit preview" className="mt-4 rounded-lg border border-slate-200 bg-slate-50 p-4" data-testid="owner-profit-formula-preview">
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <h3 className="font-bold text-slate-900">
+                  {ownerFormulaPreviewReport.owner_profit_formula.name}
+                  <span className="ml-2 text-xs font-normal text-slate-500">{ownerFormulaPreviewReport.owner_profit_formula.id}</span>
+                </h3>
+                <strong className="text-xl tabular-nums text-slate-900">
+                  {formatOwnerProfitMoney(ownerFormulaPreviewReport.owner_profit_formula.value)}
+                </strong>
+              </div>
+              <p className="mt-1 break-words text-xs text-slate-600">{ownerFormulaPreviewReport.owner_profit_formula.expression}</p>
+              <div className="mt-3 grid gap-2 sm:grid-cols-2">
+                {ownerFormulaPreviewReport.owner_profit_formula.components.map((component, index) => (
+                  <div key={`${component.label}-${index}`} className="flex items-center justify-between gap-3 rounded bg-white px-3 py-2 text-sm">
+                    <span>{component.sign} {component.label}</span>
+                    <strong className="tabular-nums">{formatOwnerProfitMoney(component.value)}</strong>
+                  </div>
+                ))}
+              </div>
+              {ownerFormulaPreviewReport.audit.warnings.filter((warning) => (
+                warning.startsWith("OWNER PROFIT ")
+                || warning.startsWith(`${ownerFormulaPreviewReport.owner_profit_formula.name} is unavailable`)
+              )).length > 0 && (
+                <ul className="mt-3 list-inside list-disc space-y-1 text-xs text-amber-900">
+                  {ownerFormulaPreviewReport.audit.warnings.filter((warning) => (
+                    warning.startsWith("OWNER PROFIT ")
+                    || warning.startsWith(`${ownerFormulaPreviewReport.owner_profit_formula.name} is unavailable`)
+                  )).map((warning) => <li key={warning}>{warning}</li>)}
+                </ul>
+              )}
+            </section>}
+            <div className="mt-4 flex justify-end gap-2">
+              <button type="button" onClick={() => setOwnerFormulaSelectorOpen(false)} disabled={ownerFormulaSaving} className="rounded-lg border border-slate-300 px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50">Cancel</button>
+              <button type="button" onClick={applyOwnerFormulaSelection} disabled={ownerFormulaSaving || !ownerProfitReport} className="rounded-lg bg-slate-800 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-700 disabled:cursor-wait disabled:opacity-50" data-testid="owner-profit-formula-apply">
+                {ownerFormulaSaving ? "Saving..." : "Save and apply"}
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
 
       <section data-testid="dashboard-business-balances">
         <h2 className="mb-3 text-xs font-bold uppercase tracking-[0.16em] text-slate-500">Current Balances &amp; Stock</h2>

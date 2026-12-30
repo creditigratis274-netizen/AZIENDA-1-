@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AlertCircle, CalendarDays, Download, Printer, RefreshCw } from "lucide-react";
+import { AlertCircle, CalendarDays, Download, FileSpreadsheet, History, Printer, RefreshCw } from "lucide-react";
 import { Link } from "react-router-dom";
 import { toast } from "sonner";
 import { api, apiError } from "@/lib/api";
@@ -7,6 +7,11 @@ import { today } from "@/lib/format";
 import { createDailyReportPdf, downloadDailyReportPdf } from "@/lib/dailyReportPdf";
 import { downloadFinancialReportPdf } from "@/lib/financialReportPdf";
 import { downloadPerformanceReportPdf } from "@/lib/performanceReportPdf.mjs";
+import { downloadPerformanceReportCsv } from "@/lib/performanceReportCsv.mjs";
+import {
+  calculateOwnerProfitFormula,
+  DEFAULT_OWNER_PROFIT_FORMULA_ID,
+} from "@/lib/ownerProfitFormula.mjs";
 import { companyDailyReportName, companyProfileName } from "@/lib/company";
 import { useAuth } from "@/context/AuthContext";
 import { Btn } from "@/components/common";
@@ -33,6 +38,87 @@ function formatPerformanceQuantity(value) {
 
 function monthStart(value) {
   return `${value.slice(0, 7)}-01`;
+}
+
+function performancePreExportChecks(report) {
+  const expenses = report.expenses || {};
+  const expenseStatus = !expenses.complete || expenses.total == null
+    ? "missing"
+    : Number(expenses.total) === 0 ? "warning" : "ok";
+  const grvValue = report.kpis?.grv_value;
+  const grvStatus = grvValue == null
+    ? "missing"
+    : Number(grvValue) === 0 ? "warning" : "ok";
+  const chemicalRows = report.chemicals?.available || [];
+  const glueRow = chemicalRows.find((item) => item.name === "GLUE");
+  const chemicalStatus = (name) => {
+    const row = chemicalRows.find((item) => item.name === name);
+    if (!row || row.quantity_kg == null || row.value == null) return "missing";
+    return Number(row.quantity_kg) === 0 ? "warning" : "ok";
+  };
+  const comparison = report.snapshot_comparison || {};
+  const differenceLabels = {
+    company_capital: "Capital",
+    remaining_material: "Material",
+    grv_value: "GRV",
+    operating_expenses: "Expenses",
+  };
+  const changedSnapshotMetrics = Object.entries(comparison.differences || {})
+    .filter(([, difference]) => difference != null)
+    .map(([key, difference]) => `${differenceLabels[key] || key}: ${formatPerformanceMoney(difference)}`);
+  const snapshotDetail = comparison.status === "missing"
+    ? comparison.message || "No same-period snapshot"
+    : comparison.reference_cost_changed
+      ? `Reference costs changed from ${comparison.reference_cost_version || "unknown"} to ${comparison.current_reference_cost_version || "unknown"}`
+      : changedSnapshotMetrics.length
+        ? changedSnapshotMetrics.join(" · ")
+        : comparison.message;
+  return [
+    {
+      label: "Operating expenses",
+      status: expenseStatus,
+      detail: expenseStatus === "ok"
+        ? formatPerformanceMoney(expenses.total)
+        : expenseStatus === "warning"
+          ? "R 0,00 for the selected range"
+          : "Incomplete or unavailable",
+    },
+    {
+      label: "GRV VALUE",
+      status: grvStatus,
+      detail: grvStatus === "ok"
+        ? formatPerformanceMoney(grvValue)
+        : grvStatus === "warning" ? "R 0,00 for the selected range" : "Unavailable",
+    },
+    ...["AMINE", "T9"].map((name) => {
+      const row = chemicalRows.find((item) => item.name === name);
+      return {
+        label: `${name} live balance`,
+        status: chemicalStatus(name),
+        detail: !row || row.quantity_kg == null
+          ? "Inventory record missing"
+          : `${formatPerformanceQuantity(row.quantity_kg)} Kg`,
+      };
+    }),
+    {
+      label: "GLUE Company Inventory balance",
+      status: chemicalStatus("GLUE"),
+      detail: !glueRow || glueRow.quantity_kg == null
+        ? "Company Inventory record missing or not valued in kg"
+        : `${formatPerformanceQuantity(glueRow.quantity_kg)} Kg`,
+    },
+    {
+      label: "Latest saved snapshot",
+      status: comparison.status || "missing",
+      detail: snapshotDetail,
+    },
+  ];
+}
+
+function preExportStatusClass(status) {
+  if (status === "ok" || status === "pass") return "border-emerald-200 bg-emerald-50 text-emerald-900";
+  if (status === "warning") return "border-amber-300 bg-amber-50 text-amber-950";
+  return "border-slate-300 bg-slate-50 text-slate-700";
 }
 
 function ReportTable({ number, columns, rows, totalLabel, total, mainInvoiceNo }) {
@@ -546,10 +632,16 @@ export default function DailyReport() {
   const [reportDate, setReportDate] = useState(today());
   const [report, setReport] = useState(null);
   const [performanceReport, setPerformanceReport] = useState(null);
+  const [performanceCurrentReport, setPerformanceCurrentReport] = useState(null);
+  const [performanceSnapshots, setPerformanceSnapshots] = useState([]);
+  const [performanceSelectedSnapshotId, setPerformanceSelectedSnapshotId] = useState("");
   const [performanceStart, setPerformanceStart] = useState(monthStart(today()));
   const [performanceEnd, setPerformanceEnd] = useState(today());
   const [performanceLoading, setPerformanceLoading] = useState(false);
   const [performancePdfLoading, setPerformancePdfLoading] = useState(false);
+  const [performanceSnapshotLoading, setPerformanceSnapshotLoading] = useState(false);
+  const [performanceSnapshotsLoading, setPerformanceSnapshotsLoading] = useState(false);
+  const [performanceSnapshotError, setPerformanceSnapshotError] = useState("");
   const [performanceError, setPerformanceError] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -566,6 +658,13 @@ export default function DailyReport() {
     ? user.company_ids
     : [user?.company_id].filter(Boolean);
   const canViewPerformanceReport = accessibleCompanies.includes("superiqfoam");
+  const activeOwnerProfitFormula = performanceReport
+    ? performanceReport.owner_profit_formula || calculateOwnerProfitFormula(
+      performanceReport,
+      performanceReport.owner_profit_setting?.owner_profit_formula_id
+        || DEFAULT_OWNER_PROFIT_FORMULA_ID,
+    )
+    : null;
 
   useEffect(() => () => {
     reportRequestId.current += 1;
@@ -629,18 +728,33 @@ export default function DailyReport() {
     let active = true;
     setPerformanceLoading(true);
     setPerformanceReport(null);
+    setPerformanceCurrentReport(null);
+    setPerformanceSelectedSnapshotId("");
     setPerformanceError("");
     api.getUncached("/reports/performance", {
       start_date: performanceStart,
       end_date: performanceEnd,
       company_id: "superiqfoam",
     }).then((data) => {
-      if (active) setPerformanceReport(data);
+      if (active) {
+        setPerformanceReport(data);
+        setPerformanceCurrentReport(data);
+      }
     }).catch((requestError) => {
       if (active) setPerformanceError(apiError(requestError));
     }).finally(() => {
       if (active) setPerformanceLoading(false);
     });
+    setPerformanceSnapshotError("");
+    setPerformanceSnapshotsLoading(true);
+    api.getUncached("/reports/performance/snapshots", { company_id: "superiqfoam" })
+      .then((data) => {
+        if (active) setPerformanceSnapshots(data);
+      }).catch((requestError) => {
+        if (active) setPerformanceSnapshotError(apiError(requestError));
+      }).finally(() => {
+        if (active) setPerformanceSnapshotsLoading(false);
+      });
     return () => {
       active = false;
     };
@@ -661,12 +775,51 @@ export default function DailyReport() {
     if (!performanceReport || performancePdfLoading) return;
     setPerformancePdfLoading(true);
     try {
-      await downloadPerformanceReportPdf(performanceReport);
+      let reportToExport = performanceReport;
+      if (!performanceSelectedSnapshotId) {
+        const snapshot = await api.post("/reports/performance/snapshots", {
+          start_date: performanceStart,
+          end_date: performanceEnd,
+          company_id: "superiqfoam",
+        });
+        reportToExport = snapshot.report;
+        setPerformanceReport(reportToExport);
+        setPerformanceCurrentReport(reportToExport);
+        setPerformanceSnapshots((current) => [
+          snapshot,
+          ...current.filter((item) => item.id !== snapshot.id),
+        ].slice(0, 50));
+        setPerformanceSelectedSnapshotId(snapshot.id);
+      }
+      await downloadPerformanceReportPdf(reportToExport);
     } catch (pdfError) {
       toast.error(apiError(pdfError));
     } finally {
       setPerformancePdfLoading(false);
     }
+  };
+
+  const openPerformanceSnapshot = async (snapshotId) => {
+    if (performanceSnapshotLoading) return;
+    setPerformanceSnapshotLoading(true);
+    setPerformanceSnapshotError("");
+    try {
+      const snapshot = await api.getUncached(
+        `/reports/performance/snapshots/${encodeURIComponent(snapshotId)}`,
+        { company_id: "superiqfoam" },
+      );
+      setPerformanceReport(snapshot.report);
+      setPerformanceSelectedSnapshotId(snapshot.id);
+    } catch (requestError) {
+      setPerformanceSnapshotError(apiError(requestError));
+    } finally {
+      setPerformanceSnapshotLoading(false);
+    }
+  };
+
+  const returnToCurrentPerformanceReport = () => {
+    setPerformanceReport(performanceCurrentReport);
+    setPerformanceSelectedSnapshotId("");
   };
 
   const excludePaymentFromDailyReport = async (payment) => {
@@ -741,8 +894,20 @@ export default function DailyReport() {
             <input type="date" aria-label="Performance report end date" value={performanceEnd} onChange={(event) => setPerformanceEnd(event.target.value || today())} className="w-full rounded-lg border border-slate-300 bg-slate-50 px-4 py-3 text-base font-semibold text-slate-800 shadow-inner outline-none transition focus:border-primary focus:bg-white focus:ring-2 focus:ring-primary/20" data-testid="performance-report-end" />
           </label>
           <button type="button" onClick={downloadPerformancePdf} disabled={!performanceReport || performanceLoading || performancePdfLoading} className="inline-flex h-12 items-center justify-center gap-2 rounded-lg bg-slate-800 px-5 text-base font-semibold text-white shadow-sm transition hover:bg-slate-700 disabled:cursor-wait disabled:opacity-50" data-testid="performance-report-download">
-            <Download size={16} /> {performancePdfLoading ? "Preparing PDF..." : "EXPORT 3-PAGE PDF"}
+            <Download size={16} /> {performancePdfLoading ? "Preparing PDF..." : performanceSelectedSnapshotId ? "REPRINT SAVED PDF" : "EXPORT 3-PAGE PDF"}
           </button>
+          <button type="button" onClick={() => {
+            try {
+              downloadPerformanceReportCsv(performanceReport);
+            } catch (exportError) {
+              toast.error(apiError(exportError));
+            }
+          }} disabled={!performanceReport || performanceLoading} className="inline-flex h-12 items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-5 text-base font-semibold text-slate-700 shadow-sm transition hover:bg-slate-50 disabled:cursor-wait disabled:opacity-50" data-testid="performance-report-download-csv">
+            <FileSpreadsheet size={16} /> Export Excel/CSV
+          </button>
+          {performanceSelectedSnapshotId && <button type="button" onClick={returnToCurrentPerformanceReport} disabled={!performanceCurrentReport} className="inline-flex h-12 items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 text-sm font-semibold text-slate-700 shadow-sm transition hover:bg-slate-50 disabled:opacity-50" data-testid="performance-report-return-current">
+            <RefreshCw size={15} /> Current selected-period preview
+          </button>}
         </> : <>
           <label className="block min-w-[220px]">
             <span className="mb-2 flex items-center gap-2 text-sm font-bold uppercase tracking-wide text-slate-700"><CalendarDays size={17} className="text-primary" /> Report Date</span>
@@ -803,6 +968,13 @@ export default function DailyReport() {
         </div>
       )}
       {viewMode === "performance" && performanceReport && <>
+        {performanceSelectedSnapshotId && (
+          <div role="status" className="rounded-lg border border-sky-300 bg-sky-50 px-4 py-3 text-sm text-sky-950" data-testid="performance-report-archived-banner">
+            <strong>Archived report snapshot.</strong> Showing saved values from {performanceReport.generated_at
+              ? new Date(performanceReport.generated_at).toLocaleString("en-ZA")
+              : performanceReport.as_at_date || "the recorded date"}; future inventory or cost updates do not alter this report.
+          </div>
+        )}
         <section aria-label="Performance report key values" className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
           {[
             ["SENDING INVOICE", performanceReport.kpis.invoiced],
@@ -812,20 +984,88 @@ export default function DailyReport() {
             ["STOCK READY TO SELL", performanceReport.kpis.stock_ready_to_sell],
             ["REMAINING CHEMICAL", performanceReport.kpis.remaining_chemical],
             ["REMAINING MATERIAL", performanceReport.kpis.remaining_material],
-            ["COMPANY CAPITAL", performanceReport.kpis.company_capital],
-          ].map(([label, value]) => (
-            <div key={label} className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+            ["COMPANY CAPITAL (NET / RECONCILED)", performanceReport.kpis.company_capital],
+            ["OWNER PROFIT", activeOwnerProfitFormula?.value],
+          ].map(([label, value]) => {
+            const cardContent = <>
               <p className="text-xs font-bold uppercase tracking-wide text-slate-500">{label}</p>
               <p className="mt-2 text-xl font-bold tabular-nums text-slate-900">{formatPerformanceMoney(value)}</p>
               {label === "STOCK READY TO SELL" && (
                 <p className="mt-1 text-xs text-slate-500">{formatPerformanceQuantity(performanceReport.kpis.stock_ready_pcs)} Pcs ready</p>
               )}
+              {label === "REMAINING MATERIAL" && performanceReport.material_status === "partial" && (
+                <p className="mt-1 text-xs text-amber-700">Partial subtotal; see audit warnings</p>
+              )}
+              {label === "REMAINING CHEMICAL" && performanceReport.chemical_status === "partial" && (
+                <p className="mt-1 text-xs text-amber-700">Partial subtotal; see audit warnings</p>
+              )}
+              {label === "OWNER PROFIT" && (
+                <>
+                  <p className="mt-1 text-xs font-semibold text-sky-700">
+                    {activeOwnerProfitFormula?.name || "Select formula"} · {activeOwnerProfitFormula?.id}
+                  </p>
+                  <p className="text-[11px] text-slate-500">
+                    {performanceSelectedSnapshotId
+                      ? "Archived snapshot — formula locked"
+                      : "Formula selection is available from the Dashboard"}
+                  </p>
+                </>
+              )}
+            </>;
+            return label === "OWNER PROFIT" ? (
+              <div
+                key={label}
+                aria-label={`OWNER PROFIT ${formatPerformanceMoney(value)}; active formula ${activeOwnerProfitFormula?.name || "unknown"}`}
+                className="rounded-xl border border-sky-200 bg-white p-4 text-left shadow-sm"
+                data-testid="performance-report-owner-profit-card"
+              >
+                {cardContent}
+              </div>
+            ) : (
+              <div key={label} className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+                {cardContent}
+              </div>
+            );
+          })}
+        </section>
+        <section aria-label="Owner Profit calculation" className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm" data-testid="performance-report-owner-profit">
+          <h2 className="font-bold text-slate-900">
+            OWNER PROFIT · {activeOwnerProfitFormula?.name || "Custom Owner Formula"}
+          </h2>
+          <p className="mt-1 text-xs text-slate-600">{activeOwnerProfitFormula?.expression}</p>
+          <div className="mt-3 grid gap-2 text-sm sm:grid-cols-2 xl:grid-cols-4">
+            {(activeOwnerProfitFormula?.components || []).map((component, index) => (
+              <div key={`${component.label}-${index}`} className="flex items-center justify-between gap-2 rounded-md bg-slate-50 px-3 py-2">
+                <span>{component.sign} {component.label}</span>
+                <strong className="tabular-nums">{formatPerformanceMoney(component.value)}</strong>
+              </div>
+            ))}
+            <div className="flex items-center justify-between gap-2 rounded-md bg-emerald-50 px-3 py-2 font-bold text-emerald-900 sm:col-span-2 xl:col-span-4">
+              <span>OWNER PROFIT</span>
+              <strong className="tabular-nums">{formatPerformanceMoney(activeOwnerProfitFormula?.value)}</strong>
             </div>
-          ))}
+          </div>
+        </section>
+        <section aria-label="Pre-export reconciliation dashboard" className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm" data-testid="performance-report-reconciliation-dashboard">
+          <div className="mb-3 flex items-center gap-2">
+            <History size={17} className="text-primary" />
+            <h2 className="font-bold text-slate-900">Pre-export reconciliation</h2>
+          </div>
+          <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
+            {performancePreExportChecks(performanceReport).map((check) => (
+              <div key={check.label} className={`rounded-lg border p-3 text-sm ${preExportStatusClass(check.status)}`}>
+                <p className="flex items-center justify-between gap-2 font-bold">
+                  <span>{check.label}</span>
+                  <span className="text-xs uppercase">{check.status === "ok" || check.status === "pass" ? "OK" : check.status === "warning" ? "Warning" : "Missing"}</span>
+                </p>
+                <p className="mt-1 text-xs">{check.detail}</p>
+              </div>
+            ))}
+          </div>
         </section>
         {performanceReport.audit.warnings.length > 0 ? (
           <section role="alert" aria-label="Performance report audit warnings" className="rounded-lg border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950" data-testid="performance-report-audit-warning">
-            <h2 className="font-bold">Audit / review warning — export is still available</h2>
+            <h2 className="font-bold">Pre-export data checks — review warnings before exporting</h2>
             <ul className="mt-2 list-inside list-disc space-y-1">
               {performanceReport.audit.warnings.map((warning) => <li key={warning}>{warning}</li>)}
             </ul>
@@ -866,11 +1106,46 @@ export default function DailyReport() {
         <section aria-label="Reference-cost and calculation notes" className="rounded-lg border border-slate-200 bg-white p-4 text-sm text-slate-700">
           <p className="font-semibold text-slate-900">
             Reference costs: {performanceReport.reference_unit_costs.version} · effective {performanceReport.reference_unit_costs.valid_from}
+            {" · "}unit basis: {performanceReport.reference_unit_costs.unit_basis?.fabric_per_roll || "roll"} / {performanceReport.reference_unit_costs.unit_basis?.chemicals_per_kg || "kg"}
           </p>
-          <p className="mt-1">Report period: {performanceReport.period.start} to {performanceReport.period.end}. Stock and inventory values use current ERP balances.</p>
+          <p className="mt-1"><strong>Date-range flows:</strong> invoices, payments received, GRV and operating expenses are filtered from {performanceReport.period.start} to {performanceReport.period.end}. Customer Outstanding is a historical balance as at {performanceReport.period.end}.</p>
+          <p className="mt-1"><strong>Live balances:</strong> Stock Ready to Sell, chemicals, glue, fabric and plastic are current ERP quantities valued as at {performanceReport.as_at_date || performanceReport.period.end}. Historical snapshots preserve those balances as recorded when the PDF was generated.</p>
           <ul className="mt-2 list-inside list-disc space-y-1 text-xs text-slate-600">
             {performanceReport.notes.map((note) => <li key={note}>{note}</li>)}
           </ul>
+        </section>
+        <section aria-label="Saved performance report snapshots" className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm" data-testid="performance-report-snapshot-history">
+          <div className="flex items-center justify-between gap-3 border-b border-slate-200 px-4 py-3">
+            <div>
+              <h2 className="font-bold text-slate-900">Saved report history</h2>
+              <p className="text-xs text-slate-500">Each PDF export stores an immutable copy of its totals, reference costs and live balances.</p>
+            </div>
+            <History size={18} className="text-slate-500" />
+          </div>
+          {performanceSnapshotError && <p role="alert" className="m-3 rounded border border-red-200 bg-red-50 p-2 text-sm text-red-700">{performanceSnapshotError}</p>}
+          {performanceSnapshots.length ? (
+            <div className="divide-y divide-slate-100">
+              {performanceSnapshots.slice(0, 20).map((snapshot) => (
+                <div key={snapshot.id} className="flex flex-col gap-2 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="text-sm">
+                    <p className="font-semibold text-slate-800">{snapshot.period_start} to {snapshot.period_end}</p>
+                    <p className="text-xs text-slate-500">
+                      Generated {snapshot.generated_at ? new Date(snapshot.generated_at).toLocaleString("en-ZA") : "—"}
+                      {" · "}As at {snapshot.as_at_date || "—"}
+                      {" · "}Costs {snapshot.reference_cost_version}
+                      {" · "}Capital {formatPerformanceMoney(snapshot.company_capital ?? snapshot.report?.kpis?.company_capital)}
+                    </p>
+                  </div>
+                  <button type="button" onClick={() => openPerformanceSnapshot(snapshot.id)} disabled={performanceSnapshotLoading} className="inline-flex min-h-9 items-center justify-center gap-2 self-start rounded-md border border-slate-300 px-3 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 sm:self-auto" data-testid={`performance-report-open-snapshot-${snapshot.id}`}>
+                    {performanceSnapshotLoading ? <RefreshCw size={14} className="animate-spin" /> : <History size={14} />}
+                    {performanceSelectedSnapshotId === snapshot.id ? "Opened" : "Open saved report"}
+                  </button>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <p className="px-4 py-5 text-sm text-slate-500">{performanceSnapshotsLoading || performanceSnapshotLoading ? "Loading saved reports..." : "No PDF snapshots have been saved yet."}</p>
+          )}
         </section>
       </>}
       {viewMode === "daily" && report?.unassigned_fuel_expenses?.length > 0 && (

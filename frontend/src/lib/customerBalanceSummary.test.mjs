@@ -5,8 +5,17 @@ import {
   calculateInvoicePaymentBreakdownCents,
   calculateCustomerCombinedBalanceCents,
   getPayableCustomerInvoices,
+  isIqFoamManufacturingCustomer,
   validateCustomerInvoiceAllocations,
 } from "./customerBalanceSummary.mjs";
+
+test("IQ FOAM manufacturing name variants are identified without matching wholesalers or plastics", () => {
+  assert.equal(isIqFoamManufacturingCustomer({ name: "IQ FOAM MANUFACTURE" }), true);
+  assert.equal(isIqFoamManufacturingCustomer({ name: "IQFOAM MANUFACTORING" }), true);
+  assert.equal(isIqFoamManufacturingCustomer({ name: "IQFOAM MANUFACTURING" }), true);
+  assert.equal(isIqFoamManufacturingCustomer({ name: "IQ PLASTICS" }), false);
+  assert.equal(isIqFoamManufacturingCustomer({ name: "IQFOAM WHOLESALERS" }), false);
+});
 
 test("invoice payment breakdown caps invoice allocation and exposes overpayment", () => {
   assert.deepEqual(calculateInvoicePaymentBreakdownCents(1000, 855), {

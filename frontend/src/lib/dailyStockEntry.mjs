@@ -74,3 +74,8 @@ export const DAILY_STOCK_ENTRY_RIGHT_ROWS = [
   [null, "", ""],
 ];
 
+export const DAILY_STOCK_CARD_TABLES = [
+  { rows: DAILY_STOCK_ENTRY_LEFT_ROWS, x: 29, columns: [0, 38, 146, 250, 347] },
+  { rows: DAILY_STOCK_ENTRY_RIGHT_ROWS, x: 384, columns: [0, 37, 145, 249, 347] },
+];
+

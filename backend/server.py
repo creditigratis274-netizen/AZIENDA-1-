@@ -59,8 +59,12 @@ from financial_excel import (
     preview_financial_intelligence_workbook,
 )
 from performance_report import (
+    CHEMICAL_ALIASES,
+    DEFAULT_OWNER_PROFIT_FORMULA_ID,
+    OWNER_PROFIT_FORMULAS,
     REFERENCE_UNIT_COSTS,
     build_performance_report,
+    canonical_chemical_name,
     resolve_reference_cost_version,
 )
 from smart_production_planner import build_smart_production_plan
@@ -761,7 +765,16 @@ def enforce_worker_api_access(request, user):
         return
 
     stock_access = "stock" in allowed or user.get("worker_stock_only")
-    if path == "company-inventory" and method == "GET" and "company-inventory" in allowed:
+    company_inventory_read_sections = {"stock", "inventory", "company-inventory"}
+    company_inventory_read_path = (
+        path == "company-inventory"
+        or re.fullmatch(r"company-inventory/[^/]+", path)
+    )
+    if (
+        company_inventory_read_path
+        and method == "GET"
+        and allowed.intersection(company_inventory_read_sections)
+    ):
         return
     if path == "products" and method == "GET" and stock_access:
         return
@@ -4015,7 +4028,7 @@ async def _production_material_allocations(components, block_quantity):
         requested = float(component["quantity"]) * block_quantity
         matching = [
             row for row in rows
-            if row.get("chemical", "").strip().casefold() == component["chemical"].strip().casefold()
+            if _chemical_inventory_matches(row, component["chemical"])
             and _production_stock_unit_factor(row.get("unit", ""))[0]
             == _production_stock_unit_factor(component["unit"])[0]
         ]
@@ -4265,7 +4278,7 @@ async def record_block_production(body: BlockProductionIn, user=Depends(get_curr
                                 total_remaining = 0.0
                                 kind = _production_stock_unit_factor(component["unit"])[0]
                                 for row in after_rows:
-                                    if row.get("chemical", "").casefold() != component["chemical"].casefold():
+                                    if not _chemical_inventory_matches(row, component["chemical"]):
                                         continue
                                     if _production_stock_unit_factor(row.get("unit", ""))[0] != kind:
                                         continue
@@ -4569,6 +4582,7 @@ class ChemicalInventoryIn(BaseModel):
     capacity: float = Field(gt=0, allow_inf_nan=False)
     unit: str = Field(min_length=1, max_length=20)
     count: float = Field(default=1, ge=0, allow_inf_nan=False)
+    aliases: List[str] = Field(default_factory=list, max_length=30)
 
     @field_validator("chemical", "container_type", "unit")
     @classmethod
@@ -4577,6 +4591,19 @@ class ChemicalInventoryIn(BaseModel):
         if not value:
             raise ValueError("This field is required")
         return value
+
+    @field_validator("aliases")
+    @classmethod
+    def normalize_chemical_aliases(cls, values):
+        aliases = []
+        seen = set()
+        for value in values:
+            alias = value.strip()
+            normalized = _normalized_company_inventory_name(alias)
+            if alias and normalized not in seen:
+                aliases.append(alias)
+                seen.add(normalized)
+        return aliases
 
 
 class ChemicalMinimumStockIn(BaseModel):
@@ -4600,10 +4627,19 @@ def chemical_inventory_setting_id(company_id, chemical, unit):
 @api.get("/warehouses/chemical/inventory")
 async def get_chemical_inventory(user=Depends(get_current_user)):
     require_chemical_access(user)
+    if (
+        (user.get("_active_company_id") or active_company_id.get() or DEFAULT_COMPANY_ID)
+        == DEFAULT_COMPANY_ID
+        and not worker_restrictions_apply(user)
+    ):
+        await ensure_superiqfoam_default_inventory()
     items = await listall("chemical_inventory", sort=("chemical", 1), limit=1000)
+    items = [item for item in items if not item.get("migrated_to_company_inventory")]
     totals = {}
     for item in items:
-        key = (item["chemical"].strip().casefold(), item["unit"].strip().casefold())
+        canonical_chemical = _canonical_chemical_inventory_name(item)
+        item["canonical_chemical"] = canonical_chemical
+        key = (canonical_chemical.strip().casefold(), item["unit"].strip().casefold())
         available = max(
             0,
             float(item.get("capacity") or 0) * float(item.get("count") or 0)
@@ -4616,7 +4652,10 @@ async def get_chemical_inventory(user=Depends(get_current_user)):
     settings = await listall("chemical_inventory_settings", limit=2000)
     settings_by_id = {setting["id"]: setting for setting in settings if setting.get("id")}
     for item in items:
-        key = (item["chemical"].strip().casefold(), item["unit"].strip().casefold())
+        key = (
+            item["canonical_chemical"].strip().casefold(),
+            item["unit"].strip().casefold(),
+        )
         alert_key = f"chemical-inventory:{key[0]}:{key[1]}"
         state = states_by_id.get(
             f"{user.get('_active_company_id') or DEFAULT_COMPANY_ID}:{alert_key}",
@@ -4627,7 +4666,7 @@ async def get_chemical_inventory(user=Depends(get_current_user)):
         )
         setting = settings_by_id.get(chemical_inventory_setting_id(
             user.get("_active_company_id") or DEFAULT_COMPANY_ID,
-            item["chemical"],
+            item["canonical_chemical"],
             item["unit"],
         ))
         item["minimum_stock"] = setting.get("minimum_quantity") if setting else None
@@ -4684,8 +4723,23 @@ async def set_chemical_minimum_stock(body: ChemicalMinimumStockIn, user=Depends(
 @api.post("/warehouses/chemical/inventory")
 async def save_chemical_inventory(body: ChemicalInventoryIn, user=Depends(get_current_user)):
     require_chemical_access(user)
+    canonical = canonical_chemical_name(body.chemical)
+    if (
+        canonical == "GLUE"
+        and (user.get("_active_company_id") or active_company_id.get() or DEFAULT_COMPANY_ID)
+        == DEFAULT_COMPANY_ID
+    ):
+        raise HTTPException(409, "GLUE is managed in Company Inventory")
+    chemical = canonical or body.chemical
+    aliases = set(body.aliases)
+    if canonical:
+        aliases.update(CHEMICAL_ALIASES[canonical])
+        if body.chemical.casefold() != canonical.casefold():
+            aliases.add(body.chemical)
     item = await insert("chemical_inventory", {
         **body.model_dump(),
+        "chemical": chemical,
+        "aliases": sorted(aliases),
         "created_by": user["id"],
         "created_by_name": user.get("name") or user.get("username") or "",
     })
@@ -4733,6 +4787,7 @@ async def save_chemical_inventory(body: ChemicalInventoryIn, user=Depends(get_cu
 
 async def chemical_container_inventory_total(chemical, unit):
     rows = await listall("chemical_inventory", limit=1000)
+    requested_names = _chemical_inventory_name_keys({"chemical": chemical})
     return sum(
         max(
             0,
@@ -4740,7 +4795,7 @@ async def chemical_container_inventory_total(chemical, unit):
             - float(row.get("quantity_used") or 0),
         )
         for row in rows
-        if row.get("chemical", "").strip().casefold() == chemical.strip().casefold()
+        if requested_names.intersection(_chemical_inventory_name_keys(row))
         and row.get("unit", "").strip().casefold() == unit.strip().casefold()
     )
 
@@ -4780,7 +4835,7 @@ async def delete_chemical_inventory(item_id: str, user=Depends(get_current_user)
 COMPANY_INVENTORY_DEFAULT_PRODUCTS = (
     {
         "key": "fabric_black", "name": "Fabric Black",
-        "aliases": ["Black Fabric", "Fabric Roll Black"],
+        "aliases": ["Black", "Black Fabric", "Fabric Roll Black"],
         "category": "Fabric Roll", "unit": "Roll", "cost_key": "Black",
     },
     {
@@ -4790,13 +4845,19 @@ COMPANY_INVENTORY_DEFAULT_PRODUCTS = (
     },
     {
         "key": "fabric_simple", "name": "Simple",
-        "aliases": ["Fabric Simple", "Fabric Roll Simple"],
+        "aliases": ["Fabric Simple", "Fabric Roll Simple", "Simple Fabric"],
         "category": "Fabric Roll", "unit": "Roll", "cost_key": "Simple",
     },
     {
         "key": "plastic", "name": "Plastic",
         "aliases": ["Plastic Roll", "Plastic Rolls"],
         "category": "Plastic Roll", "unit": "Roll", "cost_key": "Plastic",
+    },
+    {
+        "key": "glue", "name": "Glue",
+        "aliases": ["GLUE", "Adhesive"],
+        "category": "Glue", "unit": "kg", "cost_key": "GLUE",
+        "cost_collection": "chemicals_per_kg",
     },
 )
 
@@ -4813,11 +4874,25 @@ class CompanyInventoryIn(BaseModel):
     loose_units: float = Field(default=0, ge=0, allow_inf_nan=False)
     unit: str = Field(min_length=1, max_length=20)
     notes: str = Field(default="", max_length=500)
+    aliases: List[str] = Field(default_factory=list, max_length=30)
 
     @field_validator("name", "category", "size", "packaging", "unit", "notes")
     @classmethod
     def strip_company_inventory_text(cls, value):
         return value.strip()
+
+    @field_validator("aliases")
+    @classmethod
+    def normalize_company_inventory_aliases(cls, values):
+        aliases = []
+        seen = set()
+        for value in values:
+            alias = value.strip()
+            normalized = _normalized_company_inventory_name(alias)
+            if alias and normalized not in seen:
+                aliases.append(alias)
+                seen.add(normalized)
+        return aliases
 
     @model_validator(mode="after")
     def validate_company_inventory(self):
@@ -4842,15 +4917,13 @@ class CompanyInventoryDailyUpdateIn(BaseModel):
 
 class CompanyInventoryQuantityUpdateIn(BaseModel):
     new_quantity: float = Field(ge=0, allow_inf_nan=False)
-    reason: str = Field(min_length=3, max_length=500)
+    reason: str = Field(default="Quantity replaced", max_length=500)
 
     @field_validator("reason")
     @classmethod
     def validate_quantity_update_reason(cls, value):
         value = value.strip()
-        if not value:
-            raise ValueError("An audit reason is required")
-        return value
+        return value or "Quantity replaced"
 
 
 class CompanyInventoryCostOverrideIn(BaseModel):
@@ -4900,8 +4973,55 @@ def _company_inventory_name_keys(item):
     }
 
 
+def _is_company_inventory_kg(item):
+    return _normalized_company_inventory_name(item.get("unit")) in {
+        "kg", "kgs", "kgr", "kilogram", "kilograms",
+    }
+
+
+def _chemical_inventory_name_keys(item):
+    if item.get("migrated_to_company_inventory"):
+        return set()
+    aliases = item.get("aliases") or []
+    if not isinstance(aliases, (list, tuple, set)):
+        aliases = [aliases]
+    names = [item.get("chemical") or item.get("name"), *aliases]
+    keys = {
+        key for key in (_normalized_company_inventory_name(name) for name in names) if key
+    }
+    for name in names:
+        canonical = canonical_chemical_name(name, aliases)
+        if canonical:
+            keys.add(_normalized_company_inventory_name(canonical))
+            keys.update(
+                _normalized_company_inventory_name(alias)
+                for alias in CHEMICAL_ALIASES[canonical]
+            )
+    return keys
+
+
+def _canonical_chemical_inventory_name(item):
+    return (
+        canonical_chemical_name(item.get("chemical") or item.get("name"), item.get("aliases"))
+        or item.get("chemical")
+        or item.get("name")
+        or ""
+    )
+
+
+def _chemical_inventory_matches(item, chemical):
+    return bool(_chemical_inventory_name_keys(item).intersection(
+        _chemical_inventory_name_keys({"chemical": chemical}),
+    ))
+
+
 def _company_inventory_default_key(item):
     if item.get("system_default_key"):
+        if (
+            item["system_default_key"] == "glue"
+            and not _is_company_inventory_kg(item)
+        ):
+            return None
         return item["system_default_key"]
     keys = _company_inventory_name_keys(item)
     category = _normalized_company_inventory_name(item.get("category"))
@@ -4912,6 +5032,8 @@ def _company_inventory_default_key(item):
         }
         if keys.intersection(aliases):
             is_fabric = product["key"].startswith("fabric_")
+            if product["key"] == "glue" and not _is_company_inventory_kg(item):
+                continue
             matched_name = keys.intersection(aliases)
             has_explicit_fabric_name = any("fabric" in name for name in matched_name)
             if is_fabric and "fabric" not in category and not has_explicit_fabric_name:
@@ -4922,7 +5044,7 @@ def _company_inventory_default_key(item):
 
 def _company_inventory_matches_default(item, product):
     if item.get("system_default_key") == product["key"]:
-        return True
+        return product["key"] != "glue" or _is_company_inventory_kg(item)
     category = _normalized_company_inventory_name(item.get("category"))
     aliases = {
         _normalized_company_inventory_name(product["name"]),
@@ -4933,6 +5055,8 @@ def _company_inventory_matches_default(item, product):
         return False
     if product["key"].startswith("fabric_"):
         return "fabric" in category or any("fabric" in name for name in matches)
+    if product["key"] == "glue":
+        return _is_company_inventory_kg(item)
     return True
 
 
@@ -4942,6 +5066,12 @@ async def ensure_reference_unit_cost_baseline():
         {"version": baseline["version"]}, {"_id": 0},
     )
     if existing:
+        if existing.get("unit_basis") != baseline["unit_basis"]:
+            await db.reference_unit_costs.update_one(
+                {"version": baseline["version"]},
+                {"$set": {"unit_basis": dict(baseline["unit_basis"])}},
+            )
+            existing["unit_basis"] = dict(baseline["unit_basis"])
         return existing
     return await db.reference_unit_costs.find_one_and_update(
         {"version": baseline["version"]},
@@ -4956,6 +5086,7 @@ async def ensure_reference_unit_cost_baseline():
             "chemicals_per_kg": {
                 name: float(value) for name, value in baseline["chemicals_per_kg"].items()
             },
+            "unit_basis": dict(baseline["unit_basis"]),
             "created_by": "system",
             "reason": "Initial versioned SUPER IQ-FOAM reference costs",
             "created_at": now_iso(),
@@ -4967,7 +5098,16 @@ async def ensure_reference_unit_cost_baseline():
 
 async def list_reference_unit_cost_versions():
     await ensure_reference_unit_cost_baseline()
-    return await listall("reference_unit_costs", sort=("valid_from", 1), limit=500)
+    versions = await listall("reference_unit_costs", sort=("valid_from", 1), limit=500)
+    unit_basis = dict(REFERENCE_UNIT_COSTS[0]["unit_basis"])
+    for version in versions:
+        if not version.get("unit_basis"):
+            await db.reference_unit_costs.update_one(
+                {"version": version["version"]},
+                {"$set": {"unit_basis": unit_basis}},
+            )
+            version["unit_basis"] = dict(unit_basis)
+    return versions
 
 
 async def _claim_company_inventory_names(item):
@@ -5039,6 +5179,106 @@ async def ensure_superiqfoam_default_inventory():
             items.append(item)
         await _claim_company_inventory_names(item)
     await ensure_reference_unit_cost_baseline()
+    await migrate_superiqfoam_glue_inventory()
+
+
+async def migrate_superiqfoam_glue_inventory():
+    glue_product = next(
+        product for product in COMPANY_INVENTORY_DEFAULT_PRODUCTS
+        if product["key"] == "glue"
+    )
+    company_items = await listall("company_inventory", limit=5000)
+    glue_targets = [
+        item for item in company_items
+        if _company_inventory_matches_default(item, glue_product)
+    ]
+    glue_targets.sort(key=lambda item: (
+        item.get("system_default_key") != glue_product["key"],
+        str(item.get("created_at") or ""),
+        item.get("id", ""),
+    ))
+    if not glue_targets:
+        raise HTTPException(500, "Company Inventory GLUE record was not initialized")
+    default_glue = glue_targets[0]
+
+    chemical_rows = await listall("chemical_inventory", limit=5000)
+    migrated_unit_targets = {}
+    for row in chemical_rows:
+        if (
+            row.get("migrated_to_company_inventory")
+            or canonical_chemical_name(
+                row.get("chemical") or row.get("name"), row.get("aliases"),
+            ) != "GLUE"
+        ):
+            continue
+        source_id = row.get("id")
+        unit = str(row.get("unit") or "").strip()
+        if not source_id or not unit:
+            raise HTTPException(409, "A GLUE chemical inventory record is missing its ID or unit")
+
+        if _is_company_inventory_kg({"unit": unit}):
+            target = default_glue
+        else:
+            unit_key = _normalized_company_inventory_name(unit)
+            target = migrated_unit_targets.get(unit_key)
+            if target is None:
+                target = next((
+                    item for item in company_items
+                    if item.get("legacy_glue_unit_key") == unit_key
+                ), None)
+            if target is None:
+                target = await insert("company_inventory", {
+                    "name": f"Glue ({unit})",
+                    "category": "Glue",
+                    "size": "",
+                    "packaging": "",
+                    "packages": 0,
+                    "units_per_package": 0,
+                    "loose_units": 0,
+                    "available_qty": 0,
+                    "unit": unit,
+                    "notes": "Migrated from Chemical Inventory; original unit preserved",
+                    "aliases": ["GLUE", "Adhesive"],
+                    "legacy_glue_unit_key": unit_key,
+                    "stock_reference_quantity": 0,
+                    "created_by": "system",
+                    "created_by_name": "System",
+                })
+                company_items.append(target)
+            migrated_unit_targets[unit_key] = target
+
+        try:
+            quantity = (
+                float(row.get("capacity") or 0) * float(row.get("count") or 0)
+                - float(row.get("quantity_used") or 0)
+            )
+        except (TypeError, ValueError, OverflowError) as error:
+            raise HTTPException(
+                409, f"GLUE chemical inventory record {source_id} has invalid quantities",
+            ) from error
+        if not math.isfinite(quantity):
+            raise HTTPException(
+                409, f"GLUE chemical inventory record {source_id} has invalid quantities",
+            )
+        quantity = max(0, quantity)
+        await db.company_inventory.update_one(
+            {
+                "id": target["id"],
+                "migrated_chemical_inventory_ids": {"$ne": source_id},
+            },
+            {
+                "$inc": {"available_qty": quantity},
+                "$addToSet": {"migrated_chemical_inventory_ids": source_id},
+                "$set": {"updated_at": now_iso()},
+            },
+        )
+        await db.chemical_inventory.update_one(
+            {"id": source_id},
+            {"$set": {
+                "migrated_to_company_inventory": target["id"],
+                "migrated_at": now_iso(),
+            }},
+        )
 
 
 def company_inventory_total(item):
@@ -5057,7 +5297,9 @@ def company_inventory_unit_cost(item, reference_costs):
     )
     if not default:
         return None
-    return (reference_costs.get("fabric_per_roll") or {}).get(default["cost_key"])
+    cost_collection = default.get("cost_collection", "fabric_per_roll")
+    unit_cost = (reference_costs.get(cost_collection) or {}).get(default["cost_key"])
+    return float(unit_cost) if unit_cost is not None else None
 
 
 def company_inventory_low_stock_threshold(item, reference_quantity=None):
@@ -5068,8 +5310,11 @@ def company_inventory_low_stock_threshold(item, reference_quantity=None):
 
 
 def require_company_inventory_access(user, read_only=False):
-    if worker_restrictions_apply(user) and (
-        not read_only or "stock" not in (user.get("worker_allowed_sections") or [])
+    if not worker_restrictions_apply(user):
+        return
+    allowed = set(user.get("worker_allowed_sections") or [])
+    if not read_only or not allowed.intersection(
+        {"stock", "inventory", "company-inventory"}
     ):
         raise HTTPException(403, "This worker account cannot access Company Inventory")
 
@@ -5080,16 +5325,16 @@ async def get_company_inventory(user=Depends(get_current_user)):
     is_superiqfoam = (
         user.get("_active_company_id") or active_company_id.get() or DEFAULT_COMPANY_ID
     ) == DEFAULT_COMPANY_ID
+    if is_superiqfoam and not worker_restrictions_apply(user):
+        await ensure_superiqfoam_default_inventory()
     if is_superiqfoam:
-        default_count = await db.company_inventory.count_documents({"is_default": True})
-        if default_count < len(COMPANY_INVENTORY_DEFAULT_PRODUCTS):
-            await ensure_superiqfoam_default_inventory()
         versions = await list_reference_unit_cost_versions()
         reference_costs = resolve_reference_cost_version(today_str(), versions)
     else:
         reference_costs = resolve_reference_cost_version(today_str())
     items = await listall("company_inventory", sort=("category", 1), limit=2000)
     for item in items:
+        item.pop("last_quantity_audit", None)
         item["total"] = company_inventory_total(item)
         item["unit_cost"] = (
             company_inventory_unit_cost(item, reference_costs) if is_superiqfoam else None
@@ -5103,6 +5348,34 @@ async def get_company_inventory(user=Depends(get_current_user)):
     return items
 
 
+@api.get("/company-inventory/{item_id}")
+async def get_company_inventory_item(item_id: str, user=Depends(get_current_user)):
+    require_company_inventory_access(user, read_only=True)
+    item = await db.company_inventory.find_one({"id": item_id}, {"_id": 0})
+    if not item:
+        raise HTTPException(404, "Inventory item not found")
+    item.pop("last_quantity_audit", None)
+    item["total"] = company_inventory_total(item)
+    is_superiqfoam = (
+        user.get("_active_company_id") or active_company_id.get() or DEFAULT_COMPANY_ID
+    ) == DEFAULT_COMPANY_ID
+    if is_superiqfoam:
+        versions = await list_reference_unit_cost_versions()
+        reference_costs = resolve_reference_cost_version(today_str(), versions)
+    else:
+        reference_costs = resolve_reference_cost_version(today_str())
+    item["unit_cost"] = (
+        company_inventory_unit_cost(item, reference_costs) if is_superiqfoam else None
+    )
+    item["line_value"] = (
+        round(item["total"] * item["unit_cost"], 2)
+        if item["unit_cost"] is not None else None
+    )
+    item["low_stock_threshold"] = company_inventory_low_stock_threshold(item)
+    item["low_stock"] = item["total"] <= item["low_stock_threshold"]
+    return item
+
+
 @api.post("/company-inventory")
 async def add_company_inventory(body: CompanyInventoryIn, user=Depends(get_current_user)):
     require_company_inventory_access(user)
@@ -5112,15 +5385,14 @@ async def add_company_inventory(body: CompanyInventoryIn, user=Depends(get_curre
     total = company_inventory_total(inventory_data)
     inventory_data.update({
         "available_qty": total,
-        "aliases": [],
         "is_default": False,
         "is_locked_name": False,
     })
-    normalized_name = _normalized_company_inventory_name(inventory_data["name"])
+    requested_names = _company_inventory_name_keys(inventory_data)
     existing_items = await listall("company_inventory", limit=5000)
     duplicate = next((
         existing for existing in existing_items
-        if normalized_name in _company_inventory_name_keys(existing)
+        if requested_names.intersection(_company_inventory_name_keys(existing))
     ), None)
     if duplicate:
         raise HTTPException(409, {
@@ -5142,20 +5414,21 @@ async def add_company_inventory(body: CompanyInventoryIn, user=Depends(get_curre
             async with session.start_transaction():
                 session_token = active_mongo_session.set(session)
                 try:
-                    claimed = await db.company_inventory_name_claims.find_one(
-                        {"normalized_name": normalized_name}, {"_id": 0},
-                    )
-                    if claimed:
-                        raise HTTPException(409, {
-                            "code": "COMPANY_INVENTORY_PRODUCT_EXISTS",
-                            "message": "A product with this name or alias already exists. Use Update to replace its quantity.",
-                            "inventory_item_id": claimed.get("inventory_item_id"),
+                    for normalized_name in requested_names:
+                        claimed = await db.company_inventory_name_claims.find_one(
+                            {"normalized_name": normalized_name}, {"_id": 0},
+                        )
+                        if claimed:
+                            raise HTTPException(409, {
+                                "code": "COMPANY_INVENTORY_PRODUCT_EXISTS",
+                                "message": "A product with this name or alias already exists. Use Update to replace its quantity.",
+                                "inventory_item_id": claimed.get("inventory_item_id"),
+                            })
+                        await db.company_inventory_name_claims.insert_one({
+                            "id": normalized_name,
+                            "normalized_name": normalized_name,
+                            "inventory_item_id": item_id,
                         })
-                    await db.company_inventory_name_claims.insert_one({
-                        "id": normalized_name,
-                        "normalized_name": normalized_name,
-                        "inventory_item_id": item_id,
-                    })
                     item = await insert("company_inventory", item)
                     await log_audit("company_inventory", item["id"], "created", user, after=item)
                 finally:
@@ -5188,67 +5461,81 @@ async def replace_company_inventory_quantity(
     user=Depends(get_current_user),
 ):
     require_company_inventory_access(user)
-    session = await client.start_session()
-    async with session:
-        async with session.start_transaction():
-            session_token = active_mongo_session.set(session)
-            try:
-                before = await db.company_inventory.find_one({"id": item_id}, {"_id": 0})
-                if not before:
-                    raise HTTPException(404, "Inventory item not found")
-                previous_quantity = company_inventory_total(before)
-                now = now_iso()
-                quantity = round(body.new_quantity, 4)
-                result = await db.company_inventory.update_one(
-                    {"id": item_id},
-                    {"$set": {
-                        "available_qty": quantity,
-                        "packages": 0,
-                        "units_per_package": 0,
-                        "loose_units": quantity,
-                        "daily_remaining_quantity": None,
-                        "daily_remaining_date": None,
-                        "stock_reference_quantity": max(
-                            float(before.get("stock_reference_quantity", previous_quantity) or 0),
-                            quantity,
-                        ),
-                        "updated_at": now,
-                    }},
-                )
-                if result.matched_count != 1:
-                    raise HTTPException(409, "Inventory item changed; reload and try again")
-                after = await db.company_inventory.find_one({"id": item_id}, {"_id": 0})
-                after["total"] = company_inventory_total(after)
-                is_superiqfoam = (
-                    user.get("_active_company_id") or active_company_id.get() or DEFAULT_COMPANY_ID
-                ) == DEFAULT_COMPANY_ID
-                if is_superiqfoam:
-                    versions = await list_reference_unit_cost_versions()
-                    reference_costs = resolve_reference_cost_version(today_str(), versions)
-                    after["unit_cost"] = company_inventory_unit_cost(after, reference_costs)
-                else:
-                    after["unit_cost"] = None
-                after["line_value"] = (
-                    round(after["total"] * after["unit_cost"], 2)
-                    if after["unit_cost"] is not None else None
-                )
-                audit = {
-                    "id": new_id(),
-                    "company_inventory_id": item_id,
-                    "previous_qty": previous_quantity,
-                    "new_qty": quantity,
-                    "updated_by": user["id"],
-                    "updated_by_name": user.get("name") or user.get("username") or "",
-                    "timestamp": now,
-                    "reason": body.reason,
-                }
-                await db.company_inventory_quantity_audit.insert_one(audit)
-                await log_audit(
-                    "company_inventory", item_id, "quantity_replaced", user,
-                    before=before, after=after, reason=body.reason,
-                )
-            finally:
-                active_mongo_session.reset(session_token)
+    async def replace_and_audit(embed_audit=False):
+        before = await db.company_inventory.find_one({"id": item_id}, {"_id": 0})
+        if not before:
+            raise HTTPException(404, "Inventory item not found")
+        previous_quantity = company_inventory_total(before)
+        now = now_iso()
+        quantity = round(body.new_quantity, 4)
+        audit = {
+            "id": new_id(),
+            "company_inventory_id": item_id,
+            "previous_qty": previous_quantity,
+            "new_qty": quantity,
+            "updated_by": user["id"],
+            "updated_by_name": user.get("name") or user.get("username") or "",
+            "timestamp": now,
+            "reason": body.reason,
+        }
+        update_filter = {"id": item_id}
+        if embed_audit:
+            update_filter["available_qty"] = before.get("available_qty")
+        update_values = {
+            "available_qty": quantity,
+            "packages": 0,
+            "units_per_package": 0,
+            "loose_units": quantity,
+            "daily_remaining_quantity": None,
+            "daily_remaining_date": None,
+            "stock_reference_quantity": max(
+                float(before.get("stock_reference_quantity", previous_quantity) or 0),
+                quantity,
+            ),
+            "updated_at": now,
+        }
+        if embed_audit:
+            update_values["last_quantity_audit"] = audit
+        result = await db.company_inventory.update_one(
+            update_filter, {"$set": update_values},
+        )
+        if result.matched_count != 1:
+            raise HTTPException(409, "Inventory item changed; reload and try again")
+        after = await db.company_inventory.find_one({"id": item_id}, {"_id": 0})
+        after.pop("last_quantity_audit", None)
+        after["total"] = company_inventory_total(after)
+        is_superiqfoam = (
+            user.get("_active_company_id") or active_company_id.get() or DEFAULT_COMPANY_ID
+        ) == DEFAULT_COMPANY_ID
+        if is_superiqfoam:
+            versions = await list_reference_unit_cost_versions()
+            reference_costs = resolve_reference_cost_version(today_str(), versions)
+            after["unit_cost"] = company_inventory_unit_cost(after, reference_costs)
+        else:
+            after["unit_cost"] = None
+        after["line_value"] = (
+            round(after["total"] * after["unit_cost"], 2)
+            if after["unit_cost"] is not None else None
+        )
+        await db.company_inventory_quantity_audit.insert_one(audit)
+        await log_audit(
+            "company_inventory", item_id, "quantity_replaced", user,
+            before=before, after=after, reason=body.reason,
+        )
+        return after
+
+    topology = await client.admin.command("hello")
+    if topology.get("setName") or topology.get("msg") == "isdbgrid":
+        session = await client.start_session()
+        async with session:
+            async with session.start_transaction():
+                session_token = active_mongo_session.set(session)
+                try:
+                    after = await replace_and_audit()
+                finally:
+                    active_mongo_session.reset(session_token)
+    else:
+        after = await replace_and_audit(embed_audit=True)
     after["low_stock_threshold"] = company_inventory_low_stock_threshold(after)
     after["low_stock"] = after["total"] <= after["low_stock_threshold"]
     await update_low_stock_notification(
@@ -5300,6 +5587,9 @@ async def override_company_inventory_reference_cost(
                     "version": version,
                     "valid_from": body.effective_from,
                     "currency": current.get("currency", "ZAR"),
+                    "unit_basis": dict(
+                        current.get("unit_basis") or REFERENCE_UNIT_COSTS[0]["unit_basis"]
+                    ),
                     "fabric_per_roll": dict(current["fabric_per_roll"]),
                     "chemicals_per_kg": dict(current["chemicals_per_kg"]),
                     "created_by": user["id"],
@@ -5308,13 +5598,14 @@ async def override_company_inventory_reference_cost(
                     "overridden_product": product["name"],
                     "created_at": now_iso(),
                 }
-                updated_costs["fabric_per_roll"][product["cost_key"]] = body.unit_cost
+                cost_collection = product.get("cost_collection", "fabric_per_roll")
+                updated_costs[cost_collection][product["cost_key"]] = body.unit_cost
                 await insert("reference_unit_costs", updated_costs)
                 await log_audit(
                     "reference_unit_costs", version, "unit_cost_overridden", user,
                     before={
                         "product": product["name"],
-                        "unit_cost": current["fabric_per_roll"][product["cost_key"]],
+                        "unit_cost": current[cost_collection][product["cost_key"]],
                         "valid_from": current["valid_from"],
                     },
                     after={
@@ -5406,12 +5697,12 @@ async def update_company_inventory(item_id: str, body: CompanyInventoryIn, user=
         or inventory_data["unit"] != before.get("unit")
     ):
         raise HTTPException(409, "The category and unit of a system product are locked")
-    normalized_name = _normalized_company_inventory_name(inventory_data["name"])
+    requested_names = _company_inventory_name_keys(inventory_data)
     existing_items = await listall("company_inventory", limit=5000)
     duplicate = next((
         existing for existing in existing_items
         if existing["id"] != item_id
-        and normalized_name in _company_inventory_name_keys(existing)
+        and requested_names.intersection(_company_inventory_name_keys(existing))
     ), None)
     if duplicate:
         raise HTTPException(409, {
@@ -5443,6 +5734,13 @@ async def update_company_inventory(item_id: str, body: CompanyInventoryIn, user=
         "/company-inventory",
     )
     return item
+
+
+@api.patch("/company-inventory", include_in_schema=False)
+@api.patch("/company-inventory/{item_id}", include_in_schema=False)
+async def reject_company_inventory_patch(user=Depends(get_current_user)):
+    require_company_inventory_access(user)
+    raise HTTPException(405, "PATCH is not supported for Company Inventory")
 
 
 @api.delete("/company-inventory/{item_id}")
@@ -19892,26 +20190,63 @@ def _raw_inventory_identity(line):
 async def _raw_inventory_target(line, is_chemical, create=False):
     product = line["product"].strip()
     unit_value = line["unit"].strip()
-    if _raw_goes_to_chemicals(is_chemical):
-        name = re.escape(product)
-        unit = re.escape(unit_value)
-        container = re.escape(line.get("container_type") or "Barrel")
-        query = {
-            "chemical": {"$regex": f"^{name}$", "$options": "i"},
-            "capacity": float(line["size"]),
-            "unit": {"$regex": f"^{unit}$", "$options": "i"},
-            "container_type": {"$regex": f"^{container}$", "$options": "i"},
-        }
-        found = await db.chemical_inventory.find_one(query, {"_id": 0})
-        if found or not create:
-            return "chemical_inventory", found
+    is_company_glue = (
+        (active_company_id.get() or DEFAULT_COMPANY_ID) == DEFAULT_COMPANY_ID
+        and canonical_chemical_name(product) == "GLUE"
+    )
+    if _raw_goes_to_chemicals(is_chemical) and not is_company_glue:
+        capacity = float(line["size"])
+        container_type = line.get("container_type") or "Barrel"
+        canonical = canonical_chemical_name(product)
+        name_keys = _chemical_inventory_name_keys({"chemical": product})
+        chemical_items = await listall("chemical_inventory", limit=2000)
+        matches = [
+            item for item in chemical_items
+            if math.isclose(float(item.get("capacity") or 0), capacity)
+            and (item.get("unit") or "").strip().casefold() == unit_value.casefold()
+            and (item.get("container_type") or "Barrel").strip().casefold() == container_type.casefold()
+            and name_keys.intersection(_chemical_inventory_name_keys(item))
+        ]
+        matches.sort(key=lambda item: (
+            (item.get("chemical") or "").strip().casefold() != product.casefold(),
+            item.get("id", ""),
+        ))
+        if matches or not create:
+            return "chemical_inventory", matches[0] if matches else None
+        chemical = canonical or product
+        aliases = set(CHEMICAL_ALIASES.get(canonical, set()))
+        if product.casefold() != chemical.casefold():
+            aliases.add(product)
         created = await insert("chemical_inventory", {
-            "chemical": line["product"].strip(), "container_type": line.get("container_type") or "Barrel",
-            "capacity": float(line["size"]), "unit": line["unit"].strip(), "count": 0,
+            "chemical": chemical, "aliases": sorted(aliases),
+            "container_type": container_type, "capacity": capacity,
+            "unit": unit_value, "count": 0,
         })
         return "chemical_inventory", created
-    category = _raw_inventory_category(line.get("category"))
+    category = "Glue" if is_company_glue else _raw_inventory_category(line.get("category"))
     size = (line.get("size") or "").strip()
+    if is_company_glue and not _is_company_inventory_kg({"unit": unit_value}):
+        unit_key = _normalized_company_inventory_name(unit_value)
+        target = await db.company_inventory.find_one(
+            {"legacy_glue_unit_key": unit_key}, {"_id": 0},
+        )
+        if target or not create:
+            return "company_inventory", target
+        target = await insert("company_inventory", {
+            "name": f"Glue ({unit_value})",
+            "category": "Glue",
+            "size": "",
+            "packaging": "",
+            "packages": 0,
+            "units_per_package": 0,
+            "loose_units": 0,
+            "available_qty": 0,
+            "unit": unit_value,
+            "notes": "Company Inventory GLUE; original unit preserved",
+            "aliases": ["GLUE", "Adhesive"],
+            "legacy_glue_unit_key": unit_key,
+        })
+        return "company_inventory", target
     default_key = _company_inventory_default_key({
         "name": product,
         "category": category,
@@ -19932,24 +20267,23 @@ async def _raw_inventory_target(line, is_chemical, create=False):
     identity = _raw_inventory_identity({
         **line, "product": product, "category": category, "size": size, "unit": unit_value,
     })
-    cursor = db.company_inventory.find(
-        {"name": {"$regex": f"^{re.escape(product)}$", "$options": "i"}},
-        {"_id": 0},
-    )
-    found = None
-    async for item in cursor:
-        if _raw_inventory_identity(item) == identity:
-            found = item
-            break
+    product_key = _normalized_company_inventory_name(product)
+    existing_items = await listall("company_inventory", limit=5000)
+    found = next((
+        item for item in existing_items
+        if product_key in _company_inventory_name_keys(item)
+        and _raw_inventory_identity(item)[1:] == identity[1:]
+    ), None)
     if found:
-        normalized = {
-            "name": product,
-            "category": category,
-            "size": size,
-            "unit": unit_value,
-        }
-        if any(found.get(key, "") != value for key, value in normalized.items()):
-            found = await update_doc("company_inventory", found["id"], normalized)
+        if product_key == _normalized_company_inventory_name(found.get("name")):
+            normalized = {
+                "name": product,
+                "category": category,
+                "size": size,
+                "unit": unit_value,
+            }
+            if any(found.get(key, "") != value for key, value in normalized.items()):
+                found = await update_doc("company_inventory", found["id"], normalized)
         return "company_inventory", found
     if not create:
         return "company_inventory", None
@@ -19965,7 +20299,14 @@ async def _apply_raw_grv(grv, user, direction, *, allow_negative=False, allow_mi
     is_chemical = bool(grv.get("is_chemical"))
     grouped = {}
     for line in grv.get("items", []):
-        quantity = float(line.get("accepted_quantity", 0))
+        is_company_glue = (
+            (active_company_id.get() or DEFAULT_COMPANY_ID) == DEFAULT_COMPANY_ID
+            and canonical_chemical_name(line.get("product")) == "GLUE"
+        )
+        quantity = float(
+            line.get("total_quantity") or line.get("accepted_quantity", 0)
+            if is_company_glue else line.get("accepted_quantity", 0)
+        )
         if quantity <= 0:
             continue
         key = _raw_key(line)
@@ -20023,15 +20364,25 @@ async def rebuild_superiqfoam_company_inventory(user):
         raise HTTPException(409, "Wait for the current raw-material GRV operation to finish, then retry")
 
     confirmed_statuses = {"completed", "partially_received", "discrepancy"}
+    existing_items = [
+        item async for item in db.company_inventory.find({}, {"_id": 0})
+    ]
     inventory_totals = {}
     source_movements = []
     for grv in raw_grvs:
-        if grv.get("status") not in confirmed_statuses or grv.get("is_chemical"):
+        if grv.get("status") not in confirmed_statuses:
             continue
         grv_lines = {}
         for line in grv.get("items", []):
+            is_company_glue = canonical_chemical_name(line.get("product")) == "GLUE"
+            if grv.get("is_chemical") and not is_company_glue:
+                continue
             try:
-                quantity = float(line.get("accepted_quantity", 0) or 0)
+                quantity = float(
+                    (line.get("total_quantity") or line.get("accepted_quantity", 0))
+                    if is_company_glue
+                    else (line.get("accepted_quantity", 0) or 0)
+                )
             except (TypeError, ValueError, OverflowError) as error:
                 raise HTTPException(409, f"GRV {grv.get('grv_number', grv['id'])} has an invalid accepted quantity") from error
             if not math.isfinite(quantity) or quantity < 0:
@@ -20041,20 +20392,42 @@ async def rebuild_superiqfoam_company_inventory(user):
             material = {
                 **line,
                 "product": (line.get("product") or "").strip(),
-                "category": _raw_inventory_category(line.get("category")),
+                "category": (
+                    "Glue" if is_company_glue
+                    else _raw_inventory_category(line.get("category"))
+                ),
                 "size": (line.get("size") or "").strip(),
                 "unit": (line.get("unit") or "").strip(),
             }
             if not material["product"]:
                 raise HTTPException(409, f"GRV {grv.get('grv_number', grv['id'])} has a raw material without a name")
+            default_key = _company_inventory_default_key(material)
+            if not default_key:
+                product_key = _normalized_company_inventory_name(material["product"])
+                line_identity = _raw_inventory_identity(material)
+                existing_alias = next((
+                    item for item in existing_items
+                    if product_key in _company_inventory_name_keys(item)
+                    and _raw_inventory_identity(item)[1:] == line_identity[1:]
+                ), None)
+                if existing_alias:
+                    material.update({
+                        "product": existing_alias.get("name") or material["product"],
+                        "category": _raw_inventory_category(
+                            existing_alias.get("category") or material["category"],
+                        ),
+                        "size": existing_alias.get("size") or material["size"],
+                        "unit": existing_alias.get("unit") or material["unit"],
+                    })
+            identity = ("system_default", default_key) if default_key else _raw_inventory_identity(material)
             key = _raw_key(line)
             if key not in grv_lines:
-                grv_lines[key] = {"line": material, "quantity": quantity}
+                grv_lines[key] = {"line": material, "identity": identity, "quantity": quantity}
             else:
                 grv_lines[key]["quantity"] = round(grv_lines[key]["quantity"] + quantity, 4)
 
         for raw_key, entry in grv_lines.items():
-            identity = _raw_inventory_identity(entry["line"])
+            identity = entry["identity"]
             if identity not in inventory_totals:
                 inventory_totals[identity] = {
                     "line": entry["line"],
@@ -20071,9 +20444,6 @@ async def rebuild_superiqfoam_company_inventory(user):
                 "identity": identity,
             })
 
-    existing_items = [
-        item async for item in db.company_inventory.find({}, {"_id": 0})
-    ]
     existing_by_identity = {}
     existing_defaults = {}
     for item in existing_items:
@@ -23305,10 +23675,10 @@ def financial_stock_zone_value(stock_rows, prices, zone=2):
     }
 
 
-async def load_financial_stock_values(user):
+async def load_financial_stock_values(user, *, for_performance_report=False):
     unavailable_stock = {"value": None, "unpriced_count": 0, "status": "restricted"}
     unavailable_chemicals = {"value": None, "unvalued_count": 0, "status": "restricted"}
-    if not can_view_dashboard_stock_value(user or {}):
+    if not can_view_dashboard_stock_value(user or {}) and not for_performance_report:
         return unavailable_stock, unavailable_chemicals
     stock_rows, prices, chemical_rows = await asyncio.gather(
         listall("stock", limit=None),
@@ -23329,7 +23699,10 @@ async def load_financial_stock_values(user):
     ]
     return (
         financial_stock_zone_value(current_stock_rows, prices, zone=2),
-        financial_chemical_inventory_value(chemical_rows),
+        financial_chemical_inventory_value([
+            row for row in chemical_rows
+            if not row.get("migrated_to_company_inventory")
+        ]),
     )
 
 
@@ -24148,6 +24521,153 @@ async def get_financial_report(
     return report
 
 
+class PerformanceReportSnapshotIn(BaseModel):
+    start_date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    end_date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    company_id: str = DEFAULT_COMPANY_ID
+
+    @model_validator(mode="after")
+    def validate_period(self):
+        try:
+            start = date.fromisoformat(self.start_date)
+            end = date.fromisoformat(self.end_date)
+        except ValueError as error:
+            raise ValueError("Enter valid report dates") from error
+        if end < start:
+            raise ValueError("The report end date must be on or after the start date")
+        return self
+
+
+class PerformanceReportFormulaSettingsIn(BaseModel):
+    company_id: str = DEFAULT_COMPANY_ID
+    owner_profit_formula_id: str
+
+    @model_validator(mode="after")
+    def validate_formula(self):
+        if self.owner_profit_formula_id not in {
+            formula["id"] for formula in OWNER_PROFIT_FORMULAS
+        }:
+            raise ValueError("Select a supported Owner Profit formula.")
+        return self
+
+
+def _performance_report_setting_id(user_id):
+    return f"owner-profit-formula:{user_id}"
+
+
+async def _load_performance_report_formula_setting(user):
+    setting = await db.report_settings.find_one(
+        {"id": _performance_report_setting_id(user["id"])},
+        {"_id": 0},
+    )
+    formula_id = (
+        setting.get("owner_profit_formula_id")
+        if setting else DEFAULT_OWNER_PROFIT_FORMULA_ID
+    )
+    if formula_id not in {formula["id"] for formula in OWNER_PROFIT_FORMULAS}:
+        raise HTTPException(500, "Saved Owner Profit formula configuration is invalid.")
+    return setting, formula_id
+
+
+async def _performance_snapshot_comparison(report):
+    snapshot = await db.performance_report_snapshots.find_one(
+        {},
+        {
+            "_id": 0,
+            "id": 1,
+            "period_start": 1,
+            "period_end": 1,
+            "generated_at": 1,
+            "reference_cost_version": 1,
+            "report.kpis.company_capital": 1,
+            "report.kpis.remaining_material": 1,
+            "report.kpis.grv_value": 1,
+            "report.expenses.total": 1,
+        },
+        sort=[("generated_at", -1)],
+    )
+    if not snapshot:
+        return {
+            "status": "missing",
+            "message": "No saved report snapshot is available yet.",
+            "snapshot_id": None,
+            "generated_at": None,
+            "period_start": None,
+            "period_end": None,
+            "reference_cost_version": None,
+            "current_reference_cost_version": (report.get("reference_unit_costs") or {}).get("version"),
+            "reference_cost_changed": False,
+            "differences": {},
+        }
+
+    same_period = (
+        snapshot.get("period_start") == report["period"]["start"]
+        and snapshot.get("period_end") == report["period"]["end"]
+    )
+    if not same_period:
+        return {
+            "status": "missing",
+            "message": "The latest saved report uses a different date range; no like-for-like comparison is available.",
+            "snapshot_id": snapshot.get("id"),
+            "generated_at": snapshot.get("generated_at"),
+            "period_start": snapshot.get("period_start"),
+            "period_end": snapshot.get("period_end"),
+            "reference_cost_version": snapshot.get("reference_cost_version"),
+            "differences": {},
+        }
+
+    old_report = snapshot.get("report") or {}
+    old_kpis = old_report.get("kpis") or {}
+    new_kpis = report.get("kpis") or {}
+    metrics = {
+        "company_capital": (
+            new_kpis.get("company_capital"), old_kpis.get("company_capital"),
+        ),
+        "remaining_material": (
+            new_kpis.get("remaining_material"), old_kpis.get("remaining_material"),
+        ),
+        "grv_value": (new_kpis.get("grv_value"), old_kpis.get("grv_value")),
+        "operating_expenses": (
+            (report.get("expenses") or {}).get("total"),
+            (old_report.get("expenses") or {}).get("total"),
+        ),
+    }
+    differences = {
+        name: round(float(current) - float(previous), 2)
+        if current is not None and previous is not None else None
+        for name, (current, previous) in metrics.items()
+    }
+    measured = [value for value in differences.values() if value is not None]
+    reference_cost_changed = (
+        snapshot.get("reference_cost_version")
+        != (report.get("reference_unit_costs") or {}).get("version")
+    )
+    status = (
+        "warning" if reference_cost_changed
+        else "missing" if not measured
+        else "warning" if any(abs(value) > 0.01 for value in measured)
+        else "pass"
+    )
+    return {
+        "status": status,
+        "message": (
+            "Values match the latest saved snapshot for this date range."
+            if status == "pass"
+            else "One or more values differ from the latest saved snapshot for this date range."
+            if status == "warning"
+            else "No comparable totals are available in the latest saved snapshot."
+        ),
+        "snapshot_id": snapshot.get("id"),
+        "generated_at": snapshot.get("generated_at"),
+        "period_start": snapshot.get("period_start"),
+        "period_end": snapshot.get("period_end"),
+        "reference_cost_version": snapshot.get("reference_cost_version"),
+        "current_reference_cost_version": (report.get("reference_unit_costs") or {}).get("version"),
+        "reference_cost_changed": reference_cost_changed,
+        "differences": differences,
+    }
+
+
 @api.get("/reports/performance")
 async def get_performance_report(
     start_date: str,
@@ -24161,6 +24681,8 @@ async def get_performance_report(
     report_user = {**user, "_active_company_id": report_company_id}
     company_context = active_company_id.set(report_company_id)
     try:
+        require_company_inventory_access(report_user, read_only=True)
+        require_chemical_access(report_user)
         financial = await get_financial_report(
             period="custom",
             mode="expenses_only",
@@ -24169,29 +24691,244 @@ async def get_performance_report(
             end_date=end_date,
             user=report_user,
         )
+        report_stock_value, _ = await load_financial_stock_values(
+            report_user, for_performance_report=True,
+        )
+        financial["summary"].update({
+            "stock_value_zone2": report_stock_value["value"],
+            "stock_value_zone2_unpriced_count": report_stock_value["unpriced_count"],
+            "stock_value_zone2_status": report_stock_value["status"],
+        })
+
+        async def recompute_report():
+            formula_setting, formula_id = await _load_performance_report_formula_setting(user)
+            company_items = await get_company_inventory(user=report_user)
+            chemical_items = await get_chemical_inventory(user=report_user)
+            stock_items = await get_stock(user=report_user)
+            reference_versions = await list_reference_unit_cost_versions()
+            stock_ready_pcs = sum(
+                (max(Decimal("0"), D(row.get("current", 0))) for row in stock_items),
+                Decimal("0"),
+            )
+            report = build_performance_report(
+                financial, company_items, chemical_items, financial["start"], financial["end"],
+                stock_ready_pcs, reference_versions, formula_id,
+            )
+            return report, formula_setting
+
+        async def finalize_report(report, formula_setting):
+            report["generated_at"] = now_iso()
+            report["as_at_date"] = local_today().isoformat()
+            report["owner_profit_setting"] = {
+                "owner_profit_formula_id": report["owner_profit_formula"]["id"],
+                "updated_by": formula_setting.get("updated_by") if formula_setting else None,
+                "updated_at": formula_setting.get("updated_at") if formula_setting else None,
+            }
+            report["notes"].append(
+                "Date-range flows (invoices, payments received, GRV and operating expenses) use the selected period. "
+                f"Customer Outstanding is a period-end balance as at {report['period']['end']}. "
+                f"Inventory and stock balances are live values as at {report['as_at_date']}."
+            )
+            report["snapshot_comparison"] = await _performance_snapshot_comparison(report)
+            return report
+
+        topology = await client.admin.command("hello")
+        if not topology.get("setName") and topology.get("msg") != "isdbgrid":
+            report, formula_setting = await recompute_report()
+            warning = (
+                "This MongoDB deployment does not support transactions; inventory balances "
+                "were read without an atomic snapshot."
+            )
+            report["audit"]["warnings"].append(warning)
+            report["audit"]["status"] = "warning"
+            report["inventory_snapshot"] = "non_atomic"
+            return await finalize_report(report, formula_setting)
+
         session = await client.start_session()
         async with session:
             async with session.start_transaction():
                 session_token = active_mongo_session.set(session)
                 try:
-                    require_company_inventory_access(report_user, read_only=True)
-                    require_chemical_access(report_user)
-                    company_items = await get_company_inventory(user=report_user)
-                    chemical_items = await get_chemical_inventory(user=report_user)
-                    stock_items = await get_stock(user=report_user)
-                    reference_versions = await list_reference_unit_cost_versions()
-                    stock_ready_pcs = sum(
-                        (max(Decimal("0"), D(row.get("current", 0))) for row in stock_items),
-                        Decimal("0"),
-                    )
-                    return build_performance_report(
-                        financial, company_items, chemical_items, financial["start"], financial["end"],
-                        stock_ready_pcs, reference_versions,
-                    )
+                    report, formula_setting = await recompute_report()
+                    report["inventory_snapshot"] = "atomic"
+                    return await finalize_report(report, formula_setting)
                 finally:
                     active_mongo_session.reset(session_token)
     finally:
         active_company_id.reset(company_context)
+
+
+def _performance_report_access(user, company_id=None):
+    report_company_id = financial_report_company(user, company_id)
+    if report_company_id != DEFAULT_COMPANY_ID:
+        raise HTTPException(403, "The Performance Report is available only for SUPERIQFOAM")
+    report_user = {**user, "_active_company_id": report_company_id}
+    require_company_inventory_access(report_user, read_only=True)
+    require_chemical_access(report_user)
+    return report_company_id
+
+
+@api.get("/reports/performance/settings")
+async def get_performance_report_settings(
+    company_id: Optional[str] = None,
+    user=Depends(get_current_user),
+):
+    report_company_id = _performance_report_access(user, company_id)
+    company_context = active_company_id.set(report_company_id)
+    try:
+        setting, formula_id = await _load_performance_report_formula_setting(user)
+    finally:
+        active_company_id.reset(company_context)
+    selected_formula = next(
+        formula for formula in OWNER_PROFIT_FORMULAS if formula["id"] == formula_id
+    )
+    return {
+        "owner_profit_formula_id": formula_id,
+        "updated_by": setting.get("updated_by") if setting else None,
+        "updated_at": setting.get("updated_at") if setting else None,
+        "formulas": [
+            {key: formula[key] for key in ("id", "name", "expression")}
+            for formula in OWNER_PROFIT_FORMULAS
+        ],
+        "selected_formula": {
+            key: selected_formula[key] for key in ("id", "name", "expression")
+        },
+    }
+
+
+@api.put("/reports/performance/settings")
+async def update_performance_report_settings(
+    body: PerformanceReportFormulaSettingsIn,
+    user=Depends(get_current_user),
+):
+    report_company_id = _performance_report_access(user, body.company_id)
+    timestamp = now_iso()
+    company_context = active_company_id.set(report_company_id)
+    try:
+        await db.report_settings.update_one(
+            {"id": _performance_report_setting_id(user["id"])},
+            {
+                "$set": {
+                    "owner_profit_formula_id": body.owner_profit_formula_id,
+                    "updated_by": user["id"],
+                    "updated_at": timestamp,
+                },
+                "$setOnInsert": {
+                    "created_by": user["id"],
+                    "created_at": timestamp,
+                },
+            },
+            upsert=True,
+        )
+    finally:
+        active_company_id.reset(company_context)
+    selected_formula = next(
+        formula for formula in OWNER_PROFIT_FORMULAS
+        if formula["id"] == body.owner_profit_formula_id
+    )
+    return {
+        "owner_profit_formula_id": body.owner_profit_formula_id,
+        "updated_by": user["id"],
+        "updated_at": timestamp,
+        "selected_formula": {
+            key: selected_formula[key] for key in ("id", "name", "expression")
+        },
+    }
+
+
+@api.post("/reports/performance/snapshots")
+async def save_performance_report_snapshot(
+    body: PerformanceReportSnapshotIn,
+    user=Depends(get_current_user),
+):
+    report_company_id = _performance_report_access(user, body.company_id)
+    report = await get_performance_report(
+        body.start_date, body.end_date, report_company_id, user,
+    )
+    snapshot = {
+        "period_start": report["period"]["start"],
+        "period_end": report["period"]["end"],
+        "generated_at": report["generated_at"],
+        "as_at_date": report["as_at_date"],
+        "reference_cost_version": report["reference_unit_costs"]["version"],
+        "report": report,
+        "created_by": user["id"],
+    }
+    company_context = active_company_id.set(report_company_id)
+    try:
+        saved = await insert("performance_report_snapshots", snapshot)
+    finally:
+        active_company_id.reset(company_context)
+    return {
+        "id": saved["id"],
+        "period_start": saved["period_start"],
+        "period_end": saved["period_end"],
+        "generated_at": saved["generated_at"],
+        "as_at_date": saved["as_at_date"],
+        "reference_cost_version": saved["reference_cost_version"],
+        "report": saved["report"],
+    }
+
+
+@api.get("/reports/performance/snapshots")
+async def list_performance_report_snapshots(
+    company_id: Optional[str] = None,
+    user=Depends(get_current_user),
+):
+    report_company_id = _performance_report_access(user, company_id)
+    company_context = active_company_id.set(report_company_id)
+    try:
+        snapshots = await db.performance_report_snapshots.find(
+            {},
+            {
+                "_id": 0,
+                "id": 1,
+                "period_start": 1,
+                "period_end": 1,
+                "generated_at": 1,
+                "as_at_date": 1,
+                "reference_cost_version": 1,
+                "report.kpis.company_capital": 1,
+            },
+        ).sort("generated_at", -1).to_list(50)
+    finally:
+        active_company_id.reset(company_context)
+    return [{
+        "id": item["id"],
+        "period_start": item["period_start"],
+        "period_end": item["period_end"],
+        "generated_at": item["generated_at"],
+        "as_at_date": item["as_at_date"],
+        "reference_cost_version": item["reference_cost_version"],
+        "company_capital": (item.get("report", {}).get("kpis") or {}).get("company_capital"),
+    } for item in snapshots]
+
+
+@api.get("/reports/performance/snapshots/{snapshot_id}")
+async def get_performance_report_snapshot(
+    snapshot_id: str,
+    company_id: Optional[str] = None,
+    user=Depends(get_current_user),
+):
+    report_company_id = _performance_report_access(user, company_id)
+    company_context = active_company_id.set(report_company_id)
+    try:
+        snapshot = await db.performance_report_snapshots.find_one(
+            {"id": snapshot_id}, {"_id": 0},
+        )
+    finally:
+        active_company_id.reset(company_context)
+    if not snapshot:
+        raise HTTPException(404, "Performance report snapshot not found")
+    return {
+        "id": snapshot["id"],
+        "period_start": snapshot["period_start"],
+        "period_end": snapshot["period_end"],
+        "generated_at": snapshot["generated_at"],
+        "as_at_date": snapshot["as_at_date"],
+        "reference_cost_version": snapshot["reference_cost_version"],
+        "report": snapshot["report"],
+    }
 
 
 @api.get("/reports/financial/export.xlsx")
@@ -27766,6 +28503,16 @@ async def seed():
         unique=True,
         name="reference_unit_cost_version_once",
     )
+    await create_company_unique_index(
+        db.performance_report_snapshots,
+        "id",
+        unique=True,
+        name="performance_report_snapshot_id_once",
+    )
+    await db.performance_report_snapshots.create_index(
+        [("company_id", 1), ("generated_at", -1)],
+        name="performance_report_snapshots_latest",
+    )
 
 async def initialize_company_profiles():
     for profile in COMPANY_PROFILES:
@@ -28039,6 +28786,12 @@ async def ensure_performance_indexes(database):
         create_collection_indexes(collection_name, definitions)
         for collection_name, definitions in indexes.items()
     ))
+    await create_company_unique_index(
+        database.report_settings,
+        "id",
+        unique=True,
+        name="report_setting_once",
+    )
 
 async def initialize_empty_company(company_id):
     company_db = tenant_database(client, base_db, company_id)

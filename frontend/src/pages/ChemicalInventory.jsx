@@ -28,7 +28,7 @@ function Choice({ label, options, value, custom, onValue, onCustom, type = "text
   );
 }
 
-const blank = { chemical: "", type: CONTAINER_TYPES[0], typeCustom: "", capacity: "", capacityCustom: "", unit: "", unitCustom: "", count: "" };
+const blank = { chemical: "", aliases: "", type: CONTAINER_TYPES[0], typeCustom: "", capacity: "", capacityCustom: "", unit: "", unitCustom: "", count: "" };
 
 export default function ChemicalInventory() {
   const { user } = useAuth();
@@ -50,14 +50,20 @@ export default function ChemicalInventory() {
   const totals = useMemo(() => {
     const map = new Map();
     (items || []).forEach((item) => {
-      const key = `${item.chemical.toLowerCase()}|${item.unit.toLowerCase()}`;
+      const chemical = item.canonical_chemical || item.chemical;
+      const key = `${chemical.toLowerCase()}|${item.unit.toLowerCase()}`;
       const entry = map.get(key) || {
-        chemical: item.chemical, unit: item.unit, total: 0, containers: 0,
-        low_stock: false, minimum_stock: item.minimum_stock ?? null,
+        chemical, unit: item.unit, total: 0, containers: 0,
+        low_stock: false, minimum_stock: item.minimum_stock ?? null, aliases: new Set(),
       };
       entry.total += Number(item.available_quantity ?? item.capacity * item.count);
       entry.containers += item.count;
       entry.low_stock ||= item.low_stock;
+      const aliases = Array.isArray(item.aliases)
+        ? [...item.aliases]
+        : typeof item.aliases === "string" ? [item.aliases] : [];
+      if (item.chemical !== chemical) aliases.push(item.chemical);
+      aliases.forEach((alias) => entry.aliases.add(alias));
       if (item.minimum_stock != null) entry.minimum_stock = item.minimum_stock;
       map.set(key, entry);
     });
@@ -76,7 +82,8 @@ export default function ChemicalInventory() {
     if (!Number.isFinite(count) || count < 0) return toast.error("Enter a valid number of containers");
     setSaving(true);
     try {
-      await api.post("/warehouses/chemical/inventory", { chemical: form.chemical.trim(), container_type, capacity, unit, count });
+      const aliases = [...new Set(form.aliases.split(",").map((alias) => alias.trim()).filter(Boolean))];
+      await api.post("/warehouses/chemical/inventory", { chemical: form.chemical.trim(), aliases, container_type, capacity, unit, count });
       toast.success("Verified stock quantity recorded");
       setForm({ ...blank, chemical: "" });
       await load();
@@ -125,7 +132,7 @@ export default function ChemicalInventory() {
             <thead><tr className="text-left text-xs text-slate-500 border-b"><th className="py-2">Chemical</th><th>Available stock</th><th>Minimum</th><th>Stock value</th><th>Status</th></tr></thead>
             <tbody>{totals.map((row) => (
               <tr key={`${row.chemical}|${row.unit}`} className="border-b last:border-0">
-                <td className="py-2 font-semibold text-slate-800">{row.chemical}</td>
+                <td className="py-2 font-semibold text-slate-800">{row.chemical}{row.aliases.size > 0 && <span className="block text-xs font-normal text-slate-500">Aliases: {[...row.aliases].join(", ")}</span>}</td>
                 <td className="font-semibold">{fmt(row.total)} {row.unit}</td>
                 <td>
                   {canSetMinimum ? <div className="flex items-center gap-2">
@@ -153,6 +160,7 @@ export default function ChemicalInventory() {
         <p className="mb-3 text-xs text-slate-500">Enter only the real available quantity. This records a stock-opening movement and does not create purchase or supplier data.</p>
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3 items-start">
           <Input label="Chemical" value={form.chemical} onChange={(event) => set({ chemical: event.target.value })} data-testid="inventory-chemical" />
+          <Input label="Aliases (comma-separated)" value={form.aliases} onChange={(event) => set({ aliases: event.target.value })} placeholder="e.g. MCL, Methylene Chloride" data-testid="inventory-chemical-aliases" />
           <Choice label="Type" options={CONTAINER_TYPES} value={form.type} custom={form.typeCustom} onValue={(type) => set({ type })} onCustom={(typeCustom) => set({ typeCustom })} testId="inventory-type" />
           <Choice label="Capacity" options={CAPACITIES} type="number" value={form.capacity} custom={form.capacityCustom} onValue={(capacity) => set({ capacity })} onCustom={(capacityCustom) => set({ capacityCustom })} testId="inventory-capacity" />
           <Choice label="Unit of measure" options={UNITS} value={form.unit} custom={form.unitCustom} onValue={(unit) => set({ unit })} onCustom={(unitCustom) => set({ unitCustom })} testId="inventory-unit" />

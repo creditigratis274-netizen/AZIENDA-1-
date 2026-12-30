@@ -86,6 +86,17 @@ export const validateCustomerInvoiceAllocations = (paymentAmount, customerId, al
   return { valid: true, totalCents };
 };
 
+export const isIqFoamManufacturingCustomer = (customer) => {
+  const normalizedName = String(customer?.name || "")
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, "");
+  return (
+    normalizedName.includes("IQFOAMMANUFACTURE")
+    || normalizedName.includes("IQFOAMMANUFACTURING")
+    || normalizedName.includes("IQFOAMMANUFACTORING")
+  );
+};
+
 export const buildCustomerBalanceRows = (customers, invoices) => {
   const balances = {};
   (invoices || []).forEach((invoice) => {

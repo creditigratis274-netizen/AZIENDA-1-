@@ -1,137 +1,98 @@
-export const drawStockRangeReportPdf = (pdf, sections, { blank, getQuantity }) => {
-  const pageWidth = 210;
-  const margin = 18;
-  const tableWidth = pageWidth - margin * 2;
-  const rowHeight = 6.1;
-  const headerHeight = 9;
-  const columns = blank
-    ? [
-      { key: "number", label: "#", width: 10 },
-      { key: "description", label: "SIZE / VARIANT / CATEGORY", width: 76 },
-      { key: "bundles", label: "BUNDLE COUNT", width: 62 },
-      { key: "total", label: "TOTAL", width: tableWidth - 148 },
-    ]
-    : [
-      { key: "number", label: "#", width: 10 },
-      { key: "description", label: "SIZE / VARIANT / CATEGORY", width: tableWidth - 56 },
-      { key: "total", label: "TOTAL", width: 46 },
-    ];
-  const borderColor = [55, 55, 55];
-  const headerFill = [220, 220, 220];
-  const sectionsByTitle = new Map(sections.map((section) => [section.title, section]));
+import { DAILY_STOCK_CARD_TABLES } from "./dailyStockEntry.mjs";
 
-  const drawPageHeader = () => {
-    pdf.setTextColor(25, 25, 25);
-    pdf.setFont("helvetica", "bold");
-    pdf.setFontSize(9.5);
-    pdf.text("HQ FOAM / SUPER IQ-FOAM", margin, 24);
-    pdf.setFontSize(6.5);
-    pdf.text("QUALITY | COMFORT | TRUST", margin, 28.5);
+const SHEET_WIDTH = 768;
+const SHEET_HEIGHT = 823;
 
-    const metaY = 38;
-    const metaFields = [
-      { label: "DATE:", x: margin, width: 36 },
-      { label: "WAREHOUSE:", x: margin + 43, width: 46 },
-      { label: "PREPARED BY:", x: margin + 98, width: 48 },
-    ];
-    pdf.setFontSize(6.5);
-    metaFields.forEach(({ label, x, width }) => {
-      pdf.setFont("helvetica", "bold");
-      pdf.text(label, x, metaY);
-      const start = x + pdf.getTextWidth(label) + 2;
-      pdf.setDrawColor(...borderColor);
-      pdf.setLineWidth(0.2);
-      pdf.line(start, metaY + 0.6, x + width, metaY + 0.6);
-    });
-  };
+const COLORS = {
+  navy: [38, 61, 102],
+  navyText: [38, 61, 102],
+  text: [52, 64, 84],
+  subtitle: [80, 91, 108],
+  border: [203, 211, 223],
+  stripe: [247, 248, 250],
+  dateLabel: [238, 242, 246],
+  footer: [250, 251, 252],
+  footerLine: [155, 166, 181],
+  white: [255, 255, 255],
+};
 
-  const drawTable = (rows, y, { title, titleY = y - 4.5 } = {}) => {
-    if (title) {
-      pdf.setTextColor(20, 20, 20);
-      pdf.setFont("helvetica", "bold");
-      pdf.setFontSize(7.5);
-      pdf.text(title, margin, titleY);
+export const drawStockRangeReportPdf = (pdf, { blank, getQuantity }) => {
+  const scale = pdf.internal.pageSize.getWidth() / SHEET_WIDTH;
+  const px = (value) => value * scale;
+  const fontSize = (value) => value * scale * 72 / 25.4;
+
+  const drawRect = (x, y, width, height, fill, stroke = null, strokeWidth = 1) => {
+    pdf.setFillColor(...fill);
+    if (stroke) {
+      pdf.setDrawColor(...stroke);
+      pdf.setLineWidth(px(strokeWidth));
+      pdf.rect(px(x), px(y), px(width), px(height), "FD");
+      return;
     }
-
-    let x = margin;
-    pdf.setDrawColor(...borderColor);
-    pdf.setLineWidth(0.2);
-    columns.forEach((column) => {
-      pdf.setFillColor(...headerFill);
-      pdf.rect(x, y, column.width, headerHeight, "FD");
-      pdf.setTextColor(20, 20, 20);
-      pdf.setFont("helvetica", "bold");
-      if (column.key === "bundles") {
-        pdf.setFontSize(5.5);
-        pdf.text(column.label, x + 1.5, y + 3.2);
-        pdf.setFontSize(4.8);
-        pdf.text("(packs of 5, e.g. 5+5+5+5+5+3)", x + 1.5, y + 6.7);
-      } else {
-        pdf.setFontSize(column.key === "description" ? 5.2 : 6);
-        pdf.text(column.label, column.key === "number" ? x + column.width / 2 : x + 1.5,
-          y + 5.4, column.key === "number" ? { align: "center" } : undefined);
-      }
-      x += column.width;
-    });
-
-    let currentY = y + headerHeight;
-    rows.forEach((row) => {
-      const values = {
-        number: String(row.number),
-        description: `${row.size.replace(/x/gi, " X ")} ${row.type}`,
-        bundles: "",
-        total: blank ? "" : getQuantity(row.group, row.size),
-      };
-      let currentX = margin;
-      columns.forEach((column) => {
-        pdf.setFillColor(255, 255, 255);
-        pdf.rect(currentX, currentY, column.width, rowHeight, "FD");
-        pdf.setTextColor(20, 20, 20);
-        pdf.setFont("helvetica", "normal");
-        pdf.setFontSize(6.5);
-        const value = values[column.key];
-        if (value) {
-          const isNumberColumn = column.key === "number";
-          pdf.text(value, isNumberColumn ? currentX + column.width / 2 : currentX + 1.5,
-            currentY + 4.1, isNumberColumn ? { align: "center" } : undefined);
-        }
-        currentX += column.width;
-      });
-      currentY += rowHeight;
-    });
-    return currentY;
+    pdf.rect(px(x), px(y), px(width), px(height), "F");
   };
 
-  drawPageHeader();
-  drawTable(
-    sectionsByTitle.get("MIX-COLOR RANGE").rows,
-    51,
-    { title: "1. MIX-COLOR RANGE (ITEMS 1 - 20)", titleY: 48 },
-  );
-  drawTable(
-    sectionsByTitle.get("RIBBON RANGE").rows.slice(0, 12),
-    191,
-    { title: "2. RIBBON RANGE (ITEMS 21 - 44)", titleY: 188 },
-  );
+  const drawLine = (x1, y1, x2, y2, color, width = 1) => {
+    pdf.setDrawColor(...color);
+    pdf.setLineWidth(px(width));
+    pdf.line(px(x1), px(y1), px(x2), px(y2));
+  };
 
-  pdf.addPage("a4", "portrait");
-  drawTable(
-    sectionsByTitle.get("RIBBON RANGE").rows.slice(12),
-    14,
-  );
-  drawTable(
-    sectionsByTitle.get("CANDY RANGE").rows,
-    107,
-    { title: "3. CANDY RANGE (ITEMS 45 - 56)", titleY: 104 },
-  );
-  drawTable(
-    sectionsByTitle.get("STRONG BOY RANGE").rows,
-    201,
-    { title: "4. STRONG BOY RANGE (ITEMS 57 - 60)", titleY: 198 },
-  );
-  drawTable(
-    sectionsByTitle.get("UNCOVERED RANGE").rows,
-    246,
-    { title: "5. UNCOVERED RANGE (ITEMS 61 - 62)", titleY: 243 },
-  );
+  const drawText = (value, x, y, size, color, weight = "normal", align = "left") => {
+    pdf.setTextColor(...color);
+    pdf.setFont("helvetica", weight);
+    pdf.setFontSize(fontSize(size));
+    pdf.text(String(value), px(x), px(y), align === "left" ? undefined : { align });
+  };
+
+  drawRect(0, 0, SHEET_WIDTH, SHEET_HEIGHT, COLORS.white);
+  drawText("SUPER IQ FOAM", 27, 31, 23, COLORS.navy, "bold");
+  drawText("JOB ORDER CARD / DAILY REPORT", 27, 51, 16, COLORS.subtitle, "bold");
+
+  drawRect(528, 23, 212, 22, COLORS.white, COLORS.border);
+  drawRect(528, 23, 58, 22, COLORS.dateLabel, COLORS.border);
+  drawText("DATE:", 538, 38, 12, COLORS.navy, "bold");
+  drawLine(27, 58, 741, 58, COLORS.navy, 2);
+
+  DAILY_STOCK_CARD_TABLES.forEach(({ rows, x, columns }) => {
+    const rowPitch = 668 / rows.length;
+    const tableWidth = columns[columns.length - 1];
+    drawRect(x, 64, tableWidth, 21, COLORS.navy);
+
+    ["S.NO", "SIZES", "DESCRIPTION", "QTY"].forEach((heading, index) => {
+      const center = x + (columns[index] + columns[index + 1]) / 2;
+      drawText(heading, center, 79, 12, COLORS.white, "bold", "center");
+    });
+
+    rows.forEach(([number, size, description], rowIndex) => {
+      const rowTop = 85 + rowIndex * rowPitch;
+      const textY = rowTop + rowPitch * 0.68;
+      drawRect(x, rowTop, tableWidth, rowPitch, rowIndex % 2 === 0 ? COLORS.white : COLORS.stripe);
+      drawLine(x, rowTop, x + tableWidth, rowTop, COLORS.border);
+
+      if (!number) return;
+      drawText(number, x + 19, textY, 12, COLORS.text, "bold", "center");
+      drawText(size, x + 42, textY, 12, COLORS.text, "bold");
+      drawText(description, x + 150, textY, 12, COLORS.navyText, "bold");
+
+      const quantity = blank ? "" : getQuantity(description, size);
+      if (quantity !== "" && quantity !== null && quantity !== undefined) {
+        drawText(quantity, x + tableWidth - 5, textY, 11, COLORS.text, "bold", "right");
+      }
+    });
+
+    drawLine(x, 753, x + tableWidth, 753, COLORS.border);
+    columns.forEach((column) => drawLine(x + column, 64, x + column, 753, COLORS.border));
+  });
+
+  pdf.setFillColor(...COLORS.footer);
+  pdf.setDrawColor(...COLORS.border);
+  pdf.setLineWidth(px(1));
+  pdf.roundedRect(px(27), px(758), px(714), px(42), px(4), px(4), "FD");
+  drawText("PREPARED BY:", 38, 776, 12, [55, 65, 81], "bold");
+  drawText("CHECKED BY:", 269, 776, 12, [55, 65, 81], "bold");
+  drawText("APPROVED BY:", 500, 776, 12, [55, 65, 81], "bold");
+  drawLine(38, 793, 232, 793, COLORS.footerLine);
+  drawLine(269, 793, 464, 793, COLORS.footerLine);
+  drawLine(500, 793, 695, 793, COLORS.footerLine);
 };

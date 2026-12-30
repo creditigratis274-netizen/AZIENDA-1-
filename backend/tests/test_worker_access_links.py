@@ -159,7 +159,7 @@ def test_dashboard_access_is_an_explicit_worker_permission():
 def test_yellow_navigation_pages_require_their_individual_worker_sections():
     cases = (
         ("/api/intercompany/requests", "intercompany", "orders"),
-        ("/api/company-inventory", "company-inventory", "stock"),
+        ("/api/company-inventory", "company-inventory", "invoices"),
         ("/api/warehouses/A/reports", "warehouse-a", "warehouse-b"),
         ("/api/warehouses/chemical/logs", "chemical-usage-log", "chemicals-quantity"),
         ("/api/production/monthly-chemical-sheet", "superiqfoam-monthly-sheet", "production"),

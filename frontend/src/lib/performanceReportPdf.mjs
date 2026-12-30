@@ -1,3 +1,5 @@
+import { calculateOwnerProfitFormula } from "./ownerProfitFormula.mjs";
+
 const COLORS = {
   navy: [24, 45, 80],
   navyLight: [39, 67, 111],
@@ -34,6 +36,11 @@ function quantity(value, decimals = 2) {
   });
 }
 
+function rolls(value) {
+  if (value == null || !Number.isFinite(Number(value))) return "Unavailable";
+  return `${quantity(value)} ${Number(value) === 1 ? "Roll" : "Rolls"}`;
+}
+
 function drawHeader(pdf, report, pageNumber) {
   const width = pdf.internal.pageSize.getWidth();
   pdf.setFillColor(...COLORS.navy);
@@ -46,8 +53,13 @@ function drawHeader(pdf, report, pageNumber) {
   pdf.text("Performance Report, Stock Inventory and Profit Calculation", MARGIN, 17);
   pdf.setFont("helvetica", "normal");
   pdf.setFontSize(7.5);
-  pdf.text(`Period: ${report.period.start} to ${report.period.end}`, MARGIN, 23);
-  pdf.text(`Generated: ${new Date().toLocaleString("en-ZA")}`, width - MARGIN, 23, { align: "right" });
+  pdf.text(
+    `Range: ${report.period.start} to ${report.period.end} · live balances as at ${report.as_at_date || report.period.end}`,
+    MARGIN,
+    23,
+  );
+  const generatedAt = report.generated_at ? new Date(report.generated_at) : new Date();
+  pdf.text(`Generated: ${generatedAt.toLocaleString("en-ZA")}`, width - MARGIN, 23, { align: "right" });
   pdf.setDrawColor(...COLORS.border);
   pdf.setLineWidth(0.25);
   pdf.line(MARGIN, PAGE_BOTTOM + 2, width - MARGIN, PAGE_BOTTOM + 2);
@@ -68,7 +80,21 @@ function sectionTitle(pdf, title, y) {
 
 function drawTable(pdf, rows, columns, y, { rowHeight = 6.2, fontSize = 7.1 } = {}) {
   const headerHeight = 7.2;
-  pdf.setFontSize(fontSize);
+  const lineHeight = fontSize * 0.3528 * 1.15;
+  const laidOutRows = rows.map((row) => {
+    const cells = columns.map((column) => {
+      pdf.setFont("helvetica", row.bold ? "bold" : "normal");
+      pdf.setFontSize(fontSize);
+      return pdf.splitTextToSize(String(row[column.key] ?? ""), column.width - 3.2);
+    });
+    const lineCount = Math.max(1, ...cells.map((lines) => lines.length));
+    return {
+      row,
+      cells,
+      height: Math.max(rowHeight, lineCount * lineHeight + 2),
+    };
+  });
+
   let x = MARGIN;
   columns.forEach((column) => {
     pdf.setFillColor(...COLORS.navyLight);
@@ -83,26 +109,26 @@ function drawTable(pdf, rows, columns, y, { rowHeight = 6.2, fontSize = 7.1 } = 
     x += column.width;
   });
   let currentY = y + headerHeight;
-  rows.forEach((row, index) => {
+  laidOutRows.forEach(({ row, cells, height }, index) => {
     x = MARGIN;
     const fill = index % 2 === 0 ? COLORS.white : COLORS.pale;
-    columns.forEach((column) => {
+    columns.forEach((column, columnIndex) => {
       pdf.setFillColor(...fill);
       pdf.setDrawColor(...COLORS.border);
-      pdf.rect(x, currentY, column.width, rowHeight, "FD");
+      pdf.rect(x, currentY, column.width, height, "FD");
       pdf.setFont("helvetica", row.bold ? "bold" : "normal");
       pdf.setFontSize(fontSize);
       pdf.setTextColor(...(row.color || COLORS.text));
-      const value = String(row[column.key] ?? "");
-      const availableWidth = column.width - 3.2;
-      const lines = pdf.splitTextToSize(value, availableWidth);
-      pdf.text(lines.slice(0, 2), column.align === "right" ? x + column.width - 1.6 : x + 1.6,
-        currentY + (lines.length > 1 ? 2.8 : 4.1), {
+      const lines = cells[columnIndex];
+      const contentHeight = Math.max(1, lines.length) * lineHeight;
+      const textY = currentY + (height - contentHeight) / 2 + lineHeight * 0.82;
+      if (lines.length) pdf.text(lines, column.align === "right" ? x + column.width - 1.6 : x + 1.6,
+        textY, {
           align: column.align === "right" ? "right" : "left",
         });
       x += column.width;
     });
-    currentY += rowHeight;
+    currentY += height;
   });
   return currentY;
 }
@@ -126,7 +152,8 @@ function drawKpis(pdf, report, y) {
       report.kpis.stock_ready_pcs == null ? "" : `${quantity(report.kpis.stock_ready_pcs, 0)} Pcs ready`],
     ["REMAINING CHEMICAL", report.kpis.remaining_chemical, ""],
     ["REMAINING MATERIAL", report.kpis.remaining_material, ""],
-    ["COMPANY CAPITAL", report.kpis.company_capital, ""],
+    ["COMPANY CAPITAL (NET / RECONCILED)", report.kpis.company_capital, ""],
+    ["OWNER PROFIT", report.owner_profit_formula?.value ?? report.profit.owner_profit, ""],
   ];
   const gap = 2;
   const cardWidth = (WIDTH - gap * 3) / 4;
@@ -153,56 +180,42 @@ function drawKpis(pdf, report, y) {
       pdf.text(detail, x + 2, cardY + 16.4);
     }
   });
-  return y + cardHeight * 2 + gap + 3;
+  return y + Math.ceil(metrics.length / 4) * cardHeight
+    + (Math.ceil(metrics.length / 4) - 1) * gap + 3;
 }
 
 function drawPageOne(pdf, report) {
   drawHeader(pdf, report, 1);
-  const collectedPercent = collectionPercent(report);
-  let y = drawKpis(pdf, report, 32);
-  sectionTitle(pdf, "1. KEY VALUES SUMMARY (PERFORMANCE OVERVIEW)", y);
-  y = drawTable(pdf, [
-    { key: "label", value: money(report.kpis.invoiced), note: "Total invoiced during selected period" },
-    { key: "label", value: money(report.kpis.payments_received), note: `Collected (${collectedPercent || "percentage unavailable"} of invoiced value)` },
-    { key: "label", value: money(report.kpis.customer_outstanding), note: `Outstanding as at ${report.period.end}` },
-    { key: "label", value: money(report.kpis.grv_value), note: "Accepted GRV value during selected period" },
-    { key: "label", value: money(report.kpis.stock_ready_to_sell), note: `Current Zone 2 stock at confirmed selling prices; ${report.kpis.stock_ready_pcs == null ? "piece count unavailable" : `${quantity(report.kpis.stock_ready_pcs, 0)} Pcs ready`}` },
-    { key: "label", value: money(report.kpis.remaining_chemical), note: "Available chemical and glue stock at fixed reference costs" },
-    { key: "label", value: money(report.kpis.remaining_material), note: "Remaining chemical and glue plus available fabric and plastic" },
-    { key: "label", value: money(report.kpis.company_capital), note: "Stock + Remaining Chemical + Remaining Material" },
-  ].map((row, index) => ({
-    ...row,
-    label: [
-      "SENDING INVOICE", "PAYMENTS RECEIVED", "CUSTOMER OUTSTANDING", "GRV VALUE",
-      "STOCK READY TO SELL", "REMAINING CHEMICAL", "REMAINING MATERIAL", "COMPANY CAPITAL",
-    ][index],
-  })), [
-    { key: "label", label: "KEY VALUE", width: 43 },
-    { key: "value", label: "VALUE", width: 38, align: "right" },
-    { key: "note", label: "SOURCE / NOTE", width: WIDTH - 81 },
-  ], y + 4, { rowHeight: 5.6, fontSize: 6.6 });
-
-  y += 7.2 + 5.6 * 8 + 5;
-  sectionTitle(pdf, "2. OPERATING EXPENSES", y);
+  sectionTitle(pdf, "1. KEY VALUES SUMMARY (PERFORMANCE OVERVIEW)", 32);
+  let y = drawKpis(pdf, report, 38);
+  sectionTitle(pdf, "2. OPERATING EXPENSES", y + 7);
   const expenses = report.expenses.rows || [];
-  drawTable(pdf, expenses.map((row) => ({
+  const tableBottom = drawTable(pdf, expenses.map((row) => ({
     label: row.name,
+    note: row.note || "",
     value: money(row.amount),
   })).concat([{
     label: "Total Expenses",
+    note: "Selected-period operating expenses and calculated payroll",
     value: money(report.expenses.total),
     bold: true,
     color: COLORS.navy,
   }]), [
-    { key: "label", label: "EXPENSE CATEGORY", width: WIDTH * 0.62 },
-    { key: "value", label: "AMOUNT", width: WIDTH * 0.38, align: "right" },
-  ], y + 4, { rowHeight: 5.8, fontSize: 7 });
+    { key: "label", label: "EXPENSE ITEM", width: 41 },
+    { key: "note", label: "NOTE / REVIEW DETAIL", width: 105 },
+    { key: "value", label: "AMOUNT", width: WIDTH - 146, align: "right" },
+  ], y + 11, { rowHeight: 5.8, fontSize: 6.6 });
 
   pdf.setFont("helvetica", "normal");
   pdf.setFontSize(6.5);
   pdf.setTextColor(...COLORS.muted);
-  pdf.text("Revision: Home Expenses uses corrected R 37.087,00; crossed-out R 31.487,00 is excluded.", MARGIN, 222);
-  pdf.text("Figures are generated from the selected ERP period; stock and inventory balances are current at generation time.", MARGIN, 227);
+  const noteY = Math.min(tableBottom + 6, 271);
+  pdf.text("Revision: Home Expenses uses corrected R 37.087,00; crossed-out R 31.487,00 is excluded.", MARGIN, noteY);
+  pdf.text("Figures use the selected period; stock and inventory balances are current at generation time.", MARGIN, noteY + 5);
+  if (report.audit.warnings.length) {
+    pdf.setTextColor(...COLORS.warning);
+    pdf.text(`Pre-export review: ${report.audit.warnings.length} active warning(s) — details on page 3.`, MARGIN, noteY + 10);
+  }
 }
 
 function drawPageTwo(pdf, report) {
@@ -220,11 +233,11 @@ function drawPageTwo(pdf, report) {
     { key: "cost", label: "REFERENCE UNIT COST", width: WIDTH - 123, align: "right" },
   ], 48, { rowHeight: 5.5, fontSize: 6.8 });
 
-  sectionTitle(pdf, "3.2 Fabric Roll Movements (Received vs. Available) and Value", 80);
+  sectionTitle(pdf, "3.2 Fabric and Plastic Movements — Separate Subtotals", 84);
   const materialRows = (report.fabric.rows || []).map((row) => ({
     material: row.name,
-    received: row.received_rolls == null ? "Unavailable" : `${quantity(row.received_rolls, 2)} Rolls`,
-    available: row.available_rolls == null ? "Unavailable" : `${quantity(row.available_rolls, 2)} Rolls`,
+    received: rolls(row.received_rolls),
+    available: rolls(row.available_rolls),
     received_value: money(row.received_value),
     available_value: money(row.available_value),
     bold: row.name === "Total Fabric",
@@ -232,12 +245,22 @@ function drawPageTwo(pdf, report) {
   if (report.plastic) {
     materialRows.push({
       material: "Plastic",
-      received: report.plastic.received_rolls == null
-        ? "Unavailable" : `${quantity(report.plastic.received_rolls, 2)} Rolls`,
-      available: report.plastic.available_rolls == null
-        ? "Unavailable" : `${quantity(report.plastic.available_rolls, 2)} Rolls`,
+      received: rolls(report.plastic.received_rolls),
+      available: rolls(report.plastic.available_rolls),
       received_value: money(report.plastic.received_value),
       available_value: money(report.plastic.available_value),
+    });
+    const totalFabric = (report.fabric.rows || []).find((row) => row.name === "Total Fabric") || {};
+    const sumIfComplete = (first, second) => (
+      first == null || second == null ? null : Number(first) + Number(second)
+    );
+    materialRows.push({
+      material: "TOTAL RAW MATERIALS",
+      received: rolls(sumIfComplete(totalFabric.received_rolls, report.plastic.received_rolls)),
+      available: rolls(sumIfComplete(totalFabric.available_rolls, report.plastic.available_rolls)),
+      received_value: money(sumIfComplete(totalFabric.received_value, report.plastic.received_value)),
+      available_value: money(sumIfComplete(totalFabric.available_value, report.plastic.available_value)),
+      bold: true,
     });
   }
   drawTable(pdf, materialRows, [
@@ -246,18 +269,19 @@ function drawPageTwo(pdf, report) {
     { key: "available", label: "AVAILABLE", width: 35, align: "right" },
     { key: "received_value", label: "RECEIVED VALUE", width: 41, align: "right" },
     { key: "available_value", label: "AVAILABLE VALUE", width: WIDTH - 146, align: "right" },
-  ], 84, { rowHeight: 5.8, fontSize: 6.2 });
+  ], 88, { rowHeight: 5.8, fontSize: 6.2 });
 
-  sectionTitle(pdf, "4. CHEMICAL CALCULATION", 125);
+  sectionTitle(pdf, "4. CHEMICAL CALCULATION", 137);
   pdf.setFont("helvetica", "normal");
   pdf.setFontSize(6.4);
   pdf.setTextColor(...COLORS.text);
-  pdf.text("Tot Kg x each chemical? Received kilograms and available balances are valued at fixed reference unit costs.", MARGIN + 1, 130);
-  sectionTitle(pdf, "4.1 Chemicals Received", 138);
+  pdf.text("Received and available quantities are valued using the fixed reference cost basis.", MARGIN + 1, 142);
+  sectionTitle(pdf, "4.1 Chemicals Received", 150);
+  const chemicalBasis = report.reference_unit_costs.unit_basis?.chemicals_per_kg || "kg";
   drawTable(pdf, (report.chemicals.received || []).map((row) => ({
     chemical: row.name,
     quantity: row.quantity_kg == null ? "Unavailable" : `${quantity(row.quantity_kg)} Kg`,
-    unit_cost: row.unit_cost == null ? "—" : `${money(row.unit_cost)} / Kg`,
+    unit_cost: row.unit_cost == null ? "—" : `${money(row.unit_cost)} / ${chemicalBasis}`,
     value: money(row.value),
     bold: row.name === "Total Chemicals Received",
   })), [
@@ -265,13 +289,13 @@ function drawPageTwo(pdf, report) {
     { key: "quantity", label: "RECEIVED", width: 43, align: "right" },
     { key: "unit_cost", label: "REFERENCE COST", width: 50, align: "right" },
     { key: "value", label: "VALUE", width: WIDTH - 134, align: "right" },
-  ], 142, { rowHeight: 5.7, fontSize: 6.3 });
+  ], 154, { rowHeight: 5.7, fontSize: 6.3 });
 
-  sectionTitle(pdf, "4.2 Available Chemical & Glue Stock", 199);
+  sectionTitle(pdf, "4.2 Available Chemical & Glue Stock", 211);
   drawTable(pdf, (report.chemicals.available || []).map((row) => ({
     chemical: row.name,
     quantity: row.quantity_kg == null ? "Unavailable" : `${quantity(row.quantity_kg)} Kg`,
-    unit_cost: row.unit_cost == null ? "—" : `${money(row.unit_cost)} / Kg`,
+    unit_cost: row.unit_cost == null ? "—" : `${money(row.unit_cost)} / ${chemicalBasis}`,
     value: money(row.value),
     bold: row.name === "Total Available Chemical & Glue",
   })), [
@@ -279,16 +303,69 @@ function drawPageTwo(pdf, report) {
     { key: "quantity", label: "AVAILABLE", width: 43, align: "right" },
     { key: "unit_cost", label: "REFERENCE COST", width: 50, align: "right" },
     { key: "value", label: "VALUE", width: WIDTH - 134, align: "right" },
-  ], 203, { rowHeight: 5.7, fontSize: 6.1 });
+  ], 215, { rowHeight: 5.7, fontSize: 6.1 });
   pdf.setFont("helvetica", "normal");
   pdf.setFontSize(6);
   pdf.setTextColor(...COLORS.muted);
-  pdf.text("Glue basis: R 40,00/kg = R 1.000,00 per 25 kg unit; this resolves conflicting source wording.", MARGIN, 257);
+  const glueNote = (report.chemicals.available || []).find((row) => row.name === "GLUE")?.unit_cost_note;
+  pdf.text(
+    glueNote || `GLUE reference basis: ${chemicalBasis}; 25 kg = ${money((report.reference_unit_costs.chemicals_per_kg || {}).GLUE * 25)}.`,
+    MARGIN, 267,
+  );
 }
 
 function signedMoney(value, sign = "") {
   if (value == null) return "Unavailable";
   return `${sign}${money(value)}`;
+}
+
+function drawAuditDetails(pdf, report, { startY = 154, availableHeight = 55 } = {}) {
+  const items = [
+    ...(report.audit.warnings || []).map((text) => ({ prefix: "WARNING", text, color: COLORS.warning })),
+    ...(report.notes || []).map((text) => ({ prefix: "NOTE", text, color: COLORS.muted })),
+  ];
+  if (!items.length) return startY;
+
+  const columnWidth = (WIDTH - 8) / 2;
+  let selectedLayout = null;
+  let selectedFontSize = 6;
+
+  for (const fontSize of [6, 5.7, 5.4, 5.1, 4.8, 4.5, 4.2, 3.9, 3.6, 3.3]) {
+    pdf.setFont("helvetica", "normal");
+    pdf.setFontSize(fontSize);
+    const lineHeight = fontSize * 0.3528 * 1.15;
+    const columns = [[], []];
+    const heights = [0, 0];
+    items.forEach((item) => {
+      const columnIndex = heights[0] <= heights[1] ? 0 : 1;
+      const lines = pdf.splitTextToSize(`${item.prefix}: ${item.text}`, columnWidth - 3);
+      columns[columnIndex].push({ ...item, lines });
+      heights[columnIndex] += lines.length * lineHeight + 1;
+    });
+    if (Math.max(...heights) <= availableHeight) {
+      selectedLayout = columns;
+      selectedFontSize = fontSize;
+      break;
+    }
+    selectedLayout = columns;
+    selectedFontSize = fontSize;
+  }
+
+  const lineHeight = selectedFontSize * 0.3528 * 1.15;
+  selectedLayout.forEach((column, columnIndex) => {
+    let y = startY;
+    const x = MARGIN + columnIndex * (columnWidth + 8);
+    column.forEach((item) => {
+      pdf.setFont("helvetica", "normal");
+      pdf.setFontSize(selectedFontSize);
+      pdf.setTextColor(...item.color);
+      pdf.text(item.lines, x + 1, y);
+      y += item.lines.length * lineHeight + 1;
+    });
+  });
+  return Math.max(...selectedLayout.map((column) => (
+    startY + column.reduce((height, item) => height + item.lines.length * lineHeight + 1, 0)
+  )));
 }
 
 function drawPageThree(pdf, report) {
@@ -317,9 +394,35 @@ function drawPageThree(pdf, report) {
   drawTable(pdf, rows.map((row) => ({ ...row, value: row.amount })), [
     { key: "label", label: "CALCULATION", width: WIDTH * 0.68 },
     { key: "value", label: "AMOUNT", width: WIDTH * 0.32, align: "right" },
-  ], 57, { rowHeight: 7, fontSize: 7 });
+  ], 53, { rowHeight: 5.2, fontSize: 6 });
 
-  sectionTitle(pdf, "Audit and source notes", 143);
+  const ownerFormula = report.owner_profit_formula
+    || calculateOwnerProfitFormula(report, report.owner_profit_setting?.owner_profit_formula_id);
+  const ownerProfit = ownerFormula.value ?? report.profit.owner_profit;
+  const ownerComponents = [
+    ...ownerFormula.components.map((component) => [
+      `${component.sign} ${component.label}`,
+      component.value,
+    ]),
+    ["OWNER PROFIT", ownerProfit],
+  ];
+  sectionTitle(pdf, `OWNER PROFIT — ${ownerFormula.name} (${ownerFormula.id})`, 115);
+  pdf.setFont("helvetica", "normal");
+  pdf.setFontSize(5.8);
+  pdf.setTextColor(...COLORS.text);
+  pdf.text(pdf.splitTextToSize(ownerFormula.expression, WIDTH - 2), MARGIN + 1, 120);
+  const ownerBottom = drawTable(pdf, ownerComponents.map(([label, amount], index) => ({
+    label,
+    value: money(amount),
+    bold: index === ownerComponents.length - 1,
+    color: index === ownerComponents.length - 1 ? COLORS.green : COLORS.text,
+  })), [
+    { key: "label", label: "OWNER PROFIT BREAKDOWN", width: WIDTH * 0.68 },
+    { key: "value", label: "AMOUNT", width: WIDTH * 0.32, align: "right" },
+  ], 124, { rowHeight: 3.7, fontSize: 5.7 });
+
+  const auditTitleY = ownerBottom + 5;
+  sectionTitle(pdf, "Audit and source notes", auditTitleY);
   const auditWarnings = report.audit.warnings || [];
   pdf.setFont("helvetica", "bold");
   pdf.setFontSize(7.2);
@@ -328,40 +431,69 @@ function drawPageThree(pdf, report) {
     auditWarnings.length
       ? `Audit status: ${auditWarnings.length} warning(s) — export is not blocked.`
       : "Audit status: formulas reconcile.",
-    MARGIN, 150,
+    MARGIN, auditTitleY + 7,
   );
-  const allNotes = [...(report.notes || []), ...auditWarnings];
-  const noteLines = allNotes.slice(0, 5);
-  if (allNotes.length > noteLines.length) {
-    noteLines.push(`${allNotes.length - noteLines.length} additional notes or warnings are shown in the ERP interface.`);
-  }
-  pdf.setFont("helvetica", "normal");
-  pdf.setFontSize(6.3);
-  pdf.setTextColor(...COLORS.muted);
-  noteLines.forEach((note, index) => {
-    pdf.text(pdf.splitTextToSize(`- ${note}`, WIDTH - 4), MARGIN + 1, 157 + index * 6.5);
+  const auditBottom = drawAuditDetails(pdf, report, {
+    startY: auditTitleY + 11,
+    availableHeight: 38,
   });
-  pdf.setFontSize(6.5);
-  pdf.setTextColor(...COLORS.text);
-  pdf.text(
-    pdf.splitTextToSize(report.explanations.capital, WIDTH - 2),
-    MARGIN + 1, 199,
-  );
-  sectionTitle(pdf, "Final arithmetic check", 221);
+  const arithmeticTitleY = Math.max(222, auditBottom + 4);
+  const panelY = arithmeticTitleY + 4;
+  const panelHeight = 274 - panelY;
+  sectionTitle(pdf, "Final arithmetic check", arithmeticTitleY);
   pdf.setFillColor(...COLORS.pale);
   pdf.setDrawColor(...COLORS.border);
-  pdf.roundedRect(MARGIN, 225, WIDTH, 49, 1.5, 1.5, "FD");
+  pdf.roundedRect(MARGIN, panelY, WIDTH, panelHeight, 1.5, 1.5, "FD");
+  const arithmeticLine = (label, inputs, operator, result) => (
+    inputs.some((value) => value == null) || result == null
+      ? `${label}: Not calculated; one or more required values are unavailable.`
+      : `${label}: ${inputs.map(money).join(` ${operator} `)} = ${money(result)}`
+  );
+  const ownerTerms = ownerFormula.components.map((component, index) => (
+    `${index === 0 ? "" : `${component.sign} `}${component.value == null
+      ? "Unavailable"
+      : money(Math.abs(Number(component.value)))}`
+  ));
+  const ownerEquation = ownerFormula.components.some((component) => component.value == null)
+    || ownerProfit == null
+    ? "Not calculated; one or more required values are unavailable."
+    : `${ownerTerms.join(" ")} = ${money(ownerProfit)}`;
+  pdf.setFont("helvetica", "normal");
+  pdf.setFontSize(5.2);
+  pdf.setTextColor(...COLORS.text);
+  const ownerCheckStartY = panelY + 4;
+  const formulaLines = pdf.splitTextToSize(
+    `OWNER PROFIT [${ownerFormula.id} — ${ownerFormula.name}]: ${ownerFormula.expression}`,
+    WIDTH - 7,
+  );
+  pdf.text(formulaLines, MARGIN + 3, ownerCheckStartY);
+  const ownerEquationY = ownerCheckStartY + formulaLines.length * 2.2 + 1;
+  const equationLines = pdf.splitTextToSize(
+    `OWNER PROFIT calculation: ${ownerEquation}`,
+    WIDTH - 7,
+  );
+  pdf.text(equationLines, MARGIN + 3, ownerEquationY);
   const checks = [
-    `(1) ${money(report.kpis.invoiced)} - ${money(report.kpis.grv_value)} - ${money(report.expenses.total)} = ${money(report.profit.invoiced)}`,
-    `(2) ${money(report.kpis.payments_received)} - ${money(report.kpis.grv_value)} - ${money(report.expenses.total)} = ${money(report.profit.collected)}`,
-    `(3) Profit 2 = Profit 1 + ${money(report.kpis.stock_ready_to_sell)} + ${money(report.kpis.remaining_material)} = ${money(report.profit.comprehensive_invoiced)}`,
-    `(3) Profit 2B = Profit 1B + ${money(report.kpis.stock_ready_to_sell)} + ${money(report.kpis.remaining_material)} = ${money(report.profit.comprehensive_collected)}`,
+    arithmeticLine("Profit 1", [
+      report.kpis.invoiced, report.kpis.grv_value, report.expenses.total,
+    ], "-", report.profit.invoiced),
+    arithmeticLine("Profit 1B", [
+      report.kpis.payments_received, report.kpis.grv_value, report.expenses.total,
+    ], "-", report.profit.collected),
+    arithmeticLine("Profit 2", [
+      report.profit.invoiced, report.kpis.stock_ready_to_sell, report.kpis.remaining_material,
+    ], "+", report.profit.comprehensive_invoiced),
+    arithmeticLine("Profit 2B", [
+      report.profit.collected, report.kpis.stock_ready_to_sell, report.kpis.remaining_material,
+    ], "+", report.profit.comprehensive_collected),
   ];
   pdf.setFont("helvetica", "normal");
-  pdf.setFontSize(6.7);
+  pdf.setFontSize(5.8);
   pdf.setTextColor(...COLORS.text);
+  const firstCheckY = ownerEquationY + equationLines.length * 2.2 + 2;
+  const checkGap = Math.max(3, (panelY + panelHeight - firstCheckY - 2) / checks.length);
   checks.forEach((line, index) => {
-    pdf.text(pdf.splitTextToSize(line, WIDTH - 7), MARGIN + 3, 233 + index * 10);
+    pdf.text(pdf.splitTextToSize(line, WIDTH - 7), MARGIN + 3, firstCheckY + index * checkGap);
   });
 }
 
@@ -377,11 +509,18 @@ export async function createPerformanceReportPdf(report) {
   ) {
     throw new Error("Performance Report data is incomplete.");
   }
+  const activeOwnerFormula = report.owner_profit_formula
+    || calculateOwnerProfitFormula(report, report.owner_profit_setting?.owner_profit_formula_id);
+  const normalizedReport = {
+    ...report,
+    owner_profit_formula: activeOwnerFormula,
+    profit: { ...report.profit, owner_profit: activeOwnerFormula.value },
+  };
   const { jsPDF } = await import("jspdf");
   const pdf = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4", compress: true });
-  drawPageOne(pdf, report);
-  drawPageTwo(pdf, report);
-  drawPageThree(pdf, report);
+  drawPageOne(pdf, normalizedReport);
+  drawPageTwo(pdf, normalizedReport);
+  drawPageThree(pdf, normalizedReport);
   if (pdf.getNumberOfPages() !== 3) {
     throw new Error("Performance Report PDF must contain exactly three pages.");
   }

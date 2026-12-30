@@ -24,8 +24,8 @@ PDF vouchers are generated in the browser. The current ERP has no document-uploa
 
 A GRV has `purpose`: `selling` (default, posts to Stock) or `raw_material` (no stock item or purchase order needed).
 On confirmation raw-material quantities are added, idempotently via `raw_material_movements`, to:
-- `chemical_inventory` (Chemicals Quantity) when `is_chemical` is set and the company is SUPERIQFOAM or IQFOAM MANUFACTORING (Size must be a numeric capacity);
+- `chemical_inventory` (Chemicals Quantity) when `is_chemical` is set and the company is SUPERIQFOAM or IQFOAM MANUFACTORING (Size must be a numeric capacity), except GLUE on SUPERIQFOAM, which is tracked in Company Inventory;
 - `company_inventory` otherwise (including chemicals for IQFOAM WHOLESALERS).
-Reversing the GRV subtracts the same quantities and fails if not enough remain.
+Reversing the GRV subtracts the same quantities and fails if not enough remain. Existing SUPERIQFOAM GLUE container balances are moved to Company Inventory once, retaining their units and chemical inventory records for history; GLUE is no longer accepted as a new Chemical Inventory item.
 
 On SUPERIQFOAM, a company owner can rebuild Company Inventory from confirmed non-chemical raw-material GRVs. This replaces all current Company Inventory records and daily quantity history in that company profile, including manual entries, with summed accepted quantities from confirmed GRVs. Draft, cancelled, and reversed GRVs are excluded. Existing GRV movement records are relinked so later reversals continue to work. Category matching is case-insensitive; Glue, Fabric (including the legacy spelling `Fabbric`), Black Fabric, and Plastic Rolls use consistent category names. Different sizes remain separate inventory items, and custom categories are allowed.

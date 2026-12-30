@@ -320,6 +320,10 @@ def test_raw_grv_updates_company_inventory_once_with_blank_unit(
         raw_material_movements=movements,
     ))
 
+    async def list_inventory(collection, **_kwargs):
+        assert collection == "company_inventory"
+        return [dict(inventory)]
+
     async def insert_record(collection, data):
         record = {"id": f"{collection}-{len(movements.records) + 1}", **data}
         if collection == "raw_material_movements":
@@ -334,6 +338,7 @@ def test_raw_grv_updates_company_inventory_once_with_blank_unit(
 
     monkeypatch.setattr(server, "insert", insert_record)
     monkeypatch.setattr(server, "update_doc", update_record)
+    monkeypatch.setattr(server, "listall", list_inventory)
     grv = {
         "id": "grv-blank-unit",
         "grv_number": "GRV-2026-0099",

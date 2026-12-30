@@ -1,4 +1,14 @@
-from performance_report import REFERENCE_UNIT_COSTS, build_performance_report
+import asyncio
+import pytest
+from performance_report import (
+    DEFAULT_OWNER_PROFIT_FORMULA_ID,
+    OWNER_PROFIT_FORMULAS,
+    REFERENCE_UNIT_COSTS,
+    build_performance_report,
+)
+from types import SimpleNamespace
+
+import server
 
 
 def _report_inputs():
@@ -66,6 +76,7 @@ def _report_inputs():
         {"name": "Fabric Roll Pink", "category": "Fabric", "total": 7},
         {"name": "Fabric Roll Simple", "category": "Fabric", "total": 18},
         {"name": "Plastic", "category": "Plastic Roll", "unit": "Roll", "total": 0},
+        {"name": "Glue", "category": "Glue", "unit": "kg", "total": 200},
     ]
     chemical_items = [
         {"chemical": "PPG", "available_quantity": 12720},
@@ -75,7 +86,7 @@ def _report_inputs():
         {"chemical": "SILICONE", "available_quantity": 0},
         {"chemical": "BLUE PIGMENT", "available_quantity": 0},
         {"chemical": "T9", "available_quantity": 60},
-        {"chemical": "GLUE", "available_quantity": 200},
+        {"chemical": "GLUE", "available_quantity": 9999},
     ]
     return financial, company_items, chemical_items
 
@@ -88,6 +99,10 @@ def test_performance_report_matches_reference_calculations_and_fixed_costs():
     )
 
     assert report["reference_unit_costs"]["version"] == "reference-2026-12-30-v1"
+    assert report["reference_unit_costs"]["unit_basis"] == {
+        "fabric_per_roll": "roll",
+        "chemicals_per_kg": "kg",
+    }
     assert report["kpis"] == {
         "invoiced": 2590433.0,
         "payments_received": 1994000.0,
@@ -97,7 +112,7 @@ def test_performance_report_matches_reference_calculations_and_fixed_costs():
         "stock_ready_pcs": 5342.0,
         "remaining_chemical": 722535.3,
         "remaining_material": 775435.3,
-        "company_capital": 2529537.6,
+        "company_capital": 1807002.3,
     }
     assert report["expenses"]["total"] == 287803.0
     assert report["fabric"]["rows"][-1] == {
@@ -120,22 +135,85 @@ def test_performance_report_matches_reference_calculations_and_fixed_costs():
     assert report["chemicals"]["total_received_value"] == 1216831.0
     assert report["chemicals"]["total_available_kg"] == 19547.0
     assert report["chemicals"]["total_available_value"] == 722535.3
+    glue = next(row for row in report["chemicals"]["available"] if row["name"] == "GLUE")
+    assert glue["unit_basis"] == "kg"
+    assert glue["unit_cost"] == 40
+    assert glue["value"] == 8000
+    assert "R 40,00 per kg" in glue["unit_cost_note"]
+    assert "R 1.000,00 per 25 kg unit" in glue["unit_cost_note"]
     assert report["profit"] == {
         "invoiced": 456424.0,
         "collected": -140009.0,
         "comprehensive_invoiced": 2263426.3,
         "comprehensive_collected": 1666993.3,
+        "owner_profit": 7388993.3,
+        "owner_expenses_excluding_wages": 182803.0,
+        "owner_wages": 105000.0,
     }
+    assert any("Wages are included in Total Expenses" in warning
+               for warning in report["audit"]["warnings"])
+    assert any("Company Capital already includes Stock Ready to Sell" in warning
+               for warning in report["audit"]["warnings"])
+    owner_components = report["owner_profit_formula"]["components"]
+    assert next(item for item in owner_components if item["label"] == "SENDING INVOICE") == {
+        "label": "SENDING INVOICE",
+        "sign": "+",
+        "value": 2590433.0,
+    }
+    assert next(item for item in owner_components if item["label"] == "GRV VALUE") == {
+        "label": "GRV VALUE",
+        "sign": "-",
+        "value": 1846206.0,
+    }
+    owner_check = next(
+        check for check in report["audit"]["checks"]
+        if check["label"].endswith("applies its selected formula")
+    )
+    assert owner_check["status"] == "pass"
     assert all(check["status"] == "pass" for check in report["audit"]["checks"])
     assert any("R 37.087,00" in note and "R 31.487,00" in note
                for note in report["notes"])
-    assert any("R 40,00/kg" in note for note in report["notes"])
+    assert any("R 40,00 per kg" in note and "R 1.000,00" in note for note in report["notes"])
     assert REFERENCE_UNIT_COSTS[0]["chemicals_per_kg"]["GLUE"] == 40
+
+
+def test_performance_report_recalculates_all_owner_profit_formulas():
+    financial, company_items, chemical_items = _report_inputs()
+    expected = {
+        "custom_owner_formula": 7388993.3,
+        "owner_profit_no_double_count_net": 1176560.3,
+        "cash_basis_owner_profit": -140009.0,
+        "comprehensive_profit_2_invoiced": 2263426.3,
+        "comprehensive_profit_2b_collected": 1666993.3,
+    }
+
+    assert OWNER_PROFIT_FORMULAS[0]["id"] == DEFAULT_OWNER_PROFIT_FORMULA_ID
+    for formula_id, owner_profit in expected.items():
+        report = build_performance_report(
+            financial,
+            company_items,
+            chemical_items,
+            "2026-12-01",
+            "2026-12-30",
+            5342,
+            owner_profit_formula_id=formula_id,
+        )
+        assert report["profit"]["owner_profit"] == owner_profit
+        assert report["owner_profit_formula"]["id"] == formula_id
+
+    net_report = build_performance_report(
+        financial, company_items, chemical_items, "2026-12-01", "2026-12-30", 5342,
+        owner_profit_formula_id="owner_profit_no_double_count_net",
+    )
+    assert not any(
+        "Company Capital already includes Stock Ready to Sell" in warning
+        for warning in net_report["audit"]["warnings"]
+    )
 
 
 def test_performance_report_includes_live_plastic_in_remaining_material_and_profit():
     financial, company_items, chemical_items = _report_inputs()
-    company_items[-1]["total"] = 100
+    next(item for item in company_items if item["name"] == "Plastic")["total"] = 100
 
     report = build_performance_report(
         financial, company_items, chemical_items, "2026-12-01", "2026-12-30", 5342,
@@ -185,6 +263,404 @@ def test_performance_report_marks_unavailable_erp_values_instead_of_zeroing_them
     )
 
     assert report["kpis"]["customer_outstanding"] is None
+    assert report["profit"]["owner_profit"] is None
     assert report["chemicals"]["available"][1]["quantity_kg"] is None
     assert report["chemicals"]["total_available_value"] is None
+    assert report["kpis"]["remaining_chemical"] == 516410.3
+    assert report["chemical_status"] == "partial"
     assert any("TDI" in warning for warning in report["audit"]["warnings"])
+    assert any("Remaining Chemical is a partial subtotal" in warning for warning in report["audit"]["warnings"])
+    assert any("Owner Formula is unavailable" in warning for warning in report["audit"]["warnings"])
+
+
+def test_performance_report_shows_priced_stock_subtotal_when_some_items_are_unpriced():
+    financial, company_items, chemical_items = _report_inputs()
+    financial["summary"]["stock_value_zone2"] = 500000
+    financial["summary"]["stock_value_zone2_status"] = "incomplete"
+    financial["summary"]["stock_value_zone2_unpriced_count"] = 2
+
+    report = build_performance_report(
+        financial, company_items, chemical_items, "2026-12-01", "2026-12-30", 4368,
+    )
+
+    assert report["kpis"]["stock_ready_to_sell"] == 500000
+    assert any(
+        "subtotal at confirmed selling prices" in warning and "2 stock item(s)" in warning
+        for warning in report["audit"]["warnings"]
+    )
+
+
+def test_performance_report_shows_known_remaining_material_when_live_rows_are_missing():
+    financial, company_items, chemical_items = _report_inputs()
+    company_items = [item for item in company_items if item["name"] != "Plastic"]
+    chemical_items = [item for item in chemical_items if item["chemical"] != "TDI"]
+
+    report = build_performance_report(
+        financial, company_items, chemical_items, "2026-12-01", "2026-12-30", 4368,
+    )
+
+    assert report["kpis"]["remaining_material"] == 569310.3
+    assert report["material_status"] == "partial"
+    assert any("partial subtotal" in warning for warning in report["audit"]["warnings"])
+    assert any("TDI" in warning for warning in report["audit"]["warnings"])
+    assert any("Plastic" in warning for warning in report["audit"]["warnings"])
+
+
+def test_performance_report_flags_zero_period_values_and_missing_inventory_records():
+    financial, _, _ = _report_inputs()
+    financial["summary"]["grv"] = 0
+    financial["summary"]["expenses"] = 0
+    financial["summary"]["salaries"] = 0
+    financial["transactions"]["grvs"] = []
+    financial["transactions"]["expenses"] = []
+    financial["transactions"]["salaries"] = []
+
+    report = build_performance_report(
+        financial, [], [], "2026-12-01", "2026-12-30", 0,
+    )
+    warnings = "\n".join(report["audit"]["warnings"])
+
+    assert "GRV VALUE is R 0,00" in warnings
+    assert "Chemicals Received is R 0,00" in warnings
+    assert "Operating Expenses total is R 0,00" in warnings
+    assert "Factory is R 0,00" in warnings
+    assert "Company Inventory returned no stock records" in warnings
+    assert "Chemicals inventory returned no stock records" in warnings
+    assert "AMINE" in warnings and "T9" in warnings and "GLUE" in warnings
+
+
+def test_performance_report_reads_glue_only_from_company_inventory_and_requires_kg():
+    financial, company_items, chemical_items = _report_inputs()
+    company_items[-1]["unit"] = "L"
+
+    report = build_performance_report(
+        financial, company_items, chemical_items, "2026-12-01", "2026-12-30", 5342,
+    )
+    glue = next(row for row in report["chemicals"]["available"] if row["name"] == "GLUE")
+
+    assert glue["quantity_kg"] is None
+    assert glue["value"] is None
+    assert any("GLUE is in Company Inventory but not in kg (L)" in warning
+               for warning in report["audit"]["warnings"])
+
+
+def test_existing_reference_costs_get_explicit_unit_basis_metadata(monkeypatch):
+    class ReferenceCosts:
+        def __init__(self):
+            self.document = {"version": REFERENCE_UNIT_COSTS[0]["version"]}
+
+        async def find_one(self, *_args):
+            return dict(self.document)
+
+        async def update_one(self, _query, update):
+            self.document.update(update["$set"])
+
+    reference_costs = ReferenceCosts()
+    monkeypatch.setattr(server, "db", SimpleNamespace(reference_unit_costs=reference_costs))
+
+    baseline = asyncio.run(server.ensure_reference_unit_cost_baseline())
+
+    assert baseline["unit_basis"] == {
+        "fabric_per_roll": "roll",
+        "chemicals_per_kg": "kg",
+    }
+    assert reference_costs.document["unit_basis"] == baseline["unit_basis"]
+
+
+def test_fabric_and_chemical_aliases_resolve_to_canonical_inventory_items(monkeypatch):
+    assert server._company_inventory_default_key({
+        "name": "Black",
+        "category": "Fabric Roll",
+        "unit": "Roll",
+    }) == "fabric_black"
+    assert server.canonical_chemical_name("Methylene Chloride") == "MCL"
+
+    chemical_item = {
+        "id": "mcl-stock",
+        "chemical": "MCL",
+        "aliases": ["Methylene Chloride"],
+        "capacity": 25,
+        "unit": "kg",
+        "container_type": "Barrel",
+    }
+
+    async def listall(collection, **_kwargs):
+        assert collection == "chemical_inventory"
+        return [chemical_item]
+
+    monkeypatch.setattr(server, "listall", listall)
+    collection, target = asyncio.run(server._raw_inventory_target({
+        "product": "Methylene Chloride",
+        "size": "25",
+        "unit": "kg",
+        "container_type": "Barrel",
+    }, True, create=True))
+
+    assert collection == "chemical_inventory"
+    assert target["id"] == "mcl-stock"
+
+
+def test_performance_report_classifies_inventory_rows_using_saved_aliases():
+    financial, company_items, chemical_items = _report_inputs()
+    company_items[0] = {
+        "name": "Black",
+        "category": "Raw Material",
+        "aliases": ["Fabric Black"],
+        "total": 1,
+    }
+    chemical_items[6] = {
+        "chemical": "Catalyst",
+        "aliases": ["T9 Catalyst"],
+        "available_quantity": 60,
+    }
+
+    report = build_performance_report(
+        financial, company_items, chemical_items, "2026-12-01", "2026-12-30", 5342,
+    )
+
+    black = next(row for row in report["fabric"]["rows"] if row["name"] == "Black")
+    t9 = next(row for row in report["chemicals"]["available"] if row["name"] == "T9")
+    assert black["available_rolls"] == 1
+    assert t9["quantity_kg"] == 60
+    assert not any("T9" in warning for warning in report["audit"]["warnings"])
+
+
+def test_inventory_alias_models_trim_and_deduplicate_case_insensitively():
+    company_item = server.CompanyInventoryIn(
+        name="Fabric Black",
+        category="Fabric Roll",
+        unit="Roll",
+        aliases=[" Black ", "black", "Fabric Roll Black"],
+    )
+    chemical_item = server.ChemicalInventoryIn(
+        chemical="MCL",
+        container_type="Barrel",
+        capacity=25,
+        unit="kg",
+        aliases=["Methylene Chloride", " methylene chloride "],
+    )
+
+    assert company_item.aliases == ["Black", "Fabric Roll Black"]
+    assert chemical_item.aliases == ["Methylene Chloride"]
+
+
+def test_snapshot_comparison_only_compares_the_same_period_and_flags_variances(monkeypatch):
+    saved_snapshot = {
+        "id": "snapshot-1",
+        "period_start": "2026-12-01",
+        "period_end": "2026-12-30",
+        "generated_at": "2026-12-30T09:00:00+00:00",
+        "report": {
+            "kpis": {
+                "company_capital": 1000,
+                "remaining_material": 500,
+                "grv_value": 250,
+            },
+            "expenses": {"total": 125},
+        },
+    }
+
+    class Snapshots:
+        async def find_one(self, *_args, **_kwargs):
+            return saved_snapshot
+
+    monkeypatch.setattr(server, "db", SimpleNamespace(performance_report_snapshots=Snapshots()))
+    report = {
+        "period": {"start": "2026-12-01", "end": "2026-12-30"},
+        "kpis": {
+            "company_capital": 1015,
+            "remaining_material": 500,
+            "grv_value": 250,
+        },
+        "expenses": {"total": 125},
+    }
+
+    comparison = asyncio.run(server._performance_snapshot_comparison(report))
+    assert comparison["status"] == "warning"
+    assert comparison["differences"]["company_capital"] == 15
+    assert comparison["differences"]["remaining_material"] == 0
+
+    report["period"]["end"] = "2026-12-29"
+    comparison = asyncio.run(server._performance_snapshot_comparison(report))
+    assert comparison["status"] == "missing"
+    assert comparison["differences"] == {}
+
+
+def test_owner_profit_formula_setting_persists_per_user_with_audit_metadata(monkeypatch):
+    class Settings:
+        def __init__(self):
+            self.documents = {}
+
+        async def find_one(self, query, _projection):
+            value = self.documents.get(query["id"])
+            return dict(value) if value else None
+
+        async def update_one(self, query, update, upsert):
+            assert upsert is True
+            value = self.documents.setdefault(
+                query["id"], dict(update.get("$setOnInsert", {})),
+            )
+            value.update(update["$set"])
+
+    settings = Settings()
+    monkeypatch.setattr(server, "db", SimpleNamespace(report_settings=settings))
+    monkeypatch.setattr(server, "_performance_report_access", lambda *_args: "superiqfoam")
+    monkeypatch.setattr(server, "now_iso", lambda: "2026-12-30T10:00:00+00:00")
+    user = {"id": "owner-1"}
+    formula_id = "cash_basis_owner_profit"
+
+    saved = asyncio.run(server.update_performance_report_settings(
+        server.PerformanceReportFormulaSettingsIn(
+            company_id="superiqfoam",
+            owner_profit_formula_id=formula_id,
+        ),
+        user,
+    ))
+    loaded = asyncio.run(server.get_performance_report_settings(
+        company_id="superiqfoam",
+        user=user,
+    ))
+    another_user = asyncio.run(server.get_performance_report_settings(
+        company_id="superiqfoam",
+        user={"id": "owner-2"},
+    ))
+
+    assert saved["owner_profit_formula_id"] == formula_id
+    assert saved["updated_by"] == "owner-1"
+    assert saved["updated_at"] == "2026-12-30T10:00:00+00:00"
+    assert loaded["owner_profit_formula_id"] == formula_id
+    assert loaded["selected_formula"]["id"] == formula_id
+    assert len(loaded["formulas"]) == 5
+    assert another_user["owner_profit_formula_id"] == DEFAULT_OWNER_PROFIT_FORMULA_ID
+    assert settings.documents["owner-profit-formula:owner-1"]["updated_by"] == "owner-1"
+
+
+def test_owner_profit_formula_settings_reject_unknown_formula_ids():
+    with pytest.raises(ValueError, match="Select a supported Owner Profit formula"):
+        server.PerformanceReportFormulaSettingsIn(
+            owner_profit_formula_id="not-a-formula",
+        )
+
+
+def test_pdf_export_snapshot_persists_the_full_report_and_reference_version(monkeypatch):
+    stored = {}
+    report = {
+        "period": {"start": "2026-12-01", "end": "2026-12-30"},
+        "generated_at": "2026-12-30T09:00:00+00:00",
+        "as_at_date": "2026-12-30",
+        "reference_unit_costs": {"version": "reference-2026-12-30-v1"},
+        "kpis": {"company_capital": 1234},
+    }
+
+    monkeypatch.setattr(server, "_performance_report_access", lambda *_args: "superiqfoam")
+
+    async def get_report(*_args):
+        return report
+
+    async def insert(collection, values):
+        assert collection == "performance_report_snapshots"
+        stored.update({"id": "snapshot-1", **values})
+        return dict(stored)
+
+    monkeypatch.setattr(server, "get_performance_report", get_report)
+    monkeypatch.setattr(server, "insert", insert)
+
+    result = asyncio.run(server.save_performance_report_snapshot(
+        server.PerformanceReportSnapshotIn(
+            start_date="2026-12-01",
+            end_date="2026-12-30",
+            company_id="superiqfoam",
+        ),
+        {"id": "owner-1"},
+    ))
+
+    assert result["id"] == "snapshot-1"
+    assert stored["period_start"] == "2026-12-01"
+    assert stored["period_end"] == "2026-12-30"
+    assert stored["reference_cost_version"] == "reference-2026-12-30-v1"
+    assert stored["report"] is report
+
+
+def test_performance_report_works_without_mongodb_transaction_support(monkeypatch):
+    async def command(_name):
+        return {"ok": 1.0, "isWritablePrimary": True}
+
+    async def reject_transaction():
+        raise AssertionError("A standalone MongoDB deployment must not start a transaction")
+
+    monkeypatch.setattr(
+        server, "client",
+        SimpleNamespace(admin=SimpleNamespace(command=command), start_session=reject_transaction),
+    )
+    monkeypatch.setattr(server, "financial_report_company", lambda *_args: "superiqfoam")
+
+    async def financial_report(**_kwargs):
+        return {
+            "start": "2026-12-01",
+            "end": "2026-12-30",
+            "summary": {},
+        }
+
+    monkeypatch.setattr(server, "get_financial_report", financial_report)
+
+    async def stock_value(*_args, **_kwargs):
+        assert _kwargs["for_performance_report"] is True
+        return {"value": 12345, "unpriced_count": 0, "status": "available"}, {}
+
+    monkeypatch.setattr(server, "load_financial_stock_values", stock_value)
+    monkeypatch.setattr(server, "require_company_inventory_access", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(server, "require_chemical_access", lambda *_args: None)
+    class ReportSettings:
+        async def find_one(self, *_args, **_kwargs):
+            return {
+                "owner_profit_formula_id": "cash_basis_owner_profit",
+                "updated_by": "test-user",
+                "updated_at": "2026-12-30T09:30:00+00:00",
+            }
+
+    monkeypatch.setattr(server, "db", SimpleNamespace(report_settings=ReportSettings()))
+
+    async def inventory(**_kwargs):
+        return []
+
+    async def stock(**_kwargs):
+        return [{"current": 0}]
+
+    async def costs():
+        return []
+
+    monkeypatch.setattr(server, "get_company_inventory", inventory)
+    monkeypatch.setattr(server, "get_chemical_inventory", inventory)
+    monkeypatch.setattr(server, "get_stock", stock)
+    monkeypatch.setattr(server, "list_reference_unit_cost_versions", costs)
+    monkeypatch.setattr(
+        server, "build_performance_report",
+        lambda financial, *args: {
+            "audit": {"status": "pass", "warnings": []},
+            "stock_value_used": financial["summary"]["stock_value_zone2"],
+            "period": {"start": "2026-12-01", "end": "2026-12-30"},
+            "notes": [],
+            "owner_profit_formula": {"id": args[-1]},
+        },
+    )
+    async def no_previous_snapshot(_report):
+        return {"status": "missing", "differences": {}}
+
+    monkeypatch.setattr(server, "_performance_snapshot_comparison", no_previous_snapshot)
+
+    report = asyncio.run(server.get_performance_report(
+        start_date="2026-12-01",
+        end_date="2026-12-30",
+        company_id="superiqfoam",
+        user={"id": "test-user"},
+    ))
+
+    assert report["inventory_snapshot"] == "non_atomic"
+    assert report["audit"]["status"] == "warning"
+    assert "without an atomic snapshot" in report["audit"]["warnings"][0]
+    assert report["stock_value_used"] == 12345
+    assert report["owner_profit_setting"] == {
+        "owner_profit_formula_id": "cash_basis_owner_profit",
+        "updated_by": "test-user",
+        "updated_at": "2026-12-30T09:30:00+00:00",
+    }

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
-import { CreditCard, Download, Eye, Landmark, ReceiptText, Search, Wallet } from "lucide-react";
+import { CreditCard, Download, Eye, EyeOff, Landmark, ReceiptText, Search, Wallet } from "lucide-react";
 import { api, apiError } from "@/lib/api";
 import { fmtDate, fmtMoney, newKey, STATUS_META, today } from "@/lib/format";
 import { Badge, Btn, Card, Empty, Input, Modal, PageHeader, Select, Textarea } from "@/components/common";
@@ -10,6 +10,7 @@ import {
   calculateCustomerCombinedBalanceCents,
   calculateInvoicePaymentBreakdownCents,
   getPayableCustomerInvoices,
+  isIqFoamManufacturingCustomer,
   validateCustomerInvoiceAllocations,
 } from "@/lib/customerBalanceSummary.mjs";
 import { PAYMENT_METHODS, RECEIVING_OPTIONS } from "@/lib/paymentMethods";
@@ -42,6 +43,7 @@ export default function ClientPayments({ express = false }) {
   const [expressInvoices, setExpressInvoices] = useState([]);
   const [query, setQuery] = useState("");
   const [balanceFilter, setBalanceFilter] = useState("all");
+  const [excludeManufacturingBalance, setExcludeManufacturingBalance] = useState(false);
   const [loading, setLoading] = useState(true);
   const [downloadingBalances, setDownloadingBalances] = useState(false);
   const [profile, setProfile] = useState(null);
@@ -200,20 +202,27 @@ export default function ClientPayments({ express = false }) {
     });
     return balances;
   }, [invoices, customers, express]);
+  const effectiveBalanceCentsByCustomer = useMemo(() => {
+    if (!excludeManufacturingBalance) return balanceCentsByCustomer;
+    return Object.fromEntries(customers.map((customer) => [
+      customer.id,
+      isIqFoamManufacturingCustomer(customer) ? 0 : (balanceCentsByCustomer[customer.id] || 0),
+    ]));
+  }, [balanceCentsByCustomer, customers, excludeManufacturingBalance]);
   const customerCounts = useMemo(() => customers.reduce((counts, customer) => {
-    if ((balanceCentsByCustomer[customer.id] || 0) > 0) counts.withBalance += 1;
+    if ((effectiveBalanceCentsByCustomer[customer.id] || 0) > 0) counts.withBalance += 1;
     else counts.withoutBalance += 1;
     return counts;
-  }, { withBalance: 0, withoutBalance: 0 }), [customers, balanceCentsByCustomer]);
+  }, { withBalance: 0, withoutBalance: 0 }), [customers, effectiveBalanceCentsByCustomer]);
   const totalOutstandingCents = customers.reduce(
-    (total, customer) => total + (balanceCentsByCustomer[customer.id] || 0),
+    (total, customer) => total + (effectiveBalanceCentsByCustomer[customer.id] || 0),
     0,
   );
   const downloadBalances = async () => {
     if (downloadingBalances) return;
     setDownloadingBalances(true);
     try {
-      await downloadCustomerBalancePdf(customers, balanceCentsByCustomer, {
+      await downloadCustomerBalancePdf(customers, effectiveBalanceCentsByCustomer, {
         express,
         generatedDate: today(),
       });
@@ -224,7 +233,7 @@ export default function ClientPayments({ express = false }) {
     }
   };
   const visibleCustomers = filteredCustomers.filter((customer) => {
-    const hasBalance = (balanceCentsByCustomer[customer.id] || 0) > 0;
+    const hasBalance = (effectiveBalanceCentsByCustomer[customer.id] || 0) > 0;
     return balanceFilter === "all" || (balanceFilter === "with-balance" ? hasBalance : !hasBalance);
   });
 
@@ -601,6 +610,17 @@ export default function ClientPayments({ express = false }) {
   return (
     <div>
       <PageHeader title={express ? "Express Website Payments and Balances" : "Clients Payments and Balances"} subtitle={loading ? "Loading clients..." : `${customers.length} clients`}>
+        {!express && user?.company_id === "superiqfoam" && (
+          <Btn
+            variant={excludeManufacturingBalance ? "success" : "outline"}
+            onClick={() => setExcludeManufacturingBalance((excluded) => !excluded)}
+            aria-pressed={excludeManufacturingBalance}
+            data-testid="exclude-iqfoam-manufacturing-balance"
+          >
+            {excludeManufacturingBalance ? <Eye size={16} /> : <EyeOff size={16} />}
+            {excludeManufacturingBalance ? "Include IQFOAM Manufacturing Balance" : "Exclude IQFOAM Manufacturing Balance"}
+          </Btn>
+        )}
         {!express
           && user?.company_id === "superiqfoam"
           && user?.is_primary_owner
@@ -707,7 +727,7 @@ export default function ClientPayments({ express = false }) {
                     <td className="px-4 py-3 text-slate-500">{customer.phone || "—"}</td>
                     {priceZonesEnabled && <td className="px-4 py-3"><Badge cls="bg-blue-50 text-blue-700 border-blue-200">Zone {customer.default_zone}</Badge></td>}
                     <td className="px-4 py-3 text-slate-500">{customer.payment_terms || "—"}</td>
-                    <td className="px-4 py-3 text-right font-mono font-semibold text-red-600">{fmtMoney((balanceCentsByCustomer[customer.id] || 0) / 100)}</td>
+                    <td className="px-4 py-3 text-right font-mono font-semibold text-red-600">{fmtMoney((effectiveBalanceCentsByCustomer[customer.id] || 0) / 100)}</td>
                     <td className="px-4 py-3 text-right">
                       <button
                         type="button"

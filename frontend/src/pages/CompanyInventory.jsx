@@ -21,7 +21,7 @@ const normalizedName = (value) => String(value || "").toLocaleLowerCase().replac
 const blank = {
   name: "", category: CATEGORIES[0], categoryCustom: "", size: "",
   packaged: false, packaging: PACKAGINGS[0], packagingCustom: "",
-  packages: "", loose_units: "",
+  packages: "", loose_units: "", aliases: "",
   unit: UNITS[0], unitCustom: "", notes: "",
 };
 
@@ -80,6 +80,7 @@ export default function CompanyInventory() {
       packaged: item.packages > 0 || !!item.packaging, packaging: item.packaging ? pack.v : PACKAGINGS[0], packagingCustom: item.packaging ? pack.c : "",
       packages: String(item.packages || ""), loose_units: String(item.loose_units || ""),
       unit: unit.v, unitCustom: unit.c, notes: item.notes || "",
+      aliases: (item.aliases || []).join(", "),
     });
   };
 
@@ -90,16 +91,17 @@ export default function CompanyInventory() {
     const num = (value) => (value === "" ? 0 : Number(value));
     const packages = form.packaged ? num(form.packages) : 0;
     const loose_units = num(form.loose_units);
+    const aliases = [...new Set(form.aliases.split(",").map((alias) => alias.trim()).filter(Boolean))];
     if (!form.name.trim()) return toast.error("Enter the product name");
     if (!category) return toast.error("Enter the category");
     if (!unit) return toast.error("Enter the unit of measure");
     if (form.packaged && !packaging) return toast.error("Enter the package type");
     if ([packages, loose_units].some((value) => !Number.isFinite(value) || value < 0)) return toast.error("Enter valid quantities");
     if (!editId) {
-      const requestedName = normalizedName(form.name);
+      const requestedNames = new Set([form.name, ...aliases].map(normalizedName));
       const duplicate = (items || []).find((item) => [
         item.name, ...(Array.isArray(item.aliases) ? item.aliases : []),
-      ].some((name) => normalizedName(name) === requestedName));
+      ].some((name) => requestedNames.has(normalizedName(name))));
       if (duplicate) {
         setForm(null);
         openDailyUpdate(duplicate);
@@ -109,7 +111,7 @@ export default function CompanyInventory() {
     }
     setSaving(true);
     try {
-      const payload = { name: form.name.trim(), category, size: form.size.trim(), packaging, packages, loose_units, unit, notes: form.notes.trim() };
+      const payload = { name: form.name.trim(), category, size: form.size.trim(), packaging, packages, loose_units, unit, notes: form.notes.trim(), aliases };
       if (editId) await api.put(`/company-inventory/${editId}`, payload);
       else await api.post("/company-inventory", payload);
       toast.success(editId ? "Product updated" : "Product added");
@@ -125,19 +127,17 @@ export default function CompanyInventory() {
   const openDailyUpdate = (item) => setDailyUpdate({
     item,
     quantity: String(item.total ?? 0),
-    reason: "",
   });
 
   const saveDailyUpdate = async () => {
     const quantity = Number(dailyUpdate?.quantity);
-    if (!dailyUpdate || !Number.isFinite(quantity) || quantity < 0 || !dailyUpdate.reason.trim()) {
-      return toast.error("Enter a valid quantity and audit reason");
+    if (!dailyUpdate || !Number.isFinite(quantity) || quantity < 0) {
+      return toast.error("Enter a valid quantity");
     }
     setSavingDailyUpdate(true);
     try {
       await api.post(`/company-inventory/${dailyUpdate.item.id}/update-quantity`, {
         new_quantity: quantity,
-        reason: dailyUpdate.reason.trim(),
       });
       toast.success("Inventory quantity replaced");
       setDailyUpdate(null);
@@ -368,7 +368,10 @@ export default function CompanyInventory() {
               <thead><tr className="text-left text-xs text-slate-500 border-b"><th className="py-2">Product</th><th>Category</th><th>Size</th><th>Packaging</th><th className="text-right">Loose</th><th className="text-right">Total</th><th className="text-right">Unit cost</th><th className="text-right">Value</th><th>Last update</th><th /></tr></thead>
               <tbody>{visible.map((item) => (
                 <tr key={item.id} className="border-b last:border-0">
-                  <td className="py-2 font-semibold text-slate-800">{item.name}</td>
+                  <td className="py-2 font-semibold text-slate-800">
+                    {item.name}
+                    {item.aliases?.length > 0 && <span className="block text-xs font-normal text-slate-500">Aliases: {item.aliases.join(", ")}</span>}
+                  </td>
                   <td>{item.category}</td>
                   <td className="font-mono">{item.size || "-"}</td>
                   <td>{item.packages > 0 ? `${fmt(item.packages)} ${item.packaging}` : "-"}</td>
@@ -400,7 +403,6 @@ export default function CompanyInventory() {
           </p>
           <p className="text-xs text-slate-500">This replaces the current quantity; it does not add to it.</p>
           <Input label={`New quantity (${dailyUpdate.item.unit})`} type="number" min="0" step="any" value={dailyUpdate.quantity} onChange={(event) => setDailyUpdate({ ...dailyUpdate, quantity: event.target.value })} data-testid="inventory-daily-quantity" />
-          <Input label="Audit reason *" value={dailyUpdate.reason} onChange={(event) => setDailyUpdate({ ...dailyUpdate, reason: event.target.value })} data-testid="inventory-update-reason" />
           <div className="flex justify-end gap-2">
             <Btn variant="outline" onClick={() => setDailyUpdate(null)}>Cancel</Btn>
             <Btn disabled={savingDailyUpdate} onClick={saveDailyUpdate} data-testid="inventory-daily-save">{savingDailyUpdate ? "Saving..." : "Update quantity"}</Btn>
@@ -426,6 +428,7 @@ export default function CompanyInventory() {
       <Modal open={!!form} onClose={() => setForm(null)} title={editId ? "Edit Product" : "Add Product"}>
         {form && <div className="space-y-4">
           <Input label="Product name *" value={form.name} disabled={!!(editId && items?.find((item) => item.id === editId)?.is_locked_name)} onChange={(event) => set({ name: event.target.value })} placeholder="e.g. Glue, Solo Tape" data-testid="inventory-name" />
+          <Input label="Aliases (comma-separated)" value={form.aliases} disabled={!!(editId && items?.find((item) => item.id === editId)?.is_locked_name)} onChange={(event) => set({ aliases: event.target.value })} placeholder="e.g. Fabric Black, Black" data-testid="inventory-aliases" />
           {editId && <p className="text-xs text-slate-500">Use the Update action to replace this product's current quantity.</p>}
           <div className="grid grid-cols-2 gap-3 items-start">
             <Choice label="Category" options={categories} value={form.category} custom={form.categoryCustom} onValue={(category) => set({ category })} onCustom={(categoryCustom) => set({ categoryCustom })} testId="inventory-category" />

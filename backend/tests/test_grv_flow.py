@@ -82,7 +82,7 @@ class FakeCollection:
                 return deepcopy(document)
         return None
 
-    async def update_one(self, query, update):
+    async def update_one(self, query, update, **_kwargs):
         for document in self.documents:
             if _matches(document, query):
                 self._apply(document, update)
@@ -145,8 +145,10 @@ class FakeDatabase:
             "grvs": FakeCollection(),
             "buyings": FakeCollection(),
             "company_inventory": FakeCollection(),
+            "company_inventory_name_claims": FakeCollection(),
             "company_inventory_daily_updates": FakeCollection(),
             "chemical_inventory": FakeCollection(),
+            "reference_unit_costs": FakeCollection(),
             "raw_material_movements": FakeCollection(),
             "prices": FakeCollection(),
             "audit_log": FakeCollection(),
@@ -661,6 +663,37 @@ def test_confirmed_raw_material_grv_edit_applies_inventory_difference(monkeypatc
     )
     assert correction["quantity"] == 2
     assert correction["direction"] == -1
+
+
+def test_superiqfoam_glue_grv_is_posted_to_company_inventory_even_if_marked_chemical(monkeypatch):
+    fake_db = FakeDatabase()
+    fake_db.company_inventory.documents = [{
+        "id": "company-glue",
+        "name": "Glue",
+        "category": "Glue",
+        "unit": "kg",
+        "aliases": ["GLUE", "Adhesive"],
+        "system_default_key": "glue",
+        "available_qty": 0,
+    }]
+    _install_fake_grv_dependencies(monkeypatch, fake_db)
+    company_context = server.active_company_id.set("superiqfoam")
+    try:
+        collection, target = asyncio.run(server._raw_inventory_target(
+            {
+                "product": "GLUE",
+                "size": "25",
+                "unit": "kg",
+                "category": "Chemical",
+            },
+            is_chemical=True,
+        ))
+    finally:
+        server.active_company_id.reset(company_context)
+
+    assert collection == "company_inventory"
+    assert target["id"] == "company-glue"
+    assert fake_db.chemical_inventory.documents == []
 
 
 def test_raw_material_value_preview_and_confirmation_only_update_values(monkeypatch):
@@ -1263,7 +1296,7 @@ def test_intercompany_grv_automatically_uses_existing_stock_product(monkeypatch)
         (
             "raw_material", False,
             {"product": "Glue", "size": "25", "unit": "kg", "category": "Glue"},
-            "company_inventory", "loose_units",
+            "company_inventory", "available_qty",
         ),
         (
             "chemical", True,
@@ -1310,7 +1343,14 @@ def test_intercompany_invoice_raw_and_chemical_grvs_post_to_their_inventory(
             ), user)
             confirmed = await server.confirm_grv(draft["id"], user)
             assert confirmed["status"] == "completed"
-            target = fake_db[target_collection].documents[0]
+            target = (
+                next(
+                    item for item in fake_db.company_inventory.documents
+                    if item.get("system_default_key") == "glue"
+                )
+                if target_collection == "company_inventory"
+                else fake_db[target_collection].documents[0]
+            )
             assert target[target_field] == 4
         finally:
             server.active_company_id.reset(company_context)
@@ -1640,6 +1680,11 @@ def test_superiqfoam_company_inventory_rebuild_replays_confirmed_grvs_without_du
         "product": "Plastic Roll", "category": "Plastic Rolls", "size": "20",
         "unit": "rolls", "container_type": "Barrel", "accepted_quantity": 4,
     }
+    glue_line = {
+        "product": "GLUE", "category": "Chemical", "size": "25",
+        "unit": "kg", "container_type": "Barrel", "accepted_quantity": 2,
+        "total_quantity": 50,
+    }
     fake_db.grvs.documents.extend([
         {
             "id": "grv-fabric-1", "grv_number": "GRV-1", "purpose": "raw_material",
@@ -1649,6 +1694,10 @@ def test_superiqfoam_company_inventory_rebuild_replays_confirmed_grvs_without_du
             "id": "grv-fabric-2", "grv_number": "GRV-2", "purpose": "raw_material",
             "status": "partially_received", "is_chemical": False,
             "items": [fabric_line_2, plastic_line],
+        },
+        {
+            "id": "grv-glue", "grv_number": "GRV-GLUE", "purpose": "raw_material",
+            "status": "completed", "is_chemical": True, "items": [glue_line],
         },
         {
             "id": "grv-draft", "purpose": "raw_material", "status": "draft",
@@ -1663,6 +1712,12 @@ def test_superiqfoam_company_inventory_rebuild_replays_confirmed_grvs_without_du
         {
             "id": "inventory-fabric-duplicate", "name": "fabric roll",
             "category": "Fabric", "size": "25", "unit": "rolls", "loose_units": 2,
+        },
+        {
+            "id": "inventory-glue", "name": "Glue",
+            "category": "Glue", "unit": "kg", "aliases": ["GLUE", "Adhesive"],
+            "system_default_key": "glue", "is_default": True,
+            "is_locked_name": True, "available_qty": 5,
         },
         {"id": "inventory-manual", "name": "Manual entry", "category": "Other"},
     ])
@@ -1691,19 +1746,21 @@ def test_superiqfoam_company_inventory_rebuild_replays_confirmed_grvs_without_du
 
     assert result == {
         "ok": True,
-        "grvs_replayed": 2,
-        "inventory_items": 2,
+        "grvs_replayed": 3,
+        "inventory_items": 3,
     }
-    assert len(first_items) == 2, first_items
+    assert len(first_items) == 3, first_items
     assert retry == result
     items = {item["category"]: item for item in fake_db.company_inventory.documents}
     assert items["Fabric"]["loose_units"] == 15
     assert items["Fabric"]["size"] == "25"
     assert "Plastic Rolls" in items, items
     assert items["Plastic Rolls"]["loose_units"] == 4
-    assert len(fake_db.company_inventory.documents) == 2
+    assert items["Glue"]["available_qty"] == 50
+    assert items["Glue"]["unit"] == "kg"
+    assert len(fake_db.company_inventory.documents) == 3
     assert fake_db.company_inventory_daily_updates.documents == []
-    assert len(fake_db.raw_material_movements.documents) == 3
+    assert len(fake_db.raw_material_movements.documents) == 4
     assert all(
         movement["target_id"] == items["Fabric"]["id"]
         and movement["collection"] == "company_inventory"
