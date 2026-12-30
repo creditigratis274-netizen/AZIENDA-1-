@@ -38,7 +38,7 @@ test("performance report CSV exports raw values and protects text fields from fo
     owner_profit_formula: {
       id: "cash_basis_owner_profit",
       name: "Cash-Basis Owner Profit",
-      expression: "PAYMENTS RECEIVED - GRV VALUE - Total Expenses",
+      expression: "PAYMENTS RECEIVED - GRV VALUE - EXPENSES (EXCLUDING SALARIES) - SALARIES",
       value: 250,
       components: [{ label: "PAYMENTS RECEIVED", sign: "+", value: 400 }],
     },

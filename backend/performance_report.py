@@ -80,11 +80,15 @@ OWNER_PROFIT_FORMULAS = (
     {
         "id": "cash_basis_owner_profit",
         "name": "Cash-Basis Owner Profit",
-        "expression": "PAYMENTS RECEIVED - GRV VALUE - Total Expenses",
+        "expression": (
+            "PAYMENTS RECEIVED - GRV VALUE "
+            "- EXPENSES (EXCLUDING SALARIES) - SALARIES"
+        ),
         "terms": (
             ("PAYMENTS RECEIVED", "payments_received", 1),
             ("GRV VALUE", "grv_value", -1),
-            ("TOTAL EXPENSES", "total_expenses", -1),
+            ("EXPENSES (EXCLUDING SALARIES)", "expenses_excluding_wages", -1),
+            ("SALARIES", "wages", -1),
         ),
     },
     {

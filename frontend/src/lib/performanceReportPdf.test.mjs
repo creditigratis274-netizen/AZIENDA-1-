@@ -161,8 +161,9 @@ test("performance report PDF uses the selected Owner Profit formula and its matc
   assert.equal(pdf.getNumberOfPages(), 3);
   assert.ok(pages[0].join("\n").includes("- R 140.009,00"));
   assert.ok(content.includes("Cash-Basis Owner Profit"));
-  assert.ok(content.includes("PAYMENTS RECEIVED - GRV VALUE - Total Expenses"));
-  assert.ok(content.includes("OWNER PROFIT calculation: R 1.994.000,00 - R 1.846.206,00 - R 287.803,00 = - R 140.009,00"));
+  assert.ok(content.includes("EXPENSES"));
+  assert.ok(content.includes("SALARIES"));
+  assert.ok(content.includes("OWNER PROFIT calculation: R 1.994.000,00 - R 1.846.206,00 - R 182.803,00 - R 105.000,00 = - R 140.009,00"));
 });
 
 test("performance report PDF reconciles the requested arithmetic example and full Owner Profit breakdown", async () => {
