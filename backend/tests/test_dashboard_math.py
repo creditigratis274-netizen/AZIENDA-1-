@@ -216,32 +216,6 @@ def test_dashboard_profit_uses_same_period_filters_and_excludes_reversed_payment
     assert result["label"].startswith("OWNER PROFIT unavailable")
 
 
-def test_dashboard_formula_zuny_does_not_require_or_include_stock_value():
-    totals = dashboard_financial_totals(
-        "2026-10-01",
-        "2026-10-31",
-        invoices=[],
-        payments=[{"date": "2026-10-05", "amount": 50}],
-        expenses=[{"date": "2026-10-07", "amount": 10}],
-        vehicle_records=[],
-        buyings=[],
-        grvs=[],
-        salaries=5,
-        outstanding=20,
-        outstanding_status="available",
-        zone2_stock=None,
-        zone2_stock_status="restricted",
-        profit_formula="zuny",
-    )
-
-    assert totals["profit"] == 55
-    assert totals["profit_status"] == "available"
-    assert totals["profit_formula_key"] == "zuny"
-    assert totals["profit_formula_label"] == "Formula Zuny"
-    assert "Stock Value" not in totals["label"]
-    assert not totals["profit_unavailable_reasons"]
-
-
 def test_dashboard_profit_filters_timestamp_records_by_local_company_date():
     result = profit_from_records(
         "2026-10-01",

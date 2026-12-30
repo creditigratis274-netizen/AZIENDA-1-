@@ -29,16 +29,6 @@ def owner():
     }
 
 
-def test_pcs_out_get_route_has_no_required_user_query_parameter():
-    routes = [
-        route for route in server.app.routes
-        if route.path == "/api/stock/pcs-out" and "GET" in route.methods
-    ]
-
-    assert len(routes) == 1
-    assert [parameter.name for parameter in routes[0].dependant.query_params] == ["production_date"]
-
-
 def test_right_stock_targets_match_the_supplied_line_items():
     totals = {}
     for product, _size, quantity in server.RIGHT_STOCK_UPDATE_ITEMS:
@@ -409,7 +399,7 @@ def test_pcs_out_daily_quantity_is_updated_not_duplicated(monkeypatch):
     monkeypatch.setattr(server, "update_doc", update_doc)
     monkeypatch.setattr(server, "log_audit", log_audit)
 
-    report_date = (date.fromisoformat(server.today_str()) - timedelta(days=1)).isoformat()
+    report_date = "2026-12-28"
     first_record = asyncio.run(server.add_pcs_out(
         server.PcsOutIn(production_date=report_date, quantity=25),
         owner(),
@@ -426,8 +416,6 @@ def test_pcs_out_daily_quantity_is_updated_not_duplicated(monkeypatch):
     assert updated_record["date"] == report_date
     assert updated_record["production_date"] == report_date
     assert updated_record["record_type"] == "daily_aggregate"
-    assert "size" not in updated_record
-    assert "category" not in updated_record
     assert list(saved_records) == [f"pcs-out-daily:{report_date}"]
     assert [audit[0][:3] for audit in audits] == [
         ("stock_pcs_out", f"pcs-out-daily:{report_date}", "created"),
@@ -456,25 +444,10 @@ def test_daily_weekly_and_monthly_piece_production_uses_selected_production_date
         "quantity": 30,
         "record_type": "daily_aggregate",
     }, {
-        "date": "2026-12-28",
-        "quantity": 99,
-        "record_type": "automatic_stock_shortage",
-        "automatic": True,
-    }, {
-        "date": "2026-12-29",
-        "quantity": 15,
-        "record_type": "automatic_stock_shortage",
-        "automatic": True,
-    }, {
         "date": "2026-12-30",
         "production_date": "2026-12-30",
         "quantity": 25,
         "record_type": "daily_aggregate",
-    }, {
-        "date": "2026-12-30",
-        "quantity": 5,
-        "record_type": "automatic_stock_shortage",
-        "automatic": True,
     }]
 
     async def listall(collection, *_args, **_kwargs):
@@ -559,55 +532,13 @@ def test_daily_production_report_exposes_piece_totals_separately_from_blocks(mon
     assert report["rows"][0]["total_production_pcs"] == 100
 
 
-def test_daily_production_report_includes_pcs_out_only_dates(monkeypatch):
-    today = server.today_str()
-
-    async def listall(collection, *_args, **_kwargs):
-        if collection in {"production_daily", "stock_daily_reconciliations", "monthly_chemical_sheets"}:
-            return []
-        if collection == "stock_pcs_out":
-            return [{
-                "id": f"pcs-out-daily:{today}",
-                "date": today,
-                "production_date": today,
-                "record_type": "daily_aggregate",
-                "quantity": 25,
-            }]
-        raise AssertionError(f"Unexpected collection: {collection}")
-
-    monkeypatch.setattr(server, "listall", listall)
-    report = asyncio.run(server.get_daily_prod(page=None, page_size=50, user=owner()))
-
-    assert report["total"] == 1
-    assert report["rows"] == [{
-        "id": f"piece-production:{today}",
-        "date": today,
-        "blocks": [],
-        "total_blocks": 0,
-        "notes": "",
-        "source": "piece_production",
-        "stock_received_pcs": 0,
-        "pcs_out": 25,
-        "total_production_pcs": 25,
-    }]
-    assert report["pieces"]["today"] == {
-        "stock_received": 0,
-        "pcs_out": 25,
-        "total_production": 25,
-    }
-
-
 def test_daily_aggregate_replaces_legacy_pcs_out_without_double_counting():
     values = server.pcs_out_daily_totals([
         {"date": "2026-12-28", "quantity": 9, "product": "Old item"},
         {"date": "2026-12-28", "quantity": 6, "product": "Another old item"},
         {"date": "2026-12-28", "quantity": 25, "record_type": "daily_aggregate"},
-        {"date": "2026-12-28", "quantity": 100, "record_type": "automatic_stock_shortage", "automatic": True},
-        {"date": "2026-12-29", "quantity": 10, "record_type": "automatic_stock_shortage", "automatic": True},
-        {"date": "2026-12-30", "quantity": 8, "product": "Legacy manual"},
-        {"date": "2026-12-30", "quantity": 5, "record_type": "automatic_stock_shortage", "automatic": True},
     ])
-    assert values == {"2026-12-28": 25, "2026-12-30": 8}
+    assert values == {"2026-12-28": 25}
 
 
 def test_pcs_out_is_saved_to_the_selected_company_without_stock_movement(monkeypatch):
@@ -620,7 +551,7 @@ def test_pcs_out_is_saved_to_the_selected_company_without_stock_movement(monkeyp
 
     async def insert(collection, data):
         assert collection == "stock_pcs_out"
-        assert server.active_company_id.get() == data["company_id"]
+        assert server.active_company_id.get() == selected_company
         inserted.append(dict(data))
         return dict(data)
 
@@ -643,33 +574,8 @@ def test_pcs_out_is_saved_to_the_selected_company_without_stock_movement(monkeyp
     ))
 
     assert record["company_id"] == selected_company
-    assert record["_id"] == f"pcs-out-daily:{selected_company}:{server.today_str()}"
     assert len(inserted) == 1
     assert inserted[0]["company_id"] == selected_company
-    assert inserted[0]["quantity"] == 25
-
-    default_company_record = asyncio.run(server.add_pcs_out(
-        server.PcsOutIn(production_date=server.today_str(), quantity=30),
-        owner(),
-    ))
-    assert default_company_record["company_id"] == server.DEFAULT_COMPANY_ID
-    assert default_company_record["_id"] == f"pcs-out-daily:{server.DEFAULT_COMPANY_ID}:{server.today_str()}"
-    assert len(inserted) == 2
-    assert {item["company_id"] for item in inserted} == {selected_company, server.DEFAULT_COMPANY_ID}
-
-    async def listall(collection, filters=None, **_kwargs):
-        assert collection == "stock_pcs_out"
-        company_id = server.active_company_id.get()
-        return [
-            item for item in inserted
-            if item["company_id"] == company_id and item["date"] == filters["date"]
-        ]
-
-    monkeypatch.setattr(server, "listall", listall)
-    selected_company_pcs_out = asyncio.run(server.get_pcs_out(selected_owner, server.today_str()))
-    default_company_pcs_out = asyncio.run(server.get_pcs_out(owner(), server.today_str()))
-    assert selected_company_pcs_out["quantity"] == 25
-    assert default_company_pcs_out["quantity"] == 30
 
 
 def test_pcs_out_quantity_validation_and_future_dates(monkeypatch):
@@ -824,19 +730,7 @@ def test_daily_production_update_is_idempotent_when_compiled_again(monkeypatch):
         }
         for spec in specs
     ]
-    report_date = (date.fromisoformat(server.today_str()) - timedelta(days=1)).isoformat()
-    stored = {
-        "id": f"daily-stock-reconciliation:{report_date}",
-        "report_date": report_date,
-        "counts": [{
-            "product": "Simple",
-            "size": "760x50",
-            "made_today": 0,
-            "compile_made_today": 0,
-            "daily_entry_quantity": 0,
-            "quantity": 7,
-        }],
-    }
+    stored = {}
     movements = []
 
     async def listall(collection, *_args, **_kwargs):
@@ -898,7 +792,7 @@ def test_daily_production_update_is_idempotent_when_compiled_again(monkeypatch):
             for spec in specs
         ]
         return asyncio.run(server.update_daily_stock_reconciliation(
-            server.DailyStockReconciliationIn(report_date=report_date, counts=counts),
+            server.DailyStockReconciliationIn(report_date=server.today_str(), counts=counts),
             owner(),
         ))
 
@@ -912,7 +806,6 @@ def test_daily_production_update_is_idempotent_when_compiled_again(monkeypatch):
     ]
     saved_line = next(line for line in stored["counts"] if line["product"] == "Simple" and line["size"] == "760x50")
     assert saved_line["made_today"] == 5
-    assert saved_line["quantity"] == 7
 
 
 def test_daily_reconciliation_rejects_non_global_owner_before_reading_stock(monkeypatch):

@@ -14,15 +14,6 @@ export function ownerDefinedProfit(outstanding, paymentsReceived, stockValue, sa
   ) * 100) / 100;
 }
 
-export function ownerDefinedProfitWithoutStock(outstanding, paymentsReceived, sales, expenses, grv, salaries) {
-  const values = [outstanding, paymentsReceived, sales, expenses, grv, salaries].map(finiteAmount);
-  if (values.some((value) => value === null)) return null;
-  return Math.round((
-    values[0] + values[1] - values[2] - values[3] - values[4] - values[5]
-    + Number.EPSILON
-  ) * 100) / 100;
-}
-
 export function ownerDefinedMargin(actualProfit, sales) {
   const profit = finiteAmount(actualProfit);
   const revenue = finiteAmount(sales);

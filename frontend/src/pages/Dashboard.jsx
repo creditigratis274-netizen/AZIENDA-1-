@@ -212,9 +212,6 @@ export default function Dashboard() {
   const [loadingError, setLoadingError] = useState("");
   const [reload, setReload] = useState(0);
   const financialRequestId = useRef(0);
-  const [profitFormula, setProfitFormula] = useState("papa");
-  const [profitFormulaDraft, setProfitFormulaDraft] = useState("papa");
-  const [profitFormulaModalOpen, setProfitFormulaModalOpen] = useState(false);
   const [workers, setWorkers] = useState([]);
   const [workerListLoading, setWorkerListLoading] = useState(false);
   const [workerListError, setWorkerListError] = useState("");
@@ -281,7 +278,7 @@ export default function Dashboard() {
     setD(null);
     setLoadingError("");
     const requestId = ++financialRequestId.current;
-    api.getUncached("/dashboard", { period, profit_formula: profitFormula })
+    api.getUncached("/dashboard", { period })
       .then((data) => {
         const validData = validateDashboardResponse(data);
         if (active && requestId === financialRequestId.current) {
@@ -299,7 +296,7 @@ export default function Dashboard() {
       active = false;
       window.removeEventListener("erp:data-changed", refreshOnChange);
     };
-  }, [reload, profitFormula]);
+  }, [reload]);
 
   if (!d && loadingError) return (
     <div className="rounded-xl border border-red-200 bg-red-50 p-5" role="alert">
@@ -317,14 +314,6 @@ export default function Dashboard() {
 
   const periodProfit = d.period_profit || {};
   const previousProfit = d.previous_period_profit || {};
-  const openProfitFormula = () => {
-    setProfitFormulaDraft(profitFormula);
-    setProfitFormulaModalOpen(true);
-  };
-  const applyProfitFormula = () => {
-    setProfitFormula(profitFormulaDraft);
-    setProfitFormulaModalOpen(false);
-  };
   const comparison = (value, previous, status, previousStatus) => compareDashboardAmounts(
     value,
     previous,
@@ -895,34 +884,6 @@ export default function Dashboard() {
           </div>}
       </Modal>}
 
-      <Modal
-        open={profitFormulaModalOpen}
-        onClose={() => setProfitFormulaModalOpen(false)}
-        title="Choose OWNER PROFIT formula"
-      >
-        <div className="space-y-4">
-          <Select
-            label="Formula"
-            aria-label="OWNER PROFIT formula"
-            data-testid="dashboard-profit-formula"
-            value={profitFormulaDraft}
-            onChange={(event) => setProfitFormulaDraft(event.target.value)}
-          >
-            <option value="papa">Formula Papa — includes Stock Value</option>
-            <option value="zuny">Formula Zuny — without Stock Value</option>
-          </Select>
-          <p className="text-sm text-slate-600">
-            {profitFormulaDraft === "zuny"
-              ? "Outstanding Balances + Payments Received − Sales − Expenses − GRV − Salaries"
-              : "Outstanding Balances + Payments Received + Stock Value − Sales − Expenses − GRV − Salaries"}
-          </p>
-          <div className="flex justify-end gap-2">
-            <Btn type="button" variant="outline" onClick={() => setProfitFormulaModalOpen(false)}>Cancel</Btn>
-            <Btn type="button" onClick={applyProfitFormula} data-testid="dashboard-apply-profit-formula">Apply formula</Btn>
-          </div>
-        </div>
-      </Modal>
-
       <section data-testid="dashboard-monthly-summary">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -936,7 +897,7 @@ export default function Dashboard() {
           <KPI title="GRV Purchases" value={formatDashboardAmount(periodProfit.grv_expenses, periodProfit.grv_status)} comparison={comparison(periodProfit.grv_expenses, previousProfit.grv_expenses, periodProfit.grv_status, previousProfit.grv_status)} icon={Boxes} tint="bg-indigo-50 text-indigo-600" onClick={() => nav("/grv")} sparkline="zigzag" />
           <KPI title="Calculated Salaries" value={formatDashboardAmount(periodProfit.salaries, periodProfit.salaries_status)} comparison={comparison(periodProfit.salaries, previousProfit.salaries, periodProfit.salaries_status, previousProfit.salaries_status)} icon={Banknote} tint="bg-amber-50 text-amber-600" onClick={() => nav("/attendance")} sparkline="down" />
           <KPI title="Expenses" value={formatDashboardAmount(periodProfit.expenses, periodProfit.expenses_status)} comparison={comparison(periodProfit.expenses, previousProfit.expenses, periodProfit.expenses_status, previousProfit.expenses_status)} icon={Banknote} tint="bg-orange-50 text-orange-600" onClick={() => nav("/expenses")} sparkline="down" />
-          <KPI title="OWNER PROFIT" value={formatDashboardAmount(periodProfit.profit, periodProfit.profit_status)} comparison={comparison(periodProfit.profit, previousProfit.profit, periodProfit.profit_status, previousProfit.profit_status)} icon={Wallet} tint={periodProfit.profit < 0 ? "bg-red-50 text-red-600" : "bg-emerald-50 text-emerald-700"} onClick={openProfitFormula} sparkline="up" />
+          <KPI title="OWNER PROFIT" value={formatDashboardAmount(periodProfit.profit, periodProfit.profit_status)} comparison={comparison(periodProfit.profit, previousProfit.profit, periodProfit.profit_status, previousProfit.profit_status)} icon={Wallet} tint={periodProfit.profit < 0 ? "bg-red-50 text-red-600" : "bg-emerald-50 text-emerald-700"} onClick={() => nav("/expenses")} sparkline="up" />
         </div>
         {!!periodProfit.grv_manual_review_count && <p className="mt-2 text-xs text-amber-800" role="status">
           {periodProfit.grv_manual_review_count} confirmed GRV(s) without a valid Total Including VAT are excluded from financial totals and need manual review.
@@ -960,7 +921,7 @@ export default function Dashboard() {
         {periodProfit.profit_status === "partial" && !!periodProfit.profit_excluded_reasons?.length && <p className="mt-2 text-xs text-amber-800" role="status">
           OWNER PROFIT is calculated from available values; {periodProfit.profit_excluded_reasons.join("; ")}. Missing amounts were not estimated.
         </p>}
-        <p className="mt-2 text-xs text-slate-400">{periodProfit.profit_formula_label || "Formula Papa"}: OWNER PROFIT = Outstanding Balances + Payments Received{periodProfit.profit_formula_key === "zuny" ? "" : " + Stock Value"} − Sales − Expenses − GRV − Salaries.</p>
+        <p className="mt-2 text-xs text-slate-400">OWNER PROFIT = Outstanding Balances + Payments Received + Stock Value − Sales − Expenses − GRV − Salaries.</p>
       </section>
 
       <section data-testid="dashboard-business-balances">

@@ -4,27 +4,9 @@ import {
   buildCustomerBalanceRows,
   calculateInvoicePaymentBreakdownCents,
   calculateCustomerCombinedBalanceCents,
-  filterSuperIQFoamBalanceCustomers,
   getPayableCustomerInvoices,
   validateCustomerInvoiceAllocations,
 } from "./customerBalanceSummary.mjs";
-
-test("SuperIQFoam balance filter excludes only the four named intercompany customers", () => {
-  const customers = [
-    { id: "manufacture", name: "IQ FOAM MANUFACTURE" },
-    { id: "plastics", name: "IQ PLASTICS" },
-    { id: "manufacturing", name: " iqfoam manufacturing " },
-    { id: "wholesalers", name: "IQFOAM WHOLESALERS" },
-    { id: "other", name: "IQ FOAM MANUFACTURE SHOP" },
-    { id: "regular", name: "Regular customer" },
-  ];
-
-  assert.deepEqual(
-    filterSuperIQFoamBalanceCustomers(customers, true).map(({ id }) => id),
-    ["other", "regular"],
-  );
-  assert.equal(filterSuperIQFoamBalanceCustomers(customers, false), customers);
-});
 
 test("invoice payment breakdown caps invoice allocation and exposes overpayment", () => {
   assert.deepEqual(calculateInvoicePaymentBreakdownCents(1000, 855), {

@@ -51,6 +51,33 @@ def test_company_inventory_total_uses_latest_daily_quantity():
     assert server.company_inventory_total(item) == 14
 
 
+def test_company_inventory_replacement_quantity_is_authoritative():
+    item = {
+        "packages": 3,
+        "units_per_package": 10,
+        "loose_units": 2,
+        "daily_remaining_quantity": 14,
+        "available_qty": 7,
+    }
+
+    assert server.company_inventory_total(item) == 7
+
+
+def test_company_inventory_defaults_lock_aliases_and_reference_cost_keys():
+    pink = {
+        "name": "Pink",
+        "category": "Fabric Roll",
+        "aliases": ["Fabric Pink"],
+        "is_default": True,
+        "is_locked_name": True,
+    }
+
+    assert server._company_inventory_default_key(pink) == "fabric_pink"
+    assert server.company_inventory_unit_cost(
+        pink, server.REFERENCE_UNIT_COSTS[0],
+    ) == 2000
+
+
 def test_company_inventory_daily_update_saves_quantity_and_daily_history(monkeypatch):
     item = {
         "id": "inventory-1",
@@ -105,3 +132,93 @@ def test_company_inventory_daily_update_saves_quantity_and_daily_history(monkeyp
     }
     assert daily_updates[0][1]["$set"]["quantity"] == 42
     assert daily_updates[0][2] is True
+
+
+def test_company_inventory_update_replaces_quantity_and_audits_it_atomically(monkeypatch):
+    item = {
+        "id": "inventory-pink",
+        "name": "Pink",
+        "category": "Fabric Roll",
+        "unit": "Roll",
+        "system_default_key": "fabric_pink",
+        "is_default": True,
+        "available_qty": 10,
+        "stock_reference_quantity": 10,
+    }
+    audit_rows = []
+    generic_audit = []
+
+    class Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        def start_transaction(self):
+            return self
+
+    class Client:
+        async def start_session(self):
+            return Session()
+
+    class Inventory:
+        async def find_one(self, query, projection=None):
+            return dict(item) if query.get("id") == item["id"] else None
+
+        async def update_one(self, query, update):
+            item.update(update["$set"])
+            return SimpleNamespace(matched_count=1)
+
+    class QuantityAudit:
+        async def insert_one(self, document):
+            audit_rows.append(dict(document))
+
+    class DB:
+        company_inventory = Inventory()
+        company_inventory_quantity_audit = QuantityAudit()
+
+    async def record_generic_audit(*args, **kwargs):
+        generic_audit.append((args, kwargs))
+
+    async def noop(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(server, "client", Client())
+    monkeypatch.setattr(server, "db", DB())
+    monkeypatch.setattr(server, "log_audit", record_generic_audit)
+    monkeypatch.setattr(server, "update_low_stock_notification", noop)
+    monkeypatch.setattr(server, "list_reference_unit_cost_versions", lambda: asyncio.sleep(0, result=[
+        {
+            "version": "reference-2026-12-30-v1",
+            "valid_from": "2026-01-01",
+            "fabric_per_roll": {"Pink": 2000},
+            "chemicals_per_kg": {},
+        },
+    ]))
+    monkeypatch.setattr(server, "now_iso", lambda: "2026-12-30T07:30:00+00:00")
+    monkeypatch.setattr(server, "new_id", lambda: "quantity-audit-1")
+
+    result = asyncio.run(server.replace_company_inventory_quantity(
+        "inventory-pink",
+        server.CompanyInventoryQuantityUpdateIn(
+            new_quantity=3,
+            reason="Physical stock count",
+        ),
+        user={"id": "admin-1", "name": "Admin", "_active_company_id": "superiqfoam"},
+    ))
+
+    assert result["total"] == 3
+    assert result["line_value"] == 6000
+    assert item["available_qty"] == 3
+    assert audit_rows[0] == {
+        "id": "quantity-audit-1",
+        "company_inventory_id": "inventory-pink",
+        "previous_qty": 10,
+        "new_qty": 3,
+        "updated_by": "admin-1",
+        "updated_by_name": "Admin",
+        "timestamp": "2026-12-30T07:30:00+00:00",
+        "reason": "Physical stock count",
+    }
+    assert generic_audit[0][1]["reason"] == "Physical stock count"

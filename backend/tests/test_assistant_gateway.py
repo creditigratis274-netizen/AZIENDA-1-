@@ -218,78 +218,7 @@ def test_chat_saves_responses_and_sends_only_conversation_history(monkeypatch):
         {"role": "user", "content": "Aiutami"},
     ]
     assert all("tools" not in str(request_messages) for request_messages in captured)
-    assert "verified, read-only OWNER PROFIT" in captured[0][0]["content"]
-    assert "Verified OWNER PROFIT report data" not in captured[0][0]["content"]
-
-
-def test_profit_chat_includes_verified_current_month_values(monkeypatch):
-    configure_gateway(monkeypatch)
-    monkeypatch.setattr(server, "require_assistant_access", lambda _user: None)
-    monkeypatch.setattr(server, "today_str", lambda: "2026-12-29")
-    sessions = Collection()
-    messages = Collection()
-    monkeypatch.setattr(server, "db", SimpleNamespace(
-        assistant_sessions=sessions,
-        assistant_messages=messages,
-    ))
-    report_request = {}
-
-    async def financial_report(**kwargs):
-        report_request.update(kwargs)
-        return {
-            "start": "2026-12-01",
-            "end": "2026-12-29",
-            "summary": {
-                "profit_formula": "OWNER PROFIT = OUTSTANDING + PAYMENTS + STOCK - SALES - EXPENSES - GRV - SALARIES",
-                "pending_payments": 1200,
-                "payments_received": 800,
-                "stock_value_zone2": 5000,
-                "total_invoices": 2000,
-                "expenses": 300,
-                "grv": 400,
-                "salaries": 250,
-                "owner_profit": 4050,
-                "owner_profit_margin": 202.5,
-                "profit_status": "available",
-                "sales_status": "available",
-                "payments_received_status": "available",
-                "historical_outstanding_status": "available",
-                "stock_value_zone2_status": "available",
-                "stock_value_zone2_unpriced_count": 0,
-                "grv_manual_review_count": 0,
-            },
-        }
-
-    monkeypatch.setattr(server, "get_financial_report", financial_report)
-    captured = []
-
-    async def stream(request_messages):
-        captured.append(request_messages)
-        yield {"type": "delta", "content": "OWNER PROFIT is R 4,050.00."}
-
-    monkeypatch.setattr(server, "_assistant_gateway_chat_stream", stream)
-
-    result = asyncio.run(server.assistant_chat(
-        server.AssistantIn(message="Spiegami l'OWNER PROFIT e i valori usati"),
-        {"id": "owner-1"},
-    ))
-
-    assert result["answer"] == "OWNER PROFIT is R 4,050.00."
-    assert report_request == {
-        "period": "custom",
-        "start_date": "2026-12-01",
-        "end_date": "2026-12-29",
-        "mode": "expenses_only",
-        "user": {"id": "owner-1"},
-    }
-    system_context = captured[0][0]["content"]
-    assert "current month-to-date" in system_context
-    assert '"outstanding_balances": 1200' in system_context
-    assert '"payments_received": 800' in system_context
-    assert '"zone_2_stock_value_at_current_selling_prices": 5000' in system_context
-    assert '"sales": 2000' in system_context
-    assert '"owner_profit": 4050' in system_context
-    assert "show the formula and result" in system_context
+    assert "cannot look up live business data" in captured[0][0]["content"]
 
 
 def test_chat_streams_deltas_and_persists_the_completed_turn(monkeypatch):

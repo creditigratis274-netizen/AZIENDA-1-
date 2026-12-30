@@ -2,7 +2,7 @@ import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { toast } from "sonner";
 import { api, apiError } from "@/lib/api";
-import { fmtDateTime, fmtMoney, newKey, today } from "@/lib/format";
+import { fmtDateTime, fmtMoney, today } from "@/lib/format";
 import { companyProfileName, usesPriceZones, usesUnifiedPriceList } from "@/lib/company";
 import { useAuth } from "@/context/AuthContext";
 import { Card, Btn, Input, Select, Badge, Modal, Empty } from "@/components/common";
@@ -11,8 +11,6 @@ import { listViewState, loadListRequest } from "@/lib/listRequest.mjs";
 import { PRODUCT_RANGE_SECTIONS, REPORT_PRODUCT_NAMES, normalizeReportValue } from "@/lib/stockRangeReport.mjs";
 import { drawStockRangeReportPdf } from "@/lib/stockRangeReportPdf.mjs";
 import { canonicalStockProduct, deduplicateStockRows, normalizeStockLabel, uniqueStockCategories } from "@/lib/stockCatalog.mjs";
-import { DAILY_STOCK_ENTRY_LEFT_ROWS, DAILY_STOCK_ENTRY_RIGHT_ROWS } from "@/lib/dailyStockEntry.mjs";
-import { drawStockCardPdf } from "@/lib/stockCardPdf.mjs";
 
 const ProductIdentificationManager = lazy(() => import("@/components/ProductIdentificationManager"));
 
@@ -29,110 +27,6 @@ const STOCK_CATEGORY = {
   "Ribbon Balck": ["Ribbon Black", "Black"],
   "Ribbon Pink": ["Ribbon Pink", "Ribbon"],
 };
-
-const DAILY_STOCK_CARD_TABLES = [
-  { rows: DAILY_STOCK_ENTRY_LEFT_ROWS, x: 29, columns: [0, 38, 146, 250, 347] },
-  { rows: DAILY_STOCK_ENTRY_RIGHT_ROWS, x: 384, columns: [0, 37, 145, 249, 347] },
-];
-const CHECKED_STOCK_CARD_PRODUCTS = {
-  SIMPLE: "Simple",
-  RIBBON: "Ribbon Pink",
-  "STRONG BOY": "Strong Boy",
-  UNCOVERED: "Uncovered",
-  CANDY: "Candy",
-  BLACK: "Ribbon Black",
-};
-const normalizeCardSize = (value) => String(value || "").replace(/[^0-9x]/gi, "").toLowerCase();
-
-function DailyStockJobOrderArtwork() {
-  return (
-    <svg
-      viewBox="0 0 768 823"
-      role="img"
-      aria-label="SUPER IQ FOAM - JOB ORDER CARD / DAILY REPORT"
-      className="block h-auto w-full select-none"
-      xmlns="http://www.w3.org/2000/svg"
-    >
-      <rect width="768" height="823" fill="#fff" />
-      <g fontFamily="Arial, Helvetica, sans-serif" fill="#263d66">
-        <text x="27" y="31" fontSize="23" fontWeight="700">SUPER IQ FOAM</text>
-        <text x="27" y="51" fontSize="16" fontWeight="700" fill="#505b6c">JOB ORDER CARD / DAILY REPORT</text>
-        <rect x="528" y="23" width="212" height="22" fill="#fff" stroke="#cbd3df" />
-        <rect x="528" y="23" width="58" height="22" fill="#eef2f6" stroke="#cbd3df" />
-        <text x="538" y="38" fontSize="12" fontWeight="700">DATE:</text>
-      </g>
-      <line x1="27" y1="58" x2="741" y2="58" stroke="#263d66" strokeWidth="2" />
-      {DAILY_STOCK_CARD_TABLES.map(({ rows, x, columns }, tableIndex) => {
-        const rowPitch = 668 / rows.length;
-        const tableWidth = columns[columns.length - 1];
-        return (
-          <g key={tableIndex} fontFamily="Arial, Helvetica, sans-serif">
-            <rect x={x} y="64" width={tableWidth} height="21" fill="#263d66" />
-            {["S.NO", "SIZES", "DESCRIPTION", "QTY"].map((heading, index) => (
-              <text
-                key={heading}
-                x={x + (columns[index] + columns[index + 1]) / 2}
-                y="79"
-                fill="#fff"
-                fontSize="12"
-                fontWeight="700"
-                textAnchor="middle"
-              >
-                {heading}
-              </text>
-            ))}
-            {rows.map(([number, size, description], rowIndex) => {
-              const rowTop = 85 + rowIndex * rowPitch;
-              const textY = rowTop + rowPitch * 0.68;
-              return (
-                <g key={`${tableIndex}-${number ?? `blank-${rowIndex}`}`}>
-                  <rect
-                    x={x}
-                    y={rowTop}
-                    width={tableWidth}
-                    height={rowPitch}
-                    fill={rowIndex % 2 === 0 ? "#fff" : "#f7f8fa"}
-                  />
-                  <line x1={x} y1={rowTop} x2={x + tableWidth} y2={rowTop} stroke="#cbd3df" />
-                  {number && (
-                    <>
-                      <text x={x + 19} y={textY} fill="#344054" fontSize="12" fontWeight="700" textAnchor="middle">{number}</text>
-                      <text x={x + 42} y={textY} fill="#344054" fontSize="12" fontWeight="700">{size}</text>
-                      <text x={x + 150} y={textY} fill="#263d66" fontSize="12" fontWeight="700">{description}</text>
-                    </>
-                  )}
-                </g>
-              );
-            })}
-            <line x1={x} y1="753" x2={x + tableWidth} y2="753" stroke="#cbd3df" />
-            {columns.map((column) => (
-              <line
-                key={column}
-                x1={x + column}
-                y1="64"
-                x2={x + column}
-                y2="753"
-                stroke="#cbd3df"
-              />
-            ))}
-          </g>
-        );
-      })}
-      <rect x="27" y="758" width="714" height="42" rx="4" fill="#fafbfc" stroke="#cbd3df" />
-      <g fontFamily="Arial, Helvetica, sans-serif" fill="#374151" fontSize="12" fontWeight="700">
-        <text x="38" y="776">PREPARED BY:</text>
-        <text x="269" y="776">CHECKED BY:</text>
-        <text x="500" y="776">APPROVED BY:</text>
-      </g>
-      <g stroke="#9ba6b5">
-        <line x1="38" y1="793" x2="232" y2="793" />
-        <line x1="269" y1="793" x2="464" y2="793" />
-        <line x1="500" y1="793" x2="695" y2="793" />
-      </g>
-    </svg>
-  );
-}
-
 export default function Stock() {
   const { user } = useAuth();
   const selectedCompanyId = user?._active_company_id || user?.company_id;
@@ -160,27 +54,18 @@ export default function Stock() {
   const [dailyCountCategory, setDailyCountCategory] = useState("");
   const [loadingDailyCount, setLoadingDailyCount] = useState(false);
   const [pcsOutDraft, setPcsOutDraft] = useState({ production_date: today(), quantity: "" });
+  const [pcsOutRecords, setPcsOutRecords] = useState([]);
   const [pcsOutModalOpen, setPcsOutModalOpen] = useState(false);
   const [savingPcsOut, setSavingPcsOut] = useState(false);
   const [loadingPcsOut, setLoadingPcsOut] = useState(false);
   const [pcsOutLoadError, setPcsOutLoadError] = useState("");
   const [downloadingRangeReport, setDownloadingRangeReport] = useState(false);
-  const [stockValueZone, setStockValueZone] = useState(2);
+  const [stockUpdatesMenu, setStockUpdatesMenu] = useState(null);
   const [reportsMenu, setReportsMenu] = useState(null);
+  const stockUpdatesTriggerRef = useRef(null);
   const reportsTriggerRef = useRef(null);
+  const stockUpdatesMenuRef = useRef(null);
   const reportsMenuRef = useRef(null);
-  const [checkedStockModalOpen, setCheckedStockModalOpen] = useState(false);
-  const [checkedStockTab, setCheckedStockTab] = useState("update");
-  const [checkedStockLines, setCheckedStockLines] = useState([]);
-  const [checkedStockReview, setCheckedStockReview] = useState(false);
-  const [checkedStockSaving, setCheckedStockSaving] = useState(false);
-  const [checkedStockHistory, setCheckedStockHistory] = useState([]);
-  const [checkedStockHistoryLoading, setCheckedStockHistoryLoading] = useState(false);
-  const [checkedStockHistoryDate, setCheckedStockHistoryDate] = useState("");
-  const [checkedStockSelectedReport, setCheckedStockSelectedReport] = useState(null);
-  const [checkedStockDeleting, setCheckedStockDeleting] = useState(false);
-  const [checkedStockAdmins, setCheckedStockAdmins] = useState([]);
-  const [checkedStockAccessLoading, setCheckedStockAccessLoading] = useState(false);
   const canManagePcsOut = user?.is_primary_owner && user?.is_owner;
 
   const loadMovements = () => loadListRequest({
@@ -196,12 +81,14 @@ export default function Stock() {
   };
   useEffect(() => { load(); }, []);
   useEffect(() => {
-    if (!reportsMenu) return undefined;
+    if (!stockUpdatesMenu && !reportsMenu) return undefined;
     const closeMenus = (event) => {
+      if (stockUpdatesTriggerRef.current && !stockUpdatesTriggerRef.current.contains(event.target)
+        && stockUpdatesMenuRef.current && !stockUpdatesMenuRef.current.contains(event.target)) setStockUpdatesMenu(null);
       if (reportsTriggerRef.current && !reportsTriggerRef.current.contains(event.target)
         && reportsMenuRef.current && !reportsMenuRef.current.contains(event.target)) setReportsMenu(null);
     };
-    const closeMenusForViewportChange = () => setReportsMenu(null);
+    const closeMenusForViewportChange = () => { setStockUpdatesMenu(null); setReportsMenu(null); };
     document.addEventListener("pointerdown", closeMenus);
     window.addEventListener("resize", closeMenusForViewportChange);
     window.addEventListener("scroll", closeMenusForViewportChange, true);
@@ -210,7 +97,7 @@ export default function Stock() {
       window.removeEventListener("resize", closeMenusForViewportChange);
       window.removeEventListener("scroll", closeMenusForViewportChange, true);
     };
-  }, [reportsMenu]);
+  }, [stockUpdatesMenu, reportsMenu]);
 
   const openFixedMenu = (event, setMenu) => {
     event.stopPropagation();
@@ -228,6 +115,7 @@ export default function Stock() {
     api.getUncached("/stock/pcs-out", { production_date: pcsOutDraft.production_date })
       .then((record) => {
         if (active) {
+          setPcsOutRecords(Array.isArray(record.records) ? record.records.filter((item) => item.record_type !== "daily_aggregate") : []);
           setPcsOutDraft((current) => current.production_date === record.production_date
             ? { ...current, quantity: record.quantity ? String(record.quantity) : "" }
             : current);
@@ -260,179 +148,8 @@ export default function Stock() {
       : normalizeStockLabel(canonicalStockProduct(item.product)) === normalizeStockLabel(canonicalStockProduct(category))))
     && (!stockSearch.trim() || `${item.product} ${item.size}`.toLowerCase().includes(stockSearch.trim().toLowerCase()))
   );
-  const openCheckedStock = () => {
-    setCheckedStockTab("update");
-    setCheckedStockReview(false);
-    setCheckedStockLines(DAILY_STOCK_CARD_TABLES.flatMap(({ rows }) => rows)
-      .filter(([number]) => number)
-      .map(([, size, description]) => {
-        const product = CHECKED_STOCK_CARD_PRODUCTS[description];
-        const stock = canonicalStock.find((item) =>
-          normalizeStockLabel(canonicalStockProduct(item.product)) === normalizeStockLabel(product)
-          && normalizeCardSize(item.size) === normalizeCardSize(size)
-        );
-        return {
-          id: newKey(),
-          product: stock?.product || product,
-          size: stock?.size || size,
-          verified_quantity: "",
-        };
-      })
-    );
-    setCheckedStockSelectedReport(null);
-    setCheckedStockModalOpen(true);
-  };
-  const loadCheckedStockHistory = async (checkedDate = checkedStockHistoryDate) => {
-    setCheckedStockHistoryLoading(true);
-    try {
-      const params = checkedDate ? { checked_date: checkedDate } : undefined;
-      const result = await api.getUncached("/stock/yassine-uncle/history", params);
-      setCheckedStockHistory(result.reports || []);
-    } catch (error) {
-      toast.error(`Could not load checked stock history: ${apiError(error)}`);
-    } finally {
-      setCheckedStockHistoryLoading(false);
-    }
-  };
-  const deleteCheckedStockReport = async () => {
-    if (!checkedStockSelectedReport || checkedStockDeleting) return;
-    if (!window.confirm(
-      "Delete this checked stock report and remove the stock movements created by it? This cannot be undone.",
-    )) return;
-    setCheckedStockDeleting(true);
-    try {
-      await api.del(`/stock/yassine-uncle/history/${checkedStockSelectedReport.id}`);
-      toast.success("Stock update report deleted");
-      setCheckedStockSelectedReport(null);
-      await loadCheckedStockHistory();
-    } catch (error) {
-      toast.error(`Could not delete stock update report: ${apiError(error)}`);
-    } finally {
-      setCheckedStockDeleting(false);
-    }
-  };
-  const loadCheckedStockAccess = async () => {
-    setCheckedStockAccessLoading(true);
-    try {
-      const result = await api.get("/stock/yassine-uncle/access");
-      setCheckedStockAdmins(result.admins || []);
-    } catch (error) {
-      toast.error(`Could not load Yassine Uncle access: ${apiError(error)}`);
-    } finally {
-      setCheckedStockAccessLoading(false);
-    }
-  };
-  const setCheckedStockTabAndLoad = (tab) => {
-    setCheckedStockTab(tab);
-    if (tab === "history") void loadCheckedStockHistory();
-    if (tab === "access") void loadCheckedStockAccess();
-  };
-  const updateCheckedStockLine = (id, field, value) => {
-    setCheckedStockLines((current) => current.map((line) => {
-      if (line.id !== id) return line;
-      if (field === "product") return { ...line, product: value, size: "" };
-      if (field === "verified_quantity") return { ...line, verified_quantity: value };
-      return { ...line, [field]: value };
-    }));
-  };
-  const checkedStockLinePreview = (line) => canonicalStock.find((item) =>
-    normalizeStockLabel(canonicalStockProduct(item.product)) === normalizeStockLabel(canonicalStockProduct(line.product))
-    && normalizeStockLabel(item.size) === normalizeStockLabel(line.size)
-  );
-  const checkedStockCardLine = (description, size) => {
-    const product = CHECKED_STOCK_CARD_PRODUCTS[description];
-    return checkedStockLines.find((line) =>
-      normalizeStockLabel(canonicalStockProduct(line.product)) === normalizeStockLabel(product)
-      && normalizeCardSize(line.size) === normalizeCardSize(size)
-    );
-  };
-  const downloadCheckedStockReportPdf = async (report) => {
-    if (!report) return;
-    try {
-      const { jsPDF } = await import("jspdf");
-      const pdf = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
-      const reportItems = report.items || [];
-      drawStockCardPdf(pdf, {
-        date: String(report.checked_at || "").slice(0, 10),
-        preparedBy: report.submitted_by_name || "",
-        checkedBy: report.verifier_name || "Yassine Uncle",
-        approvedBy: "",
-        getQuantity: (description, size) => {
-          const product = CHECKED_STOCK_CARD_PRODUCTS[description];
-          const item = reportItems.find((row) =>
-            normalizeStockLabel(canonicalStockProduct(row.product)) === normalizeStockLabel(product)
-            && normalizeCardSize(row.size) === normalizeCardSize(size)
-          );
-          return item ? item.verified_quantity : "";
-        },
-      });
-      pdf.save(`yassine-uncle-stock-update-${String(report.checked_at || today()).slice(0, 10)}-${report.id}.pdf`);
-      toast.success("Checked stock update PDF downloaded");
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Could not download the checked stock PDF");
-    }
-  };
-  const submitCheckedStockUpdate = async () => {
-    if (checkedStockSaving) return;
-    const linesToUpdate = checkedStockLines.filter((line) => line.verified_quantity !== "");
-    if (linesToUpdate.length === 0) {
-      toast.error("Enter at least one verified quantity before reviewing the update.");
-      return;
-    }
-    const invalid = linesToUpdate.some((line) =>
-      !line.product
-      || !line.size
-      || !Number.isFinite(Number(line.verified_quantity))
-      || Number(line.verified_quantity) < 0
-      || !Number.isInteger(Number(line.verified_quantity))
-    );
-    if (invalid) {
-      toast.error("Enter a product, size and whole non-negative verified quantity for every row.");
-      return;
-    }
-    const identities = linesToUpdate.map((line) =>
-      `${normalizeStockLabel(canonicalStockProduct(line.product))}|${normalizeStockLabel(line.size)}`
-    );
-    if (new Set(identities).size !== identities.length) {
-      toast.error("A product and size can only appear once in this update.");
-      return;
-    }
-    if (!window.confirm("CONFIRM STOCK UPDATE? This will replace only the entered product and size quantities.")) return;
-    setCheckedStockSaving(true);
-    try {
-      const result = await api.post("/stock/yassine-uncle/update", {
-        idempotency_key: newKey(),
-        items: linesToUpdate.map((line) => ({
-          product: line.product,
-          size: line.size,
-          verified_quantity: Number(line.verified_quantity),
-        })),
-      });
-      toast.success("Checked stock update confirmed successfully");
-      setCheckedStockReview(false);
-      setCheckedStockLines([]);
-      setCheckedStockSelectedReport(result);
-      setCheckedStockTab("history");
-      await loadCheckedStockHistory();
-      load();
-    } catch (error) {
-      toast.error(`Could not update checked stock: ${apiError(error)}`);
-    } finally {
-      setCheckedStockSaving(false);
-    }
-  };
-  const getRangeReportQuantity = (description, size) => {
-    const descriptionKey = normalizeReportValue(description);
-    const nameAliases = {
-      simple: ["simple", "standard", "simplemixcolor", "mixcolor"],
-      ribbon: ["ribbonblack", "ribbonbalck", "black", "ribbonpink", "ribbon"],
-      strongboy: ["strongboy"],
-      uncovered: ["uncovered", "uncoveredblue", "uncoveredblue16density"],
-      candy: ["candy"],
-      black: ["ribbonblack", "ribbonbalck", "black"],
-    }[descriptionKey];
-    if (!nameAliases) return "";
-    const names = new Set(nameAliases);
+  const getRangeReportQuantity = (group, size) => {
+    const names = REPORT_PRODUCT_NAMES[group];
     const matches = canonicalStock.filter((item) =>
       names.has(normalizeReportValue(item.product))
       && normalizeReportValue(item.size) === normalizeReportValue(size)
@@ -460,24 +177,23 @@ export default function Stock() {
     }
   };
 
-  const openDailyCountSheet = async (reportDate = today()) => {
+  const openDailyCountSheet = async () => {
     if (busy || updatingRightStock) return;
     setUpdatingRightStock(true);
     setLoadingDailyCount(true);
     try {
-      const report = await api.getUncached("/stock/daily-reconciliation", { report_date: reportDate });
+      const report = await api.get("/stock/daily-reconciliation");
       setDailyCountCategory("");
       setDailyCountSheet({
         ...report,
         rows: report.rows.map((row) => ({
           ...row,
-          made_today_input: row.daily_entry_quantity == null
-            ? ""
-            : String(row.daily_entry_quantity),
+          made_today_input: row.compile_made_today == null ? "" : String(row.compile_made_today),
+          physical_count: row.quantity == null ? "" : String(row.quantity),
         })),
       });
     } catch (error) {
-      toast.error(`Could not load daily stock entry: ${apiError(error)}`);
+      toast.error(`Could not load today's stock count: ${apiError(error)}`);
     } finally {
       setUpdatingRightStock(false);
       setLoadingDailyCount(false);
@@ -487,6 +203,7 @@ export default function Stock() {
   const downloadDailyStockReport = async () => {
     if (downloadingRangeReport || updatingRightStock) return;
     setDownloadingRangeReport(true);
+    setStockUpdatesMenu(null);
     setReportsMenu(null);
     try {
       const report = await api.get("/stock/daily-reconciliation");
@@ -624,7 +341,7 @@ export default function Stock() {
       pdf.setTextColor(...red);
       pdf.setFont("helvetica", "bold");
       pdf.setFontSize(13);
-      pdf.text("TOTAL PRODUCTION - STOCK RECEIVED + PCS OUT", margin + 5, y + 9);
+      pdf.text("GRAND TOTAL - STOCK + PCS OUT", margin + 5, y + 9);
       pdf.text(String(madeTotal + pcsOutTotal), pageWidth - margin - 5, y + 9, { align: "right" });
 
       pdf.save(`daily-stock-report-${report.report_date}.pdf`);
@@ -641,22 +358,18 @@ export default function Stock() {
     const counts = dailyCountSheet.rows.map((row) => ({
       product: row.product,
       size: row.size,
-      made_today: row.made_today_input === "" ? null : Number(row.made_today_input),
-      quantity: null,
+      made_today: row.made_today_input === "" ? 0 : Number(row.made_today_input),
+      quantity: row.physical_count === "" ? null : Number(row.physical_count),
     }));
     if (counts.some((line) =>
-      (line.made_today !== null && (!Number.isInteger(line.made_today) || line.made_today < 0))
+      !Number.isFinite(line.made_today) || line.made_today < 0
       || (line.quantity !== null && (!Number.isFinite(line.quantity) || line.quantity < 0))
     )) {
-      toast.error("Enter valid whole, non-negative quantities. Empty fields are ignored.");
-      return;
-    }
-    if (dailyCountSheet.already_submitted
-      && !window.confirm("This production date is already submitted. Apply only the quantity differences?")) {
+      toast.error("Enter valid non-negative quantities for today's production and any physical counts");
       return;
     }
     const confirmed = window.confirm(
-      "Add the entered finished pieces to physical stock for the selected production date?",
+      "Compile today's production quantities? Production will be recorded in the stock ledger. Physical counts are optional; if entered, differences will be recorded as audited adjustments.",
     );
     if (!confirmed) return;
     setUpdatingRightStock(true);
@@ -669,15 +382,14 @@ export default function Stock() {
         ...report,
         rows: report.rows.map((row) => ({
           ...row,
-          made_today_input: row.daily_entry_quantity == null
-            ? ""
-            : String(row.daily_entry_quantity),
+          made_today_input: row.compile_made_today == null ? "" : String(row.compile_made_today),
+          physical_count: row.quantity == null ? "" : String(row.quantity),
         })),
       });
-      toast.success(`Stock Received saved for ${dailyCountSheet.report_date}`);
+      toast.success("Today's production and stock update were compiled");
       load();
     } catch (error) {
-      toast.error(`Could not save daily stock entry: ${apiError(error)}`);
+      toast.error(`Could not reconcile today's stock: ${apiError(error)}`);
     }
     finally { setUpdatingRightStock(false); }
   };
@@ -702,17 +414,6 @@ export default function Stock() {
       const productDifference = String(first.product).localeCompare(String(second.product));
       return productDifference || compareStockSize(first.size, second.size);
     });
-  const cardProductName = (description) => ({
-    SIMPLE: "Simple",
-    RIBBON: "Ribbon Pink",
-    "STRONG BOY": "Strong Boy",
-    UNCOVERED: "Uncovered",
-    CANDY: "Candy",
-    BLACK: "Ribbon Black",
-  })[description];
-  const findCardRow = (description, size) => (dailyCountSheet?.rows || []).find((row) =>
-    row.product === cardProductName(description)
-    && normalizeCardSize(row.size) === normalizeCardSize(size));
 
   const saveStock = async () => {
     if (!addModal.product.trim() || !addModal.size.trim()) return toast.error("Product and size are required");
@@ -801,11 +502,6 @@ export default function Stock() {
       ? fmtMoney(Number(stock.current || 0) * Number(price.price))
       : "Not set";
   };
-  const getTotalStockValue = (zone) => canonicalStock.reduce((total, stock) => {
-    const price = findSellingPrice(stock, zone);
-    if (price?.price == null || !price.confirmed) return total;
-    return total + Number(stock.current || 0) * Number(price.price);
-  }, 0);
 
   const saveCost = async (stock) => {
     const draft = costDrafts[stock.id] ?? (stock.unit_cost ?? "");
@@ -824,6 +520,22 @@ export default function Stock() {
     }
   };
 
+  const saveAutomaticPcsOut = async (record) => {
+    try {
+      await api.put(`/stock/pcs-out/${encodeURIComponent(record.id)}`, {
+        quantity: Number(record.quantity),
+        product: record.product || "",
+        size: record.size || "",
+        category: record.category || "",
+        stock_id: record.stock_id || null,
+      });
+      toast.success("Automatic PCS OUT updated");
+      setPcsOutRecords((current) => current.map((item) => item.id === record.id ? record : item));
+    } catch (error) {
+      toast.error(`Could not update PCS OUT: ${apiError(error)}`);
+    }
+  };
+
   const savePcsOut = async () => {
     if (pcsOutLoadError) return toast.error("Reload PCS OUT for the selected date before saving.");
     const quantity = Number(pcsOutDraft.quantity);
@@ -836,11 +548,14 @@ export default function Stock() {
         production_date: pcsOutDraft.production_date,
         quantity,
       });
-      setPcsOutDraft((current) => ({ ...current, quantity: String(record.quantity) }));
+      setPcsOutDraft((current) => ({
+        ...current,
+        quantity: String(record.quantity),
+      }));
       setPcsOutModalOpen(false);
       toast.success(`PCS OUT saved for ${record.production_date} production`);
     } catch (error) {
-      toast.error(`Could not save PCS OUT: ${apiError(error)}`);
+      toast.error(`Could not save Pcs Out: ${apiError(error)}`);
     } finally {
       setSavingPcsOut(false);
     }
@@ -948,63 +663,60 @@ export default function Stock() {
             </p>
           </div>
           <div className="no-print grid w-full grid-cols-1 gap-2 sm:grid-cols-2 md:w-[360px] md:flex-none" data-testid="stock-update-actions">
-            {addProductAction}
-            {canManagePcsOut && (
-              <button
-                type="button"
-                onClick={() => {
-                  setPcsOutDraft({ production_date: today(), quantity: "" });
-                  setPcsOutModalOpen(true);
-                }}
-                className="inline-flex h-11 w-full items-center justify-start gap-2 rounded-lg border border-emerald-300/30 bg-emerald-400/15 px-3.5 py-2.5 text-left text-sm font-semibold text-emerald-50 transition-colors hover:bg-emerald-400/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-200/60"
-                aria-haspopup="dialog"
-                data-testid="pcs-out-shortcut"
-              >
-                <Boxes size={16} /> PCS OUT
-              </button>
-            )}
-            {isSuperIqFoam && (
-              <button
-                ref={reportsTriggerRef}
-                type="button"
-                onClick={(event) => openFixedMenu(event, setReportsMenu)}
-                className="inline-flex h-11 w-full items-center justify-start gap-2 rounded-lg border border-white/20 bg-white/10 px-3.5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-white/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/50"
-                aria-expanded={!!reportsMenu}
-              >
-                <Download size={16} /> Reports <ChevronDown size={15} />
-              </button>
-            )}
-            {isSuperIqFoam && user?.is_primary_owner && user?.is_owner && (
-              <button
-                type="button"
-                onClick={() => openDailyCountSheet()}
-                disabled={updatingRightStock || busy || list === null}
-                className="inline-flex h-11 w-full items-center justify-start gap-2 rounded-lg border border-white/20 bg-white/10 px-3.5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-white/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/50 disabled:opacity-50"
-                aria-haspopup="dialog"
-                data-testid="daily-entry-pieces-shortcut"
-              >
-                <Download size={16} /> {loadingDailyCount ? "Loading..." : "DAILY STOCK ENTRY"}
-              </button>
-            )}
-            {isSuperIqFoam && (
-              user?.is_primary_owner && user?.is_owner
-              || (
-                user?.is_admin
-                && !user?.is_worker
-                && user?.yassine_uncle_checked_stock_authorized
-              )
-            ) && (
-              <button
-                type="button"
-                onClick={openCheckedStock}
-                disabled={list === null}
-                className="sm:col-span-2 inline-flex h-11 w-full items-center justify-start gap-2 rounded-lg border border-emerald-300/30 bg-emerald-400/15 px-3.5 py-2.5 text-left text-sm font-semibold text-emerald-50 transition-colors hover:bg-emerald-400/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-200/60 disabled:opacity-50"
-                aria-haspopup="dialog"
-                data-testid="yassine-uncle-checked-stock-button"
-              >
-                <Boxes size={16} /> YASSINE UNCLE – CHECKED STOCK UPDATE &amp; HISTORY
-              </button>
-            )}
+            <div className="flex flex-col gap-2">
+              {addProductAction}
+              {isSuperIqFoam && user?.is_primary_owner && user?.is_owner && (
+                <button
+                  ref={stockUpdatesTriggerRef}
+                  type="button"
+                  onClick={(event) => openFixedMenu(event, setStockUpdatesMenu)}
+                  className="inline-flex h-11 w-full items-center justify-start gap-2 rounded-lg border border-white/20 bg-white/10 px-3.5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-white/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/50"
+                  aria-expanded={!!stockUpdatesMenu}
+                >
+                  <ArrowUpDown size={16} /> Stock updates <ChevronDown size={15} />
+                </button>
+              )}
+            </div>
+            <div className="flex flex-col gap-2">
+              {canManagePcsOut && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPcsOutDraft({ production_date: today(), quantity: "" });
+                    setPcsOutModalOpen(true);
+                  }}
+                  className="inline-flex h-11 w-full items-center justify-start gap-2 rounded-lg border border-emerald-300/30 bg-emerald-400/15 px-3.5 py-2.5 text-left text-sm font-semibold text-emerald-50 transition-colors hover:bg-emerald-400/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-200/60"
+                  aria-haspopup="dialog"
+                  data-testid="pcs-out-shortcut"
+                >
+                  <Boxes size={16} /> PCS OUT
+                </button>
+              )}
+              {isSuperIqFoam && (
+                <button
+                  ref={reportsTriggerRef}
+                  type="button"
+                  onClick={(event) => openFixedMenu(event, setReportsMenu)}
+                  className="inline-flex h-11 w-full items-center justify-start gap-2 rounded-lg border border-white/20 bg-white/10 px-3.5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-white/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/50"
+                  aria-expanded={!!reportsMenu}
+                >
+                  <Download size={16} /> Reports <ChevronDown size={15} />
+                </button>
+              )}
+            </div>
+            {isSuperIqFoam && user?.is_primary_owner && user?.is_owner && stockUpdatesMenu && createPortal(
+              <div ref={stockUpdatesMenuRef} style={{ left: stockUpdatesMenu.left, top: stockUpdatesMenu.top, width: 256, zIndex: 1000 }} className="fixed flex flex-col gap-2 rounded-lg border border-border bg-white p-2 text-slate-800 shadow-xl">
+                <Btn
+                  type="button"
+                  variant="outline"
+                  className="w-full justify-start whitespace-normal text-left"
+                  onClick={openDailyCountSheet}
+                  disabled={updatingRightStock || busy || list === null}
+                  data-testid="update-daily-stock"
+                >
+                  {loadingDailyCount ? "Loading..." : "COMPILE STOCK UPDATE"}
+                </Btn>
+              </div>, document.body)}
             {isSuperIqFoam && reportsMenu && createPortal(
               <div ref={reportsMenuRef} style={{ left: reportsMenu.left, top: reportsMenu.top, width: 256, zIndex: 1000 }} className="fixed flex flex-col gap-2 rounded-lg border border-border bg-white p-2 text-slate-800 shadow-xl">
                 <Btn
@@ -1049,37 +761,9 @@ export default function Stock() {
           <p className="mt-1 text-xs text-slate-500">Across all finished products</p>
         </Card>
         <Card className="border-slate-200 p-4">
-          <div className="flex items-start justify-between gap-3">
-            <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Stock value</p>
-            {priceZonesEnabled && (
-              <div className="flex rounded-lg border border-slate-200 bg-slate-50 p-0.5" data-testid="stock-value-zone-toggle">
-                {[1, 2].map((zone) => (
-                  <button
-                    key={zone}
-                    type="button"
-                    onClick={() => setStockValueZone(zone)}
-                    aria-pressed={stockValueZone === zone}
-                    data-testid={`stock-value-zone-${zone}`}
-                    className={`rounded-md px-2 py-1 text-xs font-bold transition-colors ${
-                      stockValueZone === zone
-                        ? "bg-slate-900 text-white"
-                        : "text-slate-500 hover:text-slate-800"
-                    }`}
-                  >
-                    Zone {zone}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-          <p className="mt-2 text-3xl font-bold tracking-tight text-slate-900" data-testid="stock-value-summary">
-            {list === null
-              ? "—"
-              : fmtMoney(getTotalStockValue(priceZonesEnabled ? stockValueZone : 1))}
-          </p>
-          <p className="mt-1 text-xs text-slate-500">
-            {priceZonesEnabled ? `Current zone ${stockValueZone} selling value` : "At current selling prices"}
-          </p>
+          <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Products & sizes</p>
+          <p className="mt-2 text-3xl font-bold tracking-tight text-slate-900">{list === null ? "—" : canonicalStock.length.toLocaleString()}</p>
+          <p className="mt-1 text-xs text-slate-500">Unique stock records</p>
         </Card>
         <Card className="border-slate-200 p-4">
           <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Categories</p>
@@ -1137,68 +821,94 @@ export default function Stock() {
         onClose={() => {
           if (!updatingRightStock) setDailyCountSheet(null);
         }}
-        title="DAILY STOCK ENTRY"
-        wide="xl"
+        title={`Compile Stock Update — ${dailyCountSheet?.report_date || ""}`}
+        wide
       >
         {dailyCountSheet && (
-          <div className="flex min-h-0 flex-col gap-3">
-            <div className="no-print flex flex-wrap items-center justify-between gap-3">
+          <div className="flex min-h-0 flex-col">
+            <div className="shrink-0 space-y-3 border-b border-border/70 px-4 py-4 sm:px-6">
+              <p className="text-sm text-slate-600">
+                Enter Stock Received separately from PCS OUT. PCS OUT is production shipped directly and never changes warehouse stock.
+              </p>
+              <Select
+                label="Product category"
+                value={dailyCountCategory}
+                onChange={(event) => setDailyCountCategory(event.target.value)}
+                data-testid="daily-count-category-filter"
+              >
+                <option value="">All categories</option>
+                {dailyCountCategories.map((item) => <option key={item} value={item}>{item}</option>)}
+              </Select>
               {dailyCountSheet.already_submitted && (
-                <span className="rounded border border-blue-200 bg-blue-50 px-2 py-1 text-xs font-semibold text-blue-800">
-                  Already submitted - edits apply the difference only
-                </span>
+                <p className="rounded-md border border-blue-200 bg-blue-50 px-3 py-2 text-sm text-blue-800">
+                  A production update has already been saved today. Saving again adjusts the production entry to the new total instead of double-counting it.
+                </p>
               )}
-            </div>
-
-            <div className="overflow-x-auto">
-              <div className="daily-job-card relative mx-auto w-full" data-testid="daily-job-order-card">
-                <DailyStockJobOrderArtwork />
-                <input
-                  type="date"
-                  max={today()}
-                  value={dailyCountSheet.report_date}
-                  onChange={(event) => {
-                    if (event.target.value) void openDailyCountSheet(event.target.value);
-                  }}
-                  className="daily-card-date-input"
-                  aria-label="Production date"
-                  data-testid="daily-stock-entry-date"
-                />
-                {[DAILY_STOCK_ENTRY_LEFT_ROWS, DAILY_STOCK_ENTRY_RIGHT_ROWS].map((rows, tableIndex) =>
-                  rows.map(([number, size, description], rowIndex) => {
-                    const cardRow = number ? findCardRow(description, size) : null;
-                    if (!number || !cardRow) return null;
-                    const rowPitch = 668 / rows.length;
-                    return (
-                      <input
-                        key={`${tableIndex}-${number}`}
-                        type="text"
-                        inputMode="numeric"
-                        pattern="[0-9]*"
-                        value={cardRow.made_today_input}
-                        onChange={(event) => setDailyCountSheet((current) => ({
-                          ...current,
-                          rows: current.rows.map((item) => item.key === cardRow.key
-                            ? { ...item, made_today_input: event.target.value.replace(/\D/g, "") }
-                            : item),
-                        }))}
-                        className="daily-card-quantity-input"
-                        style={{
-                          left: `${(tableIndex === 0 ? 327 : 681) / 768 * 100}%`,
-                          top: `${(85 + rowIndex * rowPitch + 1) / 823 * 100}%`,
-                          width: `${48 / 768 * 100}%`,
-                          height: `${(rowPitch - 2) / 823 * 100}%`,
-                        }}
-                        aria-label={`${description} ${size} quantity`}
-                        data-testid={`daily-card-qty-${number}`}
-                      />
-                    );
-                  })
-                )}
+              <div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-4">
+                <div className="rounded-md bg-slate-50 p-2">Invoice out: <strong>{dailyCountSheet.activity.invoice_out}</strong></div>
+                <div className="rounded-md bg-slate-50 p-2">Dispatched: <strong>{dailyCountSheet.activity.dispatch_out}</strong></div>
+                <div className="rounded-md bg-slate-50 p-2">Other out: <strong>{dailyCountSheet.activity.other_out}</strong></div>
+                <div className="rounded-md bg-slate-50 p-2">Received in: <strong>{dailyCountSheet.activity.received_in}</strong></div>
+                <div className="rounded-md bg-slate-50 p-2">Stock Received: <strong>{dailyCountSheet.rows.reduce((sum, row) => sum + Number(row.made_today_input || 0), 0)}</strong></div>
+                <div className="rounded-md bg-slate-50 p-2">PCS OUT: <strong>{dailyCountSheet.activity.pcs_out}</strong></div>
+                <div className="rounded-md bg-slate-50 p-2">Total Production: <strong>{dailyCountSheet.rows.reduce((sum, row) => sum + Number(row.made_today_input || 0), 0) + dailyCountSheet.activity.pcs_out}</strong></div>
               </div>
             </div>
-
-            <div className="no-print flex shrink-0 justify-end gap-2 border-t border-border/70 pt-3">
+            <div className="min-h-0 overflow-auto px-4 py-3 sm:px-6">
+              <table className="w-full min-w-[650px] border-collapse text-left text-xs">
+                <thead className="sticky top-0 z-10 bg-slate-100 text-slate-600">
+                  <tr>
+                    <th className="p-2">Category</th>
+                    <th className="p-2">Size</th>
+                    <th className="p-2">Stock Received today (PCS)</th>
+                    <th className="p-2">Physical count (optional)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {visibleDailyCountRows.map((row) => (
+                    <tr key={row.key} className="border-b border-slate-100">
+                      <td className="p-2 font-medium">{row.product}</td>
+                      <td className="p-2">{row.size}</td>
+                      <td className="p-2">
+                        <Input
+                          type="number"
+                          min="0"
+                          step="1"
+                          value={row.made_today_input}
+                          onChange={(event) => setDailyCountSheet((current) => ({
+                            ...current,
+                            rows: current.rows.map((item) => item.key === row.key
+                              ? { ...item, made_today_input: event.target.value }
+                              : item),
+                          }))}
+                          aria-label={`Stock received today for ${row.product} ${row.size}`}
+                          data-testid={`made-today-${row.key}`}
+                          className="min-w-24 px-2 py-1.5 text-right"
+                        />
+                      </td>
+                      <td className="p-2">
+                        <Input
+                          type="number"
+                          min="0"
+                          step="any"
+                          value={row.physical_count}
+                          onChange={(event) => setDailyCountSheet((current) => ({
+                            ...current,
+                            rows: current.rows.map((item) => item.key === row.key
+                              ? { ...item, physical_count: event.target.value }
+                              : item),
+                          }))}
+                          aria-label={`Optional physical count for ${row.product} ${row.size}`}
+                          data-testid={`physical-count-${row.key}`}
+                          className="min-w-24 px-2 py-1.5 text-right"
+                        />
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <div className="flex shrink-0 justify-end gap-2 border-t border-border/70 px-4 py-3 sm:px-6">
               <Btn
                 type="button"
                 variant="outline"
@@ -1209,8 +919,7 @@ export default function Stock() {
               </Btn>
               <Btn
                 type="button"
-                variant="success"
-                className="!bg-emerald-600 !text-white hover:!bg-emerald-700"
+                variant="outline"
                 disabled={updatingRightStock || dailyCountSheet.rows.length === 0}
                 onClick={submitDailyCountSheet}
                 data-testid="save-daily-stock-count"
@@ -1220,291 +929,6 @@ export default function Stock() {
             </div>
           </div>
         )}
-      </Modal>
-
-      <Modal
-        open={checkedStockModalOpen}
-        onClose={() => {
-          if (!checkedStockSaving) setCheckedStockModalOpen(false);
-        }}
-        title="YASSINE UNCLE – CHECKED STOCK UPDATE & HISTORY"
-        wide="xl"
-      >
-        <div className="space-y-4">
-          <div className="flex flex-wrap gap-2 border-b border-slate-200 pb-3">
-            {[
-              ["update", "Checked update"],
-              ["history", "STOCK UPDATE HISTORY"],
-              ...(user?.is_primary_owner && user?.is_owner ? [["access", "Administrator access"]] : []),
-            ].map(([tab, label]) => (
-              <button
-                key={tab}
-                type="button"
-                onClick={() => setCheckedStockTabAndLoad(tab)}
-                className={`rounded-md px-3 py-2 text-sm font-semibold transition-colors ${
-                  checkedStockTab === tab
-                    ? "bg-slate-900 text-white"
-                    : "border border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
-                }`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-
-          {checkedStockTab === "update" && (
-            checkedStockReview ? (
-              <div className="space-y-4">
-                <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
-                  Review the physically verified quantities before confirmation. Unlisted product and size combinations will remain unchanged.
-                </div>
-                <div className="overflow-x-auto rounded-lg border border-slate-200">
-                  <table className="w-full text-sm">
-                    <thead className="bg-slate-50 text-left text-xs uppercase text-slate-500">
-                      <tr>
-                        <th className="px-3 py-2">Product</th>
-                        <th className="px-3 py-2">Size</th>
-                        <th className="px-3 py-2 text-right">Previous quantity</th>
-                        <th className="px-3 py-2 text-right">Verified quantity</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {checkedStockLines.filter((line) => line.verified_quantity !== "").map((line) => {
-                        const preview = checkedStockLinePreview(line);
-                        return (
-                          <tr key={line.id} className="border-t border-slate-100">
-                            <td className="px-3 py-2 font-semibold text-slate-800">{line.product}</td>
-                            <td className="px-3 py-2">{line.size}</td>
-                            <td className="px-3 py-2 text-right tabular-nums">{preview ? Number(preview.current || 0).toLocaleString() : "—"}</td>
-                            <td className="px-3 py-2 text-right font-bold tabular-nums">{Number(line.verified_quantity).toLocaleString()}</td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-                <div className="flex justify-end gap-2">
-                  <Btn type="button" variant="outline" disabled={checkedStockSaving} onClick={() => setCheckedStockReview(false)}>
-                    Back to edit
-                  </Btn>
-                  <Btn type="button" variant="success" disabled={checkedStockSaving} onClick={submitCheckedStockUpdate} data-testid="confirm-yassine-uncle-stock-update">
-                    {checkedStockSaving ? "Updating..." : "CONFIRM STOCK UPDATE"}
-                  </Btn>
-                </div>
-              </div>
-            ) : (
-              <div className="flex min-h-0 flex-col gap-3">
-                <p className="text-sm leading-5 text-slate-600">
-                  Enter the physically verified quantities in the job order card. Leave unchecked items blank; 0 sets that stock quantity to zero.
-                </p>
-                <div className="overflow-x-auto">
-                  <div className="daily-job-card relative mx-auto w-full" data-testid="checked-stock-job-order-card">
-                    <DailyStockJobOrderArtwork />
-                    <input
-                      type="date"
-                      value={today()}
-                      disabled
-                      className="daily-card-date-input"
-                      aria-label="Checked stock date"
-                    />
-                    {DAILY_STOCK_CARD_TABLES.map(({ rows }, tableIndex) =>
-                      rows.map(([number, size, description], rowIndex) => {
-                        const line = number ? checkedStockCardLine(description, size) : null;
-                        if (!line) return null;
-                        const rowPitch = 668 / rows.length;
-                        return (
-                          <input
-                            key={`${tableIndex}-${number}`}
-                            type="text"
-                            inputMode="numeric"
-                            pattern="[0-9]*"
-                            value={line.verified_quantity}
-                            onChange={(event) => updateCheckedStockLine(
-                              line.id,
-                              "verified_quantity",
-                              event.target.value.replace(/\D/g, ""),
-                            )}
-                            className="daily-card-quantity-input"
-                            style={{
-                              left: `${(tableIndex === 0 ? 327 : 681) / 768 * 100}%`,
-                              top: `${(85 + rowIndex * rowPitch + 1) / 823 * 100}%`,
-                              width: `${48 / 768 * 100}%`,
-                              height: `${(rowPitch - 2) / 823 * 100}%`,
-                            }}
-                            aria-label={`${description} ${size} verified quantity`}
-                            data-testid={`checked-card-qty-${number}`}
-                          />
-                        );
-                      })
-                    )}
-                  </div>
-                </div>
-                <div className="flex justify-end border-t border-border/70 pt-3">
-                  <Btn
-                    type="button"
-                    variant="success"
-                    disabled={!checkedStockLines.some((line) => line.verified_quantity !== "")}
-                    onClick={() => setCheckedStockReview(true)}
-                    data-testid="review-yassine-uncle-stock-update"
-                  >
-                    Review update
-                  </Btn>
-                </div>
-              </div>
-            )
-          )}
-
-          {checkedStockTab === "history" && (
-            <div className="grid gap-4 lg:grid-cols-[300px_1fr]">
-              <div className="space-y-3">
-                <Input
-                  label="Search / select date"
-                  type="date"
-                  value={checkedStockHistoryDate}
-                  onChange={(event) => {
-                    setCheckedStockHistoryDate(event.target.value);
-                    void loadCheckedStockHistory(event.target.value);
-                  }}
-                />
-                {checkedStockHistoryLoading ? (
-                  <p className="text-sm text-slate-500">Loading history...</p>
-                ) : checkedStockHistory.length === 0 ? (
-                  <Empty title="No stock update reports" />
-                ) : (
-                  <div className="space-y-2">
-                    {checkedStockHistory.map((report) => (
-                      <button
-                        key={report.id}
-                        type="button"
-                        onClick={async () => {
-                          try {
-                            setCheckedStockSelectedReport(await api.get(`/stock/yassine-uncle/history/${report.id}`));
-                          } catch (error) {
-                            toast.error(`Could not open report: ${apiError(error)}`);
-                          }
-                        }}
-                        className={`w-full rounded-lg border p-3 text-left transition-colors ${
-                          checkedStockSelectedReport?.id === report.id
-                            ? "border-primary/40 bg-primary/5"
-                            : "border-slate-200 bg-white hover:bg-slate-50"
-                        }`}
-                      >
-                        <span className="block text-sm font-bold text-slate-800">{fmtDateTime(report.checked_at)}</span>
-                        <span className="mt-1 block text-xs text-slate-500">{report.items?.length || 0} items checked</span>
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-              <div className="min-w-0">
-                {!checkedStockSelectedReport ? (
-                  <Empty title="Select a report" />
-                ) : (
-                  <div className="space-y-4">
-                    <div className="flex justify-end gap-2">
-                      <Btn
-                        type="button"
-                        variant="danger"
-                        disabled={checkedStockDeleting}
-                        onClick={deleteCheckedStockReport}
-                        data-testid="delete-yassine-uncle-stock-report"
-                      >
-                        <Trash2 size={15} /> {checkedStockDeleting ? "Deleting..." : "Delete report"}
-                      </Btn>
-                      <Btn
-                        type="button"
-                        variant="outline"
-                        onClick={() => downloadCheckedStockReportPdf(checkedStockSelectedReport)}
-                        data-testid="download-yassine-uncle-stock-pdf"
-                      >
-                        <Download size={15} /> Download PDF
-                      </Btn>
-                    </div>
-                    <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 text-sm">
-                      <div className="grid gap-2 sm:grid-cols-2">
-                        <p><span className="text-slate-500">Date and time:</span> <strong>{fmtDateTime(checkedStockSelectedReport.checked_at)}</strong></p>
-                        <p><span className="text-slate-500">Verifier:</span> <strong>{checkedStockSelectedReport.verifier_name}</strong></p>
-                        <p><span className="text-slate-500">ERP user:</span> <strong>{checkedStockSelectedReport.submitted_by_name}</strong></p>
-                        <p><span className="text-slate-500">Company:</span> <strong>{checkedStockSelectedReport.company_name}</strong></p>
-                      </div>
-                    </div>
-                    <div className="overflow-x-auto rounded-lg border border-slate-200">
-                      <table className="w-full text-sm">
-                        <thead className="bg-slate-50 text-left text-xs uppercase text-slate-500">
-                          <tr>
-                            <th className="px-3 py-2">Product</th>
-                            <th className="px-3 py-2">Size</th>
-                            <th className="px-3 py-2 text-right">Previous quantity</th>
-                            <th className="px-3 py-2 text-right">Verified quantity</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {(checkedStockSelectedReport.items || []).map((item, index) => (
-                            <tr key={`${item.product}-${item.size}-${index}`} className="border-t border-slate-100">
-                              <td className="px-3 py-2 font-semibold">{item.product}</td>
-                              <td className="px-3 py-2">{item.size}</td>
-                              <td className="px-3 py-2 text-right tabular-nums">{Number(item.previous_quantity || 0).toLocaleString()}</td>
-                              <td className="px-3 py-2 text-right font-bold tabular-nums">{Number(item.verified_quantity || 0).toLocaleString()}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                    <div>
-                      <h4 className="mb-2 text-sm font-bold text-slate-800">Resulting stock after this control</h4>
-                      <div className="grid gap-2 sm:grid-cols-2">
-                        {(checkedStockSelectedReport.resulting_stock || []).map((item, index) => (
-                          <div key={`${item.product}-${item.size}-${index}`} className="rounded-lg border border-slate-200 px-3 py-2 text-sm">
-                            <span className="font-semibold text-slate-800">{item.product} · {item.size}</span>
-                            <span className="float-right font-bold tabular-nums">{Number(item.quantity || 0).toLocaleString()}</span>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
-
-          {checkedStockTab === "access" && user?.is_primary_owner && user?.is_owner && (
-            <div className="space-y-3">
-              <p className="text-sm text-slate-600">
-                Only the Global Owner can grant or revoke administrator access to Yassine Uncle checked stock updates.
-              </p>
-              {checkedStockAccessLoading ? (
-                <p className="text-sm text-slate-500">Loading administrators...</p>
-              ) : checkedStockAdmins.length === 0 ? (
-                <Empty title="No SuperIQFoam administrators found" />
-              ) : (
-                checkedStockAdmins.map((admin) => (
-                  <div key={admin.id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 p-3">
-                    <span className="text-sm font-semibold text-slate-800">{admin.name}</span>
-                    <Btn
-                      type="button"
-                      variant={admin.authorized ? "danger" : "success"}
-                      disabled={checkedStockAccessLoading}
-                      onClick={async () => {
-                        setCheckedStockAccessLoading(true);
-                        try {
-                          await api.put(`/stock/yassine-uncle/access/${admin.id}`, { authorized: !admin.authorized });
-                          await loadCheckedStockAccess();
-                          toast.success(admin.authorized ? "Authorization revoked" : "Authorization granted");
-                        } catch (error) {
-                          toast.error(`Could not update authorization: ${apiError(error)}`);
-                        } finally {
-                          setCheckedStockAccessLoading(false);
-                        }
-                      }}
-                    >
-                      {admin.authorized ? "Revoke access" : "Grant access"}
-                    </Btn>
-                  </div>
-                ))
-              )}
-            </div>
-          )}
-        </div>
       </Modal>
 
       <Modal
@@ -1542,6 +966,48 @@ export default function Stock() {
               data-testid="pcs-out-quantity"
             />
           </div>
+          {pcsOutRecords.length > 0 && (
+            <div className="space-y-2 rounded-lg border border-amber-200 bg-amber-50 p-3">
+              <p className="text-xs font-semibold text-amber-800">Automatically generated from stock shortage</p>
+              {pcsOutRecords.map((record) => (
+                <div key={record.id} className="grid gap-2 rounded-md border border-amber-100 bg-white p-2 sm:grid-cols-5">
+                  <Input
+                    label="PCS"
+                    type="number"
+                    min="1"
+                    value={record.quantity}
+                    onChange={(event) => setPcsOutRecords((current) => current.map((item) =>
+                      item.id === record.id ? { ...item, quantity: Number(event.target.value) } : item
+                    ))}
+                  />
+                  <Input
+                    label="Size"
+                    value={record.size || ""}
+                    onChange={(event) => setPcsOutRecords((current) => current.map((item) =>
+                      item.id === record.id ? { ...item, size: event.target.value } : item
+                    ))}
+                  />
+                  <Input
+                    label="Category"
+                    value={record.category || ""}
+                    onChange={(event) => setPcsOutRecords((current) => current.map((item) =>
+                      item.id === record.id ? { ...item, category: event.target.value } : item
+                    ))}
+                  />
+                  <Input
+                    label="Product"
+                    value={record.product || ""}
+                    onChange={(event) => setPcsOutRecords((current) => current.map((item) =>
+                      item.id === record.id ? { ...item, product: event.target.value } : item
+                    ))}
+                  />
+                  <Btn type="button" variant="outline" onClick={() => saveAutomaticPcsOut(record)}>
+                    Update
+                  </Btn>
+                </div>
+              ))}
+            </div>
+          )}
           {pcsOutLoadError && <p className="text-sm text-red-700" role="alert">
             Could not load the saved daily amount. Close and reopen this form before saving: {pcsOutLoadError}
           </p>}
@@ -1582,7 +1048,7 @@ export default function Stock() {
                     </div>
                   </td>
                   {isImraanPlastics && <td className="px-4 py-3 text-xs font-semibold text-slate-600">{s.catalog_category || "—"}</td>}
-                  <td className="px-4 py-3 font-mono text-xs font-bold text-black">{s.size}</td>
+                  <td className="px-4 py-3 font-mono text-xs text-slate-500">{s.size}</td>
                   <td className="px-4 py-3 text-right font-mono text-slate-500">{s.adjustments || 0}</td>
                   <td className="px-4 py-3 text-right font-mono text-rose-600">{s.invoiced ? `-${s.invoiced}` : 0}</td>
                   <td className="px-4 py-3 text-right"><span className={`font-mono text-base font-bold tabular-nums ${s.current < s.threshold ? "text-rose-700" : "text-slate-900"}`} data-testid={`stock-current-${s.id}`}>{s.current}</span>{s.current < s.threshold && <Badge cls="ml-2 border-amber-200 bg-amber-50 text-amber-700">Below minimum</Badge>}</td>

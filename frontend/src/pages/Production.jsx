@@ -716,7 +716,7 @@ export default function Production() {
                 <td className="px-4 text-right font-mono">{Number(r.pcs_out || 0).toLocaleString()}</td>
                 <td className="px-4 text-right font-mono font-bold">{Number(r.total_production_pcs || 0).toLocaleString()}</td>
                 <td className="px-4 text-slate-500">{r.notes}</td>
-                <td className="px-4 text-right">{["monthly_chemical_sheet", "monthly_chemical_sheet_weekly"].includes(r.source) ? <span className="text-xs text-slate-400">From Production Management</span> : r.source === "piece_production" ? <span className="text-xs text-slate-400">Finished-piece production</span> : r.archived ? <button onClick={() => restoreDaily(r)} className="text-emerald-700" aria-label="Restore production record"><RotateCcw size={15} /></button> : <button onClick={() => del(r)} className="text-slate-400 hover:text-red-600" aria-label="Archive production record"><Trash2 size={15} /></button>}</td>
+                <td className="px-4 text-right">{["monthly_chemical_sheet", "monthly_chemical_sheet_weekly"].includes(r.source) ? <span className="text-xs text-slate-400">From Production Management</span> : r.archived ? <button onClick={() => restoreDaily(r)} className="text-emerald-700" aria-label="Restore production record"><RotateCcw size={15} /></button> : <button onClick={() => del(r)} className="text-slate-400 hover:text-red-600" aria-label="Archive production record"><Trash2 size={15} /></button>}</td>
               </tr>))}</tbody>
           </table>
           </div>)}

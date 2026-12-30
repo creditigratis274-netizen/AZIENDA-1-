@@ -9,13 +9,11 @@ import { downloadCustomerBalancePdf } from "@/lib/customerBalancePdf.mjs";
 import {
   calculateCustomerCombinedBalanceCents,
   calculateInvoicePaymentBreakdownCents,
-  filterSuperIQFoamBalanceCustomers,
   getPayableCustomerInvoices,
   validateCustomerInvoiceAllocations,
 } from "@/lib/customerBalanceSummary.mjs";
 import { PAYMENT_METHODS, RECEIVING_OPTIONS } from "@/lib/paymentMethods";
 import { canReinstateInvoicePayment, invoicePaymentActionPath } from "@/lib/paymentActions.mjs";
-import { availableAdvancePayment } from "@/lib/advancePayments.mjs";
 import { useAuth } from "@/context/AuthContext";
 
 const newPayment = (invoice) => ({
@@ -34,32 +32,16 @@ const toCents = (amount) => {
   return Number.isFinite(value) ? Math.round(value * 100) : 0;
 };
 
-const mostUsedZone = (invoices, fallback) => {
-  const counts = (invoices || []).reduce((result, invoice) => {
-    if (!["void", "draft"].includes(invoice.status)) {
-      const zone = Number(invoice.zone || fallback || 1);
-      result[zone] = (result[zone] || 0) + 1;
-    }
-    return result;
-  }, {});
-  const zones = Object.keys(counts).sort((a, b) =>
-    counts[b] - counts[a] || Number(a) - Number(b)
-  );
-  return zones.length ? `Zone ${zones[0]}` : (fallback ? `Zone ${fallback}` : "—");
-};
-
 export default function ClientPayments({ express = false }) {
   const { user } = useAuth();
-  const isSuperIQFoamProfile = (user?._active_company_id || user?.company_id) === "superiqfoam";
   const combinedPaymentsMode = !express
-    && isSuperIQFoamProfile;
+    && (user?._active_company_id || user?.company_id) === "superiqfoam";
   const priceZonesEnabled = usesPriceZones(user?.company_id);
   const [customers, setCustomers] = useState([]);
   const [invoices, setInvoices] = useState([]);
   const [expressInvoices, setExpressInvoices] = useState([]);
   const [query, setQuery] = useState("");
   const [balanceFilter, setBalanceFilter] = useState("all");
-  const [excludeIntercompanyCustomers, setExcludeIntercompanyCustomers] = useState(false);
   const [loading, setLoading] = useState(true);
   const [downloadingBalances, setDownloadingBalances] = useState(false);
   const [profile, setProfile] = useState(null);
@@ -201,13 +183,9 @@ export default function ClientPayments({ express = false }) {
     paymentsSummaryEndDate,
   ]);
 
-  const balanceCustomers = useMemo(() => filterSuperIQFoamBalanceCustomers(
-    customers,
-    isSuperIQFoamProfile && !express && excludeIntercompanyCustomers,
-  ), [customers, excludeIntercompanyCustomers, express, isSuperIQFoamProfile]);
-  const filteredCustomers = useMemo(() => balanceCustomers.filter((customer) =>
+  const filteredCustomers = useMemo(() => customers.filter((customer) =>
     `${customer.name} ${customer.phone || ""} ${customer.email || ""}`.toLowerCase().includes(query.trim().toLowerCase()),
-  ), [balanceCustomers, query]);
+  ), [customers, query]);
   const balanceCentsByCustomer = useMemo(() => {
     const balances = invoices.reduce((totals, invoice) => {
       if (!["void", "draft"].includes(invoice.status)) {
@@ -222,12 +200,12 @@ export default function ClientPayments({ express = false }) {
     });
     return balances;
   }, [invoices, customers, express]);
-  const customerCounts = useMemo(() => balanceCustomers.reduce((counts, customer) => {
+  const customerCounts = useMemo(() => customers.reduce((counts, customer) => {
     if ((balanceCentsByCustomer[customer.id] || 0) > 0) counts.withBalance += 1;
     else counts.withoutBalance += 1;
     return counts;
-  }, { withBalance: 0, withoutBalance: 0 }), [balanceCustomers, balanceCentsByCustomer]);
-  const totalOutstandingCents = balanceCustomers.reduce(
+  }, { withBalance: 0, withoutBalance: 0 }), [customers, balanceCentsByCustomer]);
+  const totalOutstandingCents = customers.reduce(
     (total, customer) => total + (balanceCentsByCustomer[customer.id] || 0),
     0,
   );
@@ -235,7 +213,7 @@ export default function ClientPayments({ express = false }) {
     if (downloadingBalances) return;
     setDownloadingBalances(true);
     try {
-      await downloadCustomerBalancePdf(balanceCustomers, balanceCentsByCustomer, {
+      await downloadCustomerBalancePdf(customers, balanceCentsByCustomer, {
         express,
         generatedDate: today(),
       });
@@ -565,6 +543,17 @@ export default function ClientPayments({ express = false }) {
     }
   };
 
+  const mostUsedZone = (invoices, fallback) => {
+    const counts = (invoices || []).reduce((result, invoice) => {
+      if (!["void", "draft"].includes(invoice.status)) {
+        const zone = Number(invoice.zone || fallback || 1);
+        result[zone] = (result[zone] || 0) + 1;
+      }
+      return result;
+    }, {});
+    const zones = Object.keys(counts).sort((a, b) => counts[b] - counts[a] || Number(a) - Number(b));
+    return zones.length ? `Zone ${zones[0]}` : (fallback ? `Zone ${fallback}` : "—");
+  };
   const profilePaymentInvoices = getPayableCustomerInvoices(
     profile?.customer?.id,
     invoices,
@@ -611,7 +600,7 @@ export default function ClientPayments({ express = false }) {
 
   return (
     <div>
-      <PageHeader title={express ? "Express Website Payments and Balances" : "Clients Payments and Balances"} subtitle={loading ? "Loading clients..." : `${balanceCustomers.length} clients`}>
+      <PageHeader title={express ? "Express Website Payments and Balances" : "Clients Payments and Balances"} subtitle={loading ? "Loading clients..." : `${customers.length} clients`}>
         {!express
           && user?.company_id === "superiqfoam"
           && user?.is_primary_owner
@@ -668,28 +657,11 @@ export default function ClientPayments({ express = false }) {
             className="w-full rounded-lg border border-input pl-9 pr-3 py-2.5 text-sm outline-none focus:border-primary"
           />
         </div>
-        {isSuperIQFoamProfile && !express && (
-          <label className="mt-3 flex cursor-pointer items-start gap-2 text-sm text-slate-600">
-            <input
-              type="checkbox"
-              checked={excludeIntercompanyCustomers}
-              onChange={(event) => setExcludeIntercompanyCustomers(event.target.checked)}
-              className="mt-0.5 h-4 w-4 accent-primary"
-              data-testid="exclude-intercompany-balance-customers"
-            />
-            <span>
-              Exclude these 4 clients from the list and balance totals
-              <span className="mt-0.5 block text-xs text-slate-400">
-                IQ FOAM MANUFACTURE, IQ PLASTICS, IQFOAM MANUFACTURING, IQFOAM WHOLESALERS
-              </span>
-            </span>
-          </label>
-        )}
       </Card>
 
       <div className="mb-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
         {[
-          { id: "all", title: "All clients", count: balanceCustomers.length, amount: null, cls: "border-slate-200" },
+          { id: "all", title: "All clients", count: customers.length, amount: null, cls: "border-slate-200" },
           { id: "with-balance", title: "Clients with balance", count: customerCounts.withBalance, amount: fmtMoney(totalOutstandingCents / 100), cls: "border-red-200" },
           { id: "without-balance", title: "Clients with no balance", count: customerCounts.withoutBalance, amount: null, cls: "border-emerald-200" },
         ].map((item) => (
@@ -768,30 +740,17 @@ export default function ClientPayments({ express = false }) {
           <div className="space-y-5">
             <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
               {priceZonesEnabled && <div className="rounded-lg bg-slate-50 p-3">
-                <p className="text-xs text-slate-400">Most Used Zone</p>
-                <p className="font-bold text-slate-800">{mostUsedZone(profile.summary.invoices, profile.customer.default_zone)}</p>
+                <p className="text-xs text-slate-400">Zone</p>
+                <p className="font-bold text-slate-800">{`Zone ${profile.customer.default_zone || 1}`}</p>
               </div>}
               {profile.customer.customer_deleted && <div className="rounded-lg border border-red-200 bg-red-50 p-3 sm:col-span-3">
                 <p className="text-sm font-semibold text-red-700">Deleted customer</p>
                 <p className="mt-1 text-xs text-red-600">Invoices and payments are retained as financial history.</p>
               </div>}
-              {(() => {
-                const advancePaymentAmount = availableAdvancePayment(
-                  profile.summary.advance_payments,
-                  express,
-                );
-                return (
-                  <div
-                    className="rounded-lg bg-violet-50 p-3"
-                    data-testid="client-advance-payment"
-                  >
-                    <p className="text-xs text-slate-400">Advance Payment</p>
-                    {advancePaymentAmount > 0
-                      ? <p className="font-mono font-bold text-violet-700">{fmtMoney(advancePaymentAmount)}</p>
-                      : <p className="font-bold text-slate-500">No advance payment</p>}
-                  </div>
-                );
-              })()}
+              {priceZonesEnabled && <div className="rounded-lg bg-violet-50 p-3">
+                <p className="text-xs text-slate-400">Most Used Zone</p>
+                <p className="font-bold text-slate-800">{mostUsedZone(profile.summary.invoices, profile.customer.default_zone)}</p>
+              </div>}
               <div className="rounded-lg bg-blue-50 p-3">
                 <p className="text-xs text-slate-400">Total Invoiced</p>
                 <p className="font-mono font-bold text-slate-800">{fmtMoney(profile.summary.total_invoiced)}</p>

@@ -58,6 +58,11 @@ from financial_excel import (
     build_financial_intelligence_workbook,
     preview_financial_intelligence_workbook,
 )
+from performance_report import (
+    REFERENCE_UNIT_COSTS,
+    build_performance_report,
+    resolve_reference_cost_version,
+)
 from smart_production_planner import build_smart_production_plan
 from tenancy import DEFAULT_COMPANY_ID, GLOBAL_COLLECTIONS, ScopedDatabase, active_company_id, active_mongo_session, tenant_database, uses_freeform_invoice_items, uses_price_zones, uses_unified_price_list
 from document_vault import create_document_vault_router, _read_bytes, _store_bytes
@@ -116,29 +121,6 @@ def local_recovery_mode_enabled():
     )
 
 
-# Each startup task has its own switch. A task runs only when recovery mode is
-# off AND its switch is set to "true". A missing or misspelled switch keeps the
-# task off.
-STARTUP_TASK_SWITCHES = {
-    "scheduled_backups": "ERP_ENABLE_SCHEDULED_BACKUPS",
-    "reminders": "ERP_ENABLE_REMINDERS",
-    "startup_setup": "ERP_ENABLE_STARTUP_SETUP",
-    "legacy_migration": "ERP_ENABLE_LEGACY_MIGRATION",
-    "delivery_note_cleanup": "ERP_ENABLE_DELIVERY_NOTE_CLEANUP",
-}
-
-
-def startup_task_enabled(task):
-    if local_recovery_mode_enabled():
-        return False
-    switch = STARTUP_TASK_SWITCHES[task]
-    return os.environ.get(switch, "").strip().casefold() == "true"
-
-
-def startup_task_states():
-    return {task: startup_task_enabled(task) for task in STARTUP_TASK_SWITCHES}
-
-
 @app.exception_handler(RequestValidationError)
 async def validation_error_handler(request: Request, exc: RequestValidationError):
     errors = [{"type": e.get("type"), "loc": list(e.get("loc", [])), "msg": e.get("msg")} for e in exc.errors()]
@@ -148,11 +130,7 @@ api = APIRouter(prefix="/api")
 
 @api.get("/health")
 async def api_health():
-    return {
-        "status": "ok",
-        "local_recovery_mode": local_recovery_mode_enabled(),
-        "startup_tasks": startup_task_states(),
-    }
+    return {"status": "ok", "local_recovery_mode": local_recovery_mode_enabled()}
 
 
 backup_scheduler_task = None
@@ -630,7 +608,6 @@ def enforce_superiqfoam_read_only(request, user):
             "/api/auth/logout",
             "/api/auth/device",
             "/api/intercompany/invoices/send",
-            "/api/stock/yassine-uncle/update",
         }
         and not request.url.path.startswith(GOOGLE_SHEETS_API_PREFIX)
         and not request.url.path.startswith("/api/notifications/")
@@ -983,11 +960,6 @@ async def require_supervisor_for_company_write(request, user):
     if (
         request.method.upper() == "POST"
         and request.url.path == "/api/intercompany/invoices/send"
-    ):
-        return
-    if (
-        request.method.upper() == "POST"
-        and request.url.path == "/api/stock/yassine-uncle/update"
     ):
         return
     if request.method in ("GET", "HEAD", "OPTIONS") or user.get("role") == "owner" \
@@ -1344,7 +1316,6 @@ def public_user(u):
             "can_skip_supervisor_approval": can_skip_supervisor_approval(u),
             "can_edit_invoices_without_supervisor": can_edit_invoice_without_supervisor(u),
             "is_primary_owner": canonical_email(u.get("email")) == canonical_email(os.environ["ADMIN_EMAIL"]),
-            "yassine_uncle_checked_stock_authorized": bool(u.get("yassine_uncle_checked_stock_authorized", False)),
             "is_worker": is_worker,
             "is_worker_account": is_worker_account,
             "is_stock_only_worker": is_worker and u.get("worker_stock_only", False),
@@ -4805,6 +4776,30 @@ async def delete_chemical_inventory(item_id: str, user=Depends(get_current_user)
     return {"ok": True, "deleted": True}
 
 
+COMPANY_INVENTORY_DEFAULT_PRODUCTS = (
+    {
+        "key": "fabric_black", "name": "Fabric Black",
+        "aliases": ["Black Fabric", "Fabric Roll Black"],
+        "category": "Fabric Roll", "unit": "Roll", "cost_key": "Black",
+    },
+    {
+        "key": "fabric_pink", "name": "Pink",
+        "aliases": ["Fabric Pink", "Fabric Roll Pink"],
+        "category": "Fabric Roll", "unit": "Roll", "cost_key": "Pink",
+    },
+    {
+        "key": "fabric_simple", "name": "Simple",
+        "aliases": ["Fabric Simple", "Fabric Roll Simple"],
+        "category": "Fabric Roll", "unit": "Roll", "cost_key": "Simple",
+    },
+    {
+        "key": "plastic", "name": "Plastic",
+        "aliases": ["Plastic Roll", "Plastic Rolls"],
+        "category": "Plastic Roll", "unit": "Roll", "cost_key": "Plastic",
+    },
+)
+
+
 class CompanyInventoryIn(BaseModel):
     model_config = {"extra": "forbid"}
 
@@ -4844,10 +4839,224 @@ class CompanyInventoryDailyUpdateIn(BaseModel):
         return value
 
 
+class CompanyInventoryQuantityUpdateIn(BaseModel):
+    new_quantity: float = Field(ge=0, allow_inf_nan=False)
+    reason: str = Field(min_length=3, max_length=500)
+
+    @field_validator("reason")
+    @classmethod
+    def validate_quantity_update_reason(cls, value):
+        value = value.strip()
+        if not value:
+            raise ValueError("An audit reason is required")
+        return value
+
+
+class CompanyInventoryCostOverrideIn(BaseModel):
+    unit_cost: float = Field(gt=0, allow_inf_nan=False)
+    effective_from: str = Field(default_factory=today_str, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    reason: str = Field(min_length=3, max_length=500)
+
+    @field_validator("unit_cost")
+    @classmethod
+    def round_reference_unit_cost(cls, value):
+        rounded = Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if rounded <= 0:
+            raise ValueError("Unit cost must be at least one cent")
+        return float(rounded)
+
+    @field_validator("effective_from")
+    @classmethod
+    def validate_cost_effective_date(cls, value):
+        try:
+            date.fromisoformat(value)
+        except ValueError as error:
+            raise ValueError("Enter a valid effective date") from error
+        return value
+
+    @field_validator("reason")
+    @classmethod
+    def validate_cost_override_reason(cls, value):
+        value = value.strip()
+        if not value:
+            raise ValueError("An audit reason is required")
+        return value
+
+
+def _normalized_company_inventory_name(value):
+    return re.sub(r"[^a-z0-9]+", "", str(value or "").casefold())
+
+
+def _company_inventory_name_keys(item):
+    aliases = item.get("aliases") or []
+    if not isinstance(aliases, (list, tuple, set)):
+        aliases = [aliases]
+    return {
+        key for key in (
+            _normalized_company_inventory_name(item.get("name") or item.get("product")),
+            *(_normalized_company_inventory_name(alias) for alias in aliases),
+        ) if key
+    }
+
+
+def _company_inventory_default_key(item):
+    if item.get("system_default_key"):
+        return item["system_default_key"]
+    keys = _company_inventory_name_keys(item)
+    category = _normalized_company_inventory_name(item.get("category"))
+    for product in COMPANY_INVENTORY_DEFAULT_PRODUCTS:
+        aliases = {
+            _normalized_company_inventory_name(product["name"]),
+            *(_normalized_company_inventory_name(alias) for alias in product["aliases"]),
+        }
+        if keys.intersection(aliases):
+            is_fabric = product["key"].startswith("fabric_")
+            matched_name = keys.intersection(aliases)
+            has_explicit_fabric_name = any("fabric" in name for name in matched_name)
+            if is_fabric and "fabric" not in category and not has_explicit_fabric_name:
+                continue
+            return product["key"]
+    return None
+
+
+def _company_inventory_matches_default(item, product):
+    if item.get("system_default_key") == product["key"]:
+        return True
+    category = _normalized_company_inventory_name(item.get("category"))
+    aliases = {
+        _normalized_company_inventory_name(product["name"]),
+        *(_normalized_company_inventory_name(alias) for alias in product["aliases"]),
+    }
+    matches = _company_inventory_name_keys(item).intersection(aliases)
+    if not matches:
+        return False
+    if product["key"].startswith("fabric_"):
+        return "fabric" in category or any("fabric" in name for name in matches)
+    return True
+
+
+async def ensure_reference_unit_cost_baseline():
+    baseline = REFERENCE_UNIT_COSTS[0]
+    existing = await db.reference_unit_costs.find_one(
+        {"version": baseline["version"]}, {"_id": 0},
+    )
+    if existing:
+        return existing
+    return await db.reference_unit_costs.find_one_and_update(
+        {"version": baseline["version"]},
+        {"$setOnInsert": {
+            "id": f"reference-cost-{baseline['version']}",
+            "version": baseline["version"],
+            "valid_from": baseline["valid_from"],
+            "currency": baseline["currency"],
+            "fabric_per_roll": {
+                name: float(value) for name, value in baseline["fabric_per_roll"].items()
+            },
+            "chemicals_per_kg": {
+                name: float(value) for name, value in baseline["chemicals_per_kg"].items()
+            },
+            "created_by": "system",
+            "reason": "Initial versioned SUPER IQ-FOAM reference costs",
+            "created_at": now_iso(),
+        }},
+        upsert=True,
+        return_document=ReturnDocument.AFTER,
+    )
+
+
+async def list_reference_unit_cost_versions():
+    await ensure_reference_unit_cost_baseline()
+    return await listall("reference_unit_costs", sort=("valid_from", 1), limit=500)
+
+
+async def _claim_company_inventory_names(item):
+    for normalized_name in _company_inventory_name_keys(item):
+        await db.company_inventory_name_claims.update_one(
+            {"normalized_name": normalized_name},
+            {"$setOnInsert": {
+                "id": normalized_name,
+                "normalized_name": normalized_name,
+                "inventory_item_id": item["id"],
+            }},
+            upsert=True,
+        )
+
+
+async def ensure_superiqfoam_default_inventory():
+    items = await listall("company_inventory", limit=5000)
+    for product in COMPANY_INVENTORY_DEFAULT_PRODUCTS:
+        matches = [
+            item for item in items
+            if _company_inventory_matches_default(item, product)
+        ]
+        matches.sort(key=lambda item: (
+            item.get("system_default_key") != product["key"],
+            str(item.get("created_at") or ""),
+            item.get("id", ""),
+        ))
+        if matches:
+            item = matches[0]
+            quantity = company_inventory_total(item)
+            updates = {
+                "name": product["name"],
+                "category": product["category"],
+                "unit": product["unit"],
+                "aliases": product["aliases"],
+                "system_default_key": product["key"],
+                "is_default": True,
+                "is_locked_name": True,
+                "reference_cost_key": product["cost_key"],
+                "available_qty": quantity,
+            }
+            if any(item.get(key) != value for key, value in updates.items()):
+                updates["updated_at"] = now_iso()
+                await db.company_inventory.update_one(
+                    {"id": item["id"]}, {"$set": updates},
+                )
+            item.update(updates)
+        else:
+            item = await insert("company_inventory", {
+                "name": product["name"],
+                "category": product["category"],
+                "size": "",
+                "packaging": "",
+                "packages": 0,
+                "units_per_package": 0,
+                "loose_units": 0,
+                "available_qty": 0,
+                "unit": product["unit"],
+                "notes": "System default product",
+                "aliases": product["aliases"],
+                "system_default_key": product["key"],
+                "is_default": True,
+                "is_locked_name": True,
+                "reference_cost_key": product["cost_key"],
+                "stock_reference_quantity": 0,
+                "created_by": "system",
+                "created_by_name": "System",
+            })
+            items.append(item)
+        await _claim_company_inventory_names(item)
+    await ensure_reference_unit_cost_baseline()
+
+
 def company_inventory_total(item):
+    if item.get("available_qty") is not None:
+        return round(float(item["available_qty"]), 4)
     if item.get("daily_remaining_quantity") is not None:
         return round(float(item["daily_remaining_quantity"]), 4)
     return round(item.get("packages", 0) * item.get("units_per_package", 0) + item.get("loose_units", 0), 4)
+
+
+def company_inventory_unit_cost(item, reference_costs):
+    default_key = _company_inventory_default_key(item)
+    default = next(
+        (product for product in COMPANY_INVENTORY_DEFAULT_PRODUCTS if product["key"] == default_key),
+        None,
+    )
+    if not default:
+        return None
+    return (reference_costs.get("fabric_per_roll") or {}).get(default["cost_key"])
 
 
 def company_inventory_low_stock_threshold(item, reference_quantity=None):
@@ -4867,9 +5076,27 @@ def require_company_inventory_access(user, read_only=False):
 @api.get("/company-inventory")
 async def get_company_inventory(user=Depends(get_current_user)):
     require_company_inventory_access(user, read_only=True)
+    is_superiqfoam = (
+        user.get("_active_company_id") or active_company_id.get() or DEFAULT_COMPANY_ID
+    ) == DEFAULT_COMPANY_ID
+    if is_superiqfoam:
+        default_count = await db.company_inventory.count_documents({"is_default": True})
+        if default_count < len(COMPANY_INVENTORY_DEFAULT_PRODUCTS):
+            await ensure_superiqfoam_default_inventory()
+        versions = await list_reference_unit_cost_versions()
+        reference_costs = resolve_reference_cost_version(today_str(), versions)
+    else:
+        reference_costs = resolve_reference_cost_version(today_str())
     items = await listall("company_inventory", sort=("category", 1), limit=2000)
     for item in items:
         item["total"] = company_inventory_total(item)
+        item["unit_cost"] = (
+            company_inventory_unit_cost(item, reference_costs) if is_superiqfoam else None
+        )
+        item["line_value"] = (
+            round(item["total"] * item["unit_cost"], 2)
+            if item["unit_cost"] is not None else None
+        )
         item["low_stock_threshold"] = company_inventory_low_stock_threshold(item)
         item["low_stock"] = item["total"] <= item["low_stock_threshold"]
     return items
@@ -4878,16 +5105,68 @@ async def get_company_inventory(user=Depends(get_current_user)):
 @api.post("/company-inventory")
 async def add_company_inventory(body: CompanyInventoryIn, user=Depends(get_current_user)):
     require_company_inventory_access(user)
+    if (user.get("_active_company_id") or active_company_id.get() or DEFAULT_COMPANY_ID) == DEFAULT_COMPANY_ID:
+        await ensure_superiqfoam_default_inventory()
     inventory_data = body.model_dump()
     total = company_inventory_total(inventory_data)
-    item = await insert("company_inventory", {
+    inventory_data.update({
+        "available_qty": total,
+        "aliases": [],
+        "is_default": False,
+        "is_locked_name": False,
+    })
+    normalized_name = _normalized_company_inventory_name(inventory_data["name"])
+    existing_items = await listall("company_inventory", limit=5000)
+    duplicate = next((
+        existing for existing in existing_items
+        if normalized_name in _company_inventory_name_keys(existing)
+    ), None)
+    if duplicate:
+        raise HTTPException(409, {
+            "code": "COMPANY_INVENTORY_PRODUCT_EXISTS",
+            "message": f"{duplicate['name']} already exists. Use Update to replace its quantity.",
+            "inventory_item_id": duplicate["id"],
+        })
+    item_id = new_id()
+    item = {
         **inventory_data,
+        "id": item_id,
         "stock_reference_quantity": total,
         "created_by": user["id"],
         "created_by_name": user.get("name") or user.get("username") or "",
-    })
-    await log_audit("company_inventory", item["id"], "created", user, after=item)
+    }
+    session = await client.start_session()
+    async with session:
+        try:
+            async with session.start_transaction():
+                session_token = active_mongo_session.set(session)
+                try:
+                    claimed = await db.company_inventory_name_claims.find_one(
+                        {"normalized_name": normalized_name}, {"_id": 0},
+                    )
+                    if claimed:
+                        raise HTTPException(409, {
+                            "code": "COMPANY_INVENTORY_PRODUCT_EXISTS",
+                            "message": "A product with this name or alias already exists. Use Update to replace its quantity.",
+                            "inventory_item_id": claimed.get("inventory_item_id"),
+                        })
+                    await db.company_inventory_name_claims.insert_one({
+                        "id": normalized_name,
+                        "normalized_name": normalized_name,
+                        "inventory_item_id": item_id,
+                    })
+                    item = await insert("company_inventory", item)
+                    await log_audit("company_inventory", item["id"], "created", user, after=item)
+                finally:
+                    active_mongo_session.reset(session_token)
+        except DuplicateKeyError as error:
+            raise HTTPException(409, {
+                "code": "COMPANY_INVENTORY_PRODUCT_EXISTS",
+                "message": "A product with this name or alias already exists. Use Update to replace its quantity.",
+            }) from error
     item["total"] = company_inventory_total(item)
+    item["unit_cost"] = None
+    item["line_value"] = None
     threshold = company_inventory_low_stock_threshold(item)
     await update_low_stock_notification(
         user,
@@ -4899,6 +5178,155 @@ async def add_company_inventory(body: CompanyInventoryIn, user=Depends(get_curre
         "/company-inventory",
     )
     return item
+
+
+@api.post("/company-inventory/{item_id}/update-quantity")
+async def replace_company_inventory_quantity(
+    item_id: str,
+    body: CompanyInventoryQuantityUpdateIn,
+    user=Depends(get_current_user),
+):
+    require_company_inventory_access(user)
+    session = await client.start_session()
+    async with session:
+        async with session.start_transaction():
+            session_token = active_mongo_session.set(session)
+            try:
+                before = await db.company_inventory.find_one({"id": item_id}, {"_id": 0})
+                if not before:
+                    raise HTTPException(404, "Inventory item not found")
+                previous_quantity = company_inventory_total(before)
+                now = now_iso()
+                quantity = round(body.new_quantity, 4)
+                result = await db.company_inventory.update_one(
+                    {"id": item_id},
+                    {"$set": {
+                        "available_qty": quantity,
+                        "packages": 0,
+                        "units_per_package": 0,
+                        "loose_units": quantity,
+                        "daily_remaining_quantity": None,
+                        "daily_remaining_date": None,
+                        "stock_reference_quantity": max(
+                            float(before.get("stock_reference_quantity", previous_quantity) or 0),
+                            quantity,
+                        ),
+                        "updated_at": now,
+                    }},
+                )
+                if result.matched_count != 1:
+                    raise HTTPException(409, "Inventory item changed; reload and try again")
+                after = await db.company_inventory.find_one({"id": item_id}, {"_id": 0})
+                after["total"] = company_inventory_total(after)
+                is_superiqfoam = (
+                    user.get("_active_company_id") or active_company_id.get() or DEFAULT_COMPANY_ID
+                ) == DEFAULT_COMPANY_ID
+                if is_superiqfoam:
+                    versions = await list_reference_unit_cost_versions()
+                    reference_costs = resolve_reference_cost_version(today_str(), versions)
+                    after["unit_cost"] = company_inventory_unit_cost(after, reference_costs)
+                else:
+                    after["unit_cost"] = None
+                after["line_value"] = (
+                    round(after["total"] * after["unit_cost"], 2)
+                    if after["unit_cost"] is not None else None
+                )
+                audit = {
+                    "id": new_id(),
+                    "company_inventory_id": item_id,
+                    "previous_qty": previous_quantity,
+                    "new_qty": quantity,
+                    "updated_by": user["id"],
+                    "updated_by_name": user.get("name") or user.get("username") or "",
+                    "timestamp": now,
+                    "reason": body.reason,
+                }
+                await db.company_inventory_quantity_audit.insert_one(audit)
+                await log_audit(
+                    "company_inventory", item_id, "quantity_replaced", user,
+                    before=before, after=after, reason=body.reason,
+                )
+            finally:
+                active_mongo_session.reset(session_token)
+    after["low_stock_threshold"] = company_inventory_low_stock_threshold(after)
+    after["low_stock"] = after["total"] <= after["low_stock_threshold"]
+    await update_low_stock_notification(
+        user,
+        f"company-inventory:{item_id}",
+        after["low_stock"],
+        f"Low company inventory: {after['name']}",
+        f"Remaining: {after['total']:g} {after['unit']}. "
+        f"Reorder level: {after['low_stock_threshold']:g} {after['unit']} "
+        "(20% of the highest recorded quantity).",
+        "/company-inventory",
+    )
+    return after
+
+
+@api.post("/company-inventory/{item_id}/unit-cost-override")
+async def override_company_inventory_reference_cost(
+    item_id: str,
+    body: CompanyInventoryCostOverrideIn,
+    user=Depends(get_current_user),
+):
+    require_company_inventory_access(user)
+    require_admin(user)
+    if (user.get("_active_company_id") or active_company_id.get() or DEFAULT_COMPANY_ID) != DEFAULT_COMPANY_ID:
+        raise HTTPException(403, "Reference-cost overrides are available only for SUPERIQFOAM")
+    if body.effective_from < today_str():
+        raise HTTPException(400, "A reference-cost override cannot be backdated")
+    session = await client.start_session()
+    async with session:
+        async with session.start_transaction():
+            session_token = active_mongo_session.set(session)
+            try:
+                item = await db.company_inventory.find_one({"id": item_id}, {"_id": 0})
+                if not item:
+                    raise HTTPException(404, "Inventory item not found")
+                default_key = _company_inventory_default_key(item)
+                product = next(
+                    (row for row in COMPANY_INVENTORY_DEFAULT_PRODUCTS if row["key"] == default_key),
+                    None,
+                )
+                if not product:
+                    raise HTTPException(400, "A reference-cost override is available only for system materials")
+                versions = await list_reference_unit_cost_versions()
+                current = resolve_reference_cost_version(body.effective_from, versions)
+                if body.effective_from < current["valid_from"]:
+                    raise HTTPException(400, "The effective date cannot predate the current reference-cost version")
+                version = f"reference-{body.effective_from}-v{new_id()[:8]}"
+                updated_costs = {
+                    "version": version,
+                    "valid_from": body.effective_from,
+                    "currency": current.get("currency", "ZAR"),
+                    "fabric_per_roll": dict(current["fabric_per_roll"]),
+                    "chemicals_per_kg": dict(current["chemicals_per_kg"]),
+                    "created_by": user["id"],
+                    "created_by_name": user.get("name") or user.get("username") or "",
+                    "reason": body.reason,
+                    "overridden_product": product["name"],
+                    "created_at": now_iso(),
+                }
+                updated_costs["fabric_per_roll"][product["cost_key"]] = body.unit_cost
+                await insert("reference_unit_costs", updated_costs)
+                await log_audit(
+                    "reference_unit_costs", version, "unit_cost_overridden", user,
+                    before={
+                        "product": product["name"],
+                        "unit_cost": current["fabric_per_roll"][product["cost_key"]],
+                        "valid_from": current["valid_from"],
+                    },
+                    after={
+                        "product": product["name"],
+                        "unit_cost": body.unit_cost,
+                        "valid_from": body.effective_from,
+                        "version": version,
+                    },
+                    reason=body.reason,
+                )
+            finally:
+                active_mongo_session.reset(session_token)
+    return {"ok": True, **updated_costs}
 
 
 @api.post("/company-inventory/{item_id}/daily-update")
@@ -4922,6 +5350,7 @@ async def update_company_inventory_daily_quantity(
         {"$set": {
             "daily_remaining_quantity": body.quantity,
             "daily_remaining_date": body.date,
+            "available_qty": body.quantity,
             "stock_reference_quantity": reference_quantity,
             "updated_at": now_iso(),
         }},
@@ -4969,6 +5398,26 @@ async def update_company_inventory(item_id: str, body: CompanyInventoryIn, user=
     if not before:
         raise HTTPException(404, "Inventory item not found")
     inventory_data = body.model_dump()
+    if before.get("is_locked_name") and inventory_data["name"] != before["name"]:
+        raise HTTPException(409, "The name of this system product is locked")
+    if before.get("is_default") and (
+        inventory_data["category"] != before.get("category")
+        or inventory_data["unit"] != before.get("unit")
+    ):
+        raise HTTPException(409, "The category and unit of a system product are locked")
+    normalized_name = _normalized_company_inventory_name(inventory_data["name"])
+    existing_items = await listall("company_inventory", limit=5000)
+    duplicate = next((
+        existing for existing in existing_items
+        if existing["id"] != item_id
+        and normalized_name in _company_inventory_name_keys(existing)
+    ), None)
+    if duplicate:
+        raise HTTPException(409, {
+            "code": "COMPANY_INVENTORY_PRODUCT_EXISTS",
+            "message": f"{duplicate['name']} already exists.",
+            "inventory_item_id": duplicate["id"],
+        })
     total = company_inventory_total(inventory_data)
     previous_reference = before.get(
         "stock_reference_quantity", company_inventory_total(before),
@@ -4978,6 +5427,8 @@ async def update_company_inventory(item_id: str, body: CompanyInventoryIn, user=
     inventory_data["daily_remaining_date"] = None
     inventory_data["stock_reference_quantity"] = reference_quantity
     item = await update_doc("company_inventory", item_id, inventory_data)
+    await db.company_inventory_name_claims.delete_many({"inventory_item_id": item_id})
+    await _claim_company_inventory_names(item)
     await log_audit("company_inventory", item_id, "edited", user, before=before, after=item)
     item["total"] = company_inventory_total(item)
     threshold = company_inventory_low_stock_threshold(item, reference_quantity)
@@ -5000,7 +5451,10 @@ async def delete_company_inventory(item_id: str, user=Depends(get_current_user))
     item = await db.company_inventory.find_one({"id": item_id}, {"_id": 0})
     if not item:
         raise HTTPException(404, "Inventory item not found")
+    if item.get("is_default"):
+        raise HTTPException(409, "System default products cannot be deleted")
     await db.company_inventory.delete_one({"id": item_id})
+    await db.company_inventory_name_claims.delete_many({"inventory_item_id": item_id})
     await update_low_stock_notification(
         user, f"company-inventory:{item_id}", False, "", "", "/company-inventory",
     )
@@ -8375,28 +8829,6 @@ class StockIn(BaseModel):
         return value
 
 
-class YassineUncleStockLineIn(BaseModel):
-    product: str = Field(min_length=1, max_length=120)
-    size: str = Field(min_length=1, max_length=120)
-    verified_quantity: float = Field(ge=0)
-
-    @field_validator("verified_quantity")
-    @classmethod
-    def yassine_stock_quantity_must_be_finite(cls, value):
-        if not math.isfinite(value):
-            raise ValueError("Verified quantity must be finite")
-        return r2(value)
-
-
-class YassineUncleStockUpdateIn(BaseModel):
-    idempotency_key: str = Field(min_length=8, max_length=128)
-    items: List[YassineUncleStockLineIn] = Field(min_length=1, max_length=500)
-
-
-class YassineUncleAccessIn(BaseModel):
-    authorized: bool
-
-
 RIGHT_STOCK_UPDATE_ITEMS = [
     ("Simple", "760x50", 150),
     ("Simple", "760x75", 305),
@@ -8471,30 +8903,6 @@ RIGHT_STOCK_PRODUCT_ALIASES = {
     "white drum": {"white drum"},
     "candy": {"candy"},
 }
-
-DAILY_STOCK_ENTRY_ITEMS = [
-    ("Simple", "760x50"), ("Simple", "760x75"), ("Simple", "760x100"),
-    ("Simple", "760x120"), ("Simple", "760x150"), ("Simple", "910x50"),
-    ("Simple", "910x75"), ("Simple", "910x100"), ("Simple", "910x120"),
-    ("Simple", "910x150"), ("Simple", "1070x50"), ("Simple", "1070x75"),
-    ("Simple", "1070x100"), ("Simple", "1070x120"), ("Simple", "1070x150"),
-    ("Simple", "1370x50"), ("Simple", "1370x75"), ("Simple", "1370x100"),
-    ("Simple", "1370x120"), ("Simple", "1370x150"), ("Ribbon Pink", "760x100"),
-    ("Ribbon Pink", "760x120"), ("Ribbon Pink", "760x150"), ("Ribbon Pink", "910x100"),
-    ("Ribbon Pink", "910x120"), ("Ribbon Pink", "910x125"), ("Ribbon Pink", "910x150"),
-    ("Ribbon Pink", "1070x100"), ("Ribbon Pink", "1070x120"), ("Ribbon Pink", "1070x125"),
-    ("Ribbon Pink", "1070x150"), ("Ribbon Pink", "1370x100"), ("Ribbon Pink", "1370x120"),
-    ("Ribbon Pink", "1370x150"), ("Strong Boy", "760x100"), ("Strong Boy", "760x125"),
-    ("Strong Boy", "760x150"), ("Strong Boy", "910x100"), ("Strong Boy", "910x125"),
-    ("Strong Boy", "910x150"), ("Strong Boy", "1070x100"), ("Strong Boy", "1070x125"),
-    ("Strong Boy", "1370x125"), ("Uncovered", "910x100"), ("Uncovered", "1070x100"),
-    ("Uncovered", "1370x100"), ("Candy", "760x100"), ("Candy", "910x100"),
-    ("Candy", "910x120"), ("Candy", "910x125"), ("Candy", "1070x100"),
-    ("Candy", "1070x120"), ("Candy", "1370x100"), ("Candy", "1370x120"),
-    ("Ribbon Black", "760x100"), ("Ribbon Black", "760x120"), ("Ribbon Black", "760x150"),
-    ("Ribbon Black", "910x100"), ("Ribbon Black", "910x120"), ("Ribbon Black", "910x150"),
-    ("Ribbon Black", "1070x100"), ("Ribbon Black", "1070x120"), ("Ribbon Black", "1070x150"),
-]
 
 def valid_ean13(value):
     if not isinstance(value, str) or not re.fullmatch(r"[0-9]{13}", value):
@@ -9575,352 +9983,6 @@ async def get_stock(user=Depends(get_current_user)):
     return [stock_for_user(item, user) for item in items]
 
 
-def require_yassine_uncle_stock_access(user):
-    if user.get("is_worker"):
-        raise HTTPException(403, "Workers cannot use Yassine Uncle checked stock updates")
-    company_id = user.get("_active_company_id") or user.get("company_id")
-    if company_id != DEFAULT_COMPANY_ID:
-        raise HTTPException(403, "Yassine Uncle checked stock updates are only available in SuperIQFoam")
-    if is_global_owner_account(user):
-        return
-    if user.get("_active_role") not in ("admin",) or not user.get("yassine_uncle_checked_stock_authorized", False):
-        raise HTTPException(403, "Yassine Uncle checked stock updates are not authorized for this account")
-
-
-@api.get("/stock/yassine-uncle/access")
-async def get_yassine_uncle_stock_access(user=Depends(get_current_user)):
-    require_global_owner(user)
-    company_id = user.get("_active_company_id") or user.get("company_id")
-    if company_id != DEFAULT_COMPANY_ID:
-        raise HTTPException(403, "Yassine Uncle access is only available in SuperIQFoam")
-    cursor = base_db.users.find({
-        "is_worker": {"$ne": True},
-        "active": {"$ne": False},
-        f"company_roles.{DEFAULT_COMPANY_ID}": "admin",
-    }, {"_id": 0, "id": 1, "name": 1, "username": 1, "email": 1,
-        "yassine_uncle_checked_stock_authorized": 1})
-    admins = await cursor.to_list(500)
-    return {
-        "admins": [
-            {
-                "id": admin["id"],
-                "name": admin.get("name") or admin.get("username") or admin.get("email") or "Administrator",
-                "authorized": bool(admin.get("yassine_uncle_checked_stock_authorized", False)),
-            }
-            for admin in admins
-        ]
-    }
-
-
-@api.put("/stock/yassine-uncle/access/{admin_id}")
-async def set_yassine_uncle_stock_access(
-    admin_id: str,
-    body: YassineUncleAccessIn,
-    user=Depends(get_current_user),
-):
-    require_global_owner(user)
-    company_id = user.get("_active_company_id") or user.get("company_id")
-    if company_id != DEFAULT_COMPANY_ID:
-        raise HTTPException(403, "Yassine Uncle access is only available in SuperIQFoam")
-    admin = await base_db.users.find_one({
-        "id": admin_id,
-        "is_worker": {"$ne": True},
-        f"company_roles.{DEFAULT_COMPANY_ID}": "admin",
-        "active": {"$ne": False},
-    }, {"_id": 0, "id": 1})
-    if not admin:
-        raise HTTPException(404, "SuperIQFoam administrator not found")
-    await base_db.users.update_one(
-        {"id": admin_id},
-        {"$set": {"yassine_uncle_checked_stock_authorized": body.authorized}},
-    )
-    await log_audit(
-        "yassine_uncle_checked_stock_access",
-        admin_id,
-        "authorized" if body.authorized else "revoked",
-        user,
-        after={"company_id": DEFAULT_COMPANY_ID, "authorized": body.authorized},
-    )
-    return {"id": admin_id, "authorized": body.authorized}
-
-
-def yassine_uncle_stock_identity_key(product, size):
-    return f"{right_stock_product_key(product)}|{right_stock_size_key(size)}"
-
-
-def yassine_uncle_request_fingerprint(items):
-    normalized = sorted(
-        (
-            right_stock_product_key(item.product),
-            right_stock_size_key(item.size),
-            str(r2(item.verified_quantity)),
-        )
-        for item in items
-    )
-    return json.dumps(normalized, ensure_ascii=False, separators=(",", ":"))
-
-
-@api.post("/stock/yassine-uncle/update")
-async def update_yassine_uncle_checked_stock(
-    body: YassineUncleStockUpdateIn,
-    user=Depends(get_current_user),
-):
-    require_yassine_uncle_stock_access(user)
-
-    normalized_lines = []
-    seen = set()
-    for line in body.items:
-        key = yassine_uncle_stock_identity_key(line.product, line.size)
-        if key in seen:
-            raise HTTPException(422, "The same product and size can only appear once in a checked stock update")
-        seen.add(key)
-        normalized_lines.append(line)
-
-    company_context = active_company_id.set(DEFAULT_COMPANY_ID)
-    try:
-        existing = await db.stock_checked_updates.find_one(
-            {"idempotency_key": body.idempotency_key},
-            {"_id": 0},
-        )
-        if existing:
-            if existing.get("request_fingerprint") != yassine_uncle_request_fingerprint(normalized_lines):
-                raise HTTPException(409, "This idempotency key was already used with different stock quantities")
-            return {**existing, "already_applied": True}
-
-        initial_stocks = await listall("stock", limit=None)
-        matches = {}
-        for line in normalized_lines:
-            records = [
-                stock for stock in initial_stocks
-                if same_stock_identity(stock, line.product, line.size, DEFAULT_COMPANY_ID)
-            ]
-            matches[yassine_uncle_stock_identity_key(line.product, line.size)] = records
-
-        initial_ids = sorted({
-            stock["id"]
-            for records in matches.values()
-            for stock in records
-        })
-        async with StockLock(initial_ids):
-            existing = await db.stock_checked_updates.find_one(
-                {"idempotency_key": body.idempotency_key},
-                {"_id": 0},
-            )
-            if existing:
-                if existing.get("request_fingerprint") != yassine_uncle_request_fingerprint(normalized_lines):
-                    raise HTTPException(409, "This idempotency key was already used with different stock quantities")
-                return {**existing, "already_applied": True}
-
-            stocks = await listall("stock", limit=None)
-            movements_by_stock = await stock_movements_for_stock_ids(initial_ids)
-            report_items = []
-            for line in normalized_lines:
-                key = yassine_uncle_stock_identity_key(line.product, line.size)
-                records = [
-                    stock for stock in stocks
-                    if same_stock_identity(stock, line.product, line.size, DEFAULT_COMPANY_ID)
-                ]
-                if not records:
-                    created = await insert("stock", {
-                        "product": line.product,
-                        "size": line.size,
-                        "opening": 0,
-                        "threshold": 0,
-                    })
-                    records = [created]
-                    stocks.append(created)
-                    movements_by_stock[created["id"]] = []
-                elif matches[key] and sorted(stock["id"] for stock in records) != sorted(
-                    stock["id"] for stock in matches[key]
-                ):
-                    raise HTTPException(409, "Stock products changed while preparing the checked update")
-
-                primary = max(
-                    records,
-                    key=lambda item: (str(item.get("created_at") or ""), str(item.get("id") or "")),
-                )
-                previous_quantity = r2(sum(
-                    float(apply_stock_movements(
-                        dict(stock),
-                        movements_by_stock.get(stock["id"], []),
-                    )["current"])
-                    for stock in records
-                ))
-
-                targets = [(primary, r2(line.verified_quantity))]
-                targets.extend((stock, r2(0)) for stock in records if stock is not primary)
-                movement_ids = []
-                for stock, target_quantity in targets:
-                    current_quantity = float(apply_stock_movements(
-                        dict(stock),
-                        movements_by_stock.get(stock["id"], []),
-                    )["current"])
-                    delta = r2(target_quantity - current_quantity)
-                    if not delta:
-                        continue
-                    movement = await post_movement(
-                        stock,
-                        "adjustment_in" if delta > 0 else "adjustment_out",
-                        abs(delta),
-                        user,
-                        reason="Yassine Uncle checked stock update",
-                        reference=body.idempotency_key,
-                        notes=f"Physical stock count set to {target_quantity} for {stock['product']} {stock['size']}.",
-                        dedupe_key=f"yassine-uncle:{body.idempotency_key}:{stock['id']}",
-                        allow_negative=True,
-                        extra={"checked_update_idempotency_key": body.idempotency_key},
-                    )
-                    await log_audit(
-                        "stock_movement",
-                        movement["id"],
-                        "posted",
-                        user,
-                        after=movement,
-                        reason="Yassine Uncle checked stock update",
-                    )
-                    movements_by_stock.setdefault(stock["id"], []).append(movement)
-                    movement_ids.append(movement["id"])
-
-                report_items.append({
-                    "product": primary.get("product") or line.product,
-                    "size": primary.get("size") or line.size,
-                    "previous_quantity": previous_quantity,
-                    "verified_quantity": r2(line.verified_quantity),
-                    "movement_ids": movement_ids,
-                })
-
-            resulting_stocks = await listall("stock", sort=("product", 1), limit=None)
-            resulting_movements = await stock_movements_for_stock_ids([
-                stock["id"] for stock in resulting_stocks
-            ])
-            resulting_snapshot = {}
-            for stock in resulting_stocks:
-                quantity = r2(float(apply_stock_movements(
-                    dict(stock),
-                    resulting_movements.get(stock["id"], []),
-                )["current"]))
-                key = yassine_uncle_stock_identity_key(stock["product"], stock["size"])
-                resulting_snapshot[key] = r2(resulting_snapshot.get(key, 0) + quantity)
-            resulting_stock = [
-                {
-                    "product": stock["product"],
-                    "size": stock["size"],
-                    "quantity": resulting_snapshot[yassine_uncle_stock_identity_key(stock["product"], stock["size"])],
-                }
-                for stock in resulting_stocks
-            ]
-            resulting_stock = list({
-                (item["product"].casefold(), right_stock_size_key(item["size"])): item
-                for item in resulting_stock
-            }.values())
-
-            report_id = new_id()
-            checked_at = now_iso()
-            report = {
-                "id": report_id,
-                "company_id": DEFAULT_COMPANY_ID,
-                "company_name": "SUPERIQFOAM",
-                "checked_at": checked_at,
-                "checked_date": checked_at[:10],
-                "verifier_name": "Yassine Uncle",
-                "submitted_by_user_id": user.get("id", ""),
-                "submitted_by_name": worker_display_name(user),
-                "submitted_by_email": user.get("email", ""),
-                "items": report_items,
-                "resulting_stock": resulting_stock,
-                "idempotency_key": body.idempotency_key,
-                "request_fingerprint": yassine_uncle_request_fingerprint(normalized_lines),
-            }
-            await insert("stock_checked_updates", report)
-            await log_audit(
-                "stock_checked_update",
-                report_id,
-                "confirmed",
-                user,
-                after=report,
-                reason="Yassine Uncle checked stock update",
-            )
-            return {**report, "already_applied": False}
-    finally:
-        active_company_id.reset(company_context)
-
-
-@api.get("/stock/yassine-uncle/history")
-async def get_yassine_uncle_checked_stock_history(
-    checked_date: Optional[str] = None,
-    user=Depends(get_current_user),
-):
-    require_yassine_uncle_stock_access(user)
-    query = {}
-    if checked_date:
-        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", checked_date):
-            raise HTTPException(422, "Use a valid YYYY-MM-DD checked date")
-        query["checked_date"] = checked_date
-    reports = await listall(
-        "stock_checked_updates",
-        query,
-        sort=("checked_at", -1),
-        limit=500,
-    )
-    return {"reports": reports}
-
-
-@api.get("/stock/yassine-uncle/history/{report_id}")
-async def get_yassine_uncle_checked_stock_report(
-    report_id: str,
-    user=Depends(get_current_user),
-):
-    require_yassine_uncle_stock_access(user)
-    report = await db.stock_checked_updates.find_one({"id": report_id}, {"_id": 0})
-    if not report:
-        raise HTTPException(404, "Stock update report not found")
-    return report
-
-
-@api.delete("/stock/yassine-uncle/history/{report_id}")
-async def delete_yassine_uncle_checked_stock_report(
-    report_id: str,
-    user=Depends(get_current_user),
-):
-    require_yassine_uncle_stock_access(user)
-
-    company_context = active_company_id.set(DEFAULT_COMPANY_ID)
-    try:
-        report = await db.stock_checked_updates.find_one({"id": report_id}, {"_id": 0})
-        if not report:
-            raise HTTPException(404, "Stock update report not found")
-
-        movement_ids = sorted({
-            movement_id
-            for item in (report.get("items") or [])
-            for movement_id in (item.get("movement_ids") or [])
-            if movement_id
-        })
-        if movement_ids:
-            await db.stock_movements.delete_many({"id": {"$in": movement_ids}})
-            await db.audit_log.delete_many({
-                "entity": "stock_movement",
-                "entity_id": {"$in": movement_ids},
-            })
-
-        result = await db.stock_checked_updates.delete_one({"id": report_id})
-        if not result.deleted_count:
-            raise HTTPException(404, "Stock update report not found")
-
-        await log_audit(
-            "stock_checked_update",
-            report_id,
-            "permanently_deleted",
-            user,
-            before=report,
-            after={"deleted": True, "movement_ids_removed": movement_ids},
-            reason="Yassine Uncle checked stock history deleted",
-        )
-        return {"ok": True, "deleted": True, "movement_ids_removed": movement_ids}
-    finally:
-        active_company_id.reset(company_context)
-
-
 def right_stock_product_key(product):
     return re.sub(r"[^a-z0-9]", "", str(product or "").casefold())
 
@@ -10015,7 +10077,7 @@ def production_quantity_components(line):
 class DailyStockCountLine(BaseModel):
     product: str = Field(min_length=1, max_length=120)
     size: str = Field(min_length=1, max_length=80)
-    made_today: Optional[int] = Field(default=None, ge=0)
+    made_today: int = Field(default=0, ge=0)
     quantity: Optional[float] = Field(default=None, ge=0)
 
     @field_validator("made_today", "quantity")
@@ -10053,6 +10115,12 @@ class PcsOutEditIn(BaseModel):
 class PcsOutIn(BaseModel):
     production_date: str = Field(default_factory=today_str, pattern=r"^\d{4}-\d{2}-\d{2}$")
     quantity: int = Field(gt=0)
+    product: Optional[str] = None
+    size: Optional[str] = None
+    category: Optional[str] = None
+    stock_id: Optional[str] = None
+    record_id: Optional[str] = None
+    automatic: bool = False
 
     @field_validator("production_date")
     @classmethod
@@ -10084,12 +10152,10 @@ class DailyStockReconciliationIn(BaseModel):
 
 def daily_stock_count_specs(stock_items):
     specs = {}
-    for product, size in DAILY_STOCK_ENTRY_ITEMS:
+    for product, size, _quantity in RIGHT_STOCK_UPDATE_ITEMS:
         canonical_product = right_stock_canonical_product(product)
         key = daily_stock_identity_key(canonical_product, size)
         specs.setdefault(key, {"product": canonical_product, "size": size, "records": []})
-    white_drum_key = daily_stock_identity_key("White Drum", "1000L")
-    specs[white_drum_key] = {"product": "White Drum", "size": "1000L", "records": []}
     for stock in stock_items:
         product = right_stock_canonical_product(stock.get("product"))
         size = str(stock.get("size") or "").strip()
@@ -10128,24 +10194,28 @@ def daily_stock_movement_summary(movements):
 def pcs_out_daily_totals(records):
     legacy_totals = {}
     daily_aggregates = {}
+    automatic_totals = {}
     for record in records:
         report_date = record.get("production_date") or record.get("date")
         if not report_date:
             continue
         quantity = int(record.get("quantity") or 0)
-        if record.get("record_type") == "automatic_stock_shortage" or record.get("automatic"):
-            continue
         if record.get("record_type") == "daily_aggregate":
             daily_aggregates[report_date] = quantity
+        elif record.get("record_type") == "automatic_stock_shortage" or record.get("automatic"):
+            automatic_totals[report_date] = automatic_totals.get(report_date, 0) + quantity
         else:
             legacy_totals[report_date] = legacy_totals.get(report_date, 0) + quantity
     result = {}
-    for report_date in legacy_totals.keys() | daily_aggregates.keys():
+    for report_date in legacy_totals.keys() | daily_aggregates.keys() | automatic_totals.keys():
         manual = daily_aggregates.get(report_date)
         if manual is not None:
-            result[report_date] = manual
+            result[report_date] = manual + automatic_totals.get(report_date, 0)
         else:
-            result[report_date] = legacy_totals.get(report_date, 0)
+            result[report_date] = (
+                automatic_totals.get(report_date, 0)
+                or legacy_totals.get(report_date, 0)
+            )
     return result
 
 
@@ -10275,6 +10345,8 @@ async def get_daily_stock_reconciliation(user, report_date=None):
     try:
         selected_date = report_date or today_str()
         _validate_grv_date(selected_date)
+        if selected_date != today_str():
+            raise HTTPException(400, "Daily stock reconciliation is available for today only")
         return await daily_stock_reconciliation_data(selected_date)
     finally:
         active_company_id.reset(company_context)
@@ -10573,6 +10645,7 @@ async def confirm_outgoing_deduction(body: StockOutgoingDeductionIn, user=Depend
         active_company_id.reset(company_context)
 
 
+@api.get("/stock/pcs-out")
 async def get_pcs_out(user, production_date=None):
     company_id = user.get("_active_company_id") or user.get("company_id")
     if company_id not in {profile["id"] for profile in COMPANY_PROFILES}:
@@ -10592,6 +10665,12 @@ async def get_pcs_out(user, production_date=None):
             "production_date": selected_date,
             "quantity": pcs_out_daily_totals(records).get(selected_date, 0),
         }
+        automatic_records = [
+            record for record in records
+            if record.get("record_type") == "automatic_stock_shortage" or record.get("automatic")
+        ]
+        if automatic_records:
+            result["records"] = sorted(automatic_records, key=lambda record: record.get("id", ""))
         return result
     finally:
         active_company_id.reset(company_context)
@@ -10820,8 +10899,8 @@ async def update_daily_stock_reconciliation(
         raise HTTPException(403, "Daily stock reconciliation is only available in SuperIQFoam")
     require_global_owner(user)
     _validate_grv_date(body.report_date)
-    if body.report_date > today_str():
-        raise HTTPException(400, "A production date cannot be in the future")
+    if body.report_date != today_str():
+        raise HTTPException(400, "Daily stock reconciliation is available for today only")
 
     company_context = active_company_id.set(DEFAULT_COMPANY_ID)
     try:
@@ -10867,29 +10946,41 @@ async def update_daily_stock_reconciliation(
                 daily_stock_identity_key(line.get("product"), line.get("size")): line
                 for line in (before_record or {}).get("counts", [])
             }
+            daily_entry_conflicts = [
+                {
+                    "product": line.product,
+                    "size": line.size,
+                    "quantity": line.made_today,
+                }
+                for line in body.counts
+                if line.made_today > 0
+                and production_quantity_components(previous_counts.get(
+                    daily_stock_identity_key(line.product, line.size), {},
+                ))[1] > 0
+            ]
+            if daily_entry_conflicts:
+                raise HTTPException(409, {
+                    "message": "These products already have a Stock Entry for this production date. "
+                               "Do not enter the same production in Compile Stock.",
+                    "conflicts": daily_entry_conflicts,
+                })
             changed_count = 0
             duplicate_records_zeroed = 0
             created_count = 0
             saved_counts = []
             for spec in specs:
                 key = daily_stock_identity_key(spec["product"], spec["size"])
-                submitted_quantity = submitted[key].quantity
-                previous_quantity = previous_counts.get(key, {}).get("quantity")
                 target_quantity = (
-                    r2(submitted_quantity)
-                    if submitted_quantity is not None
-                    else r2(previous_quantity) if previous_quantity is not None else None
+                    r2(submitted[key].quantity)
+                    if submitted[key].quantity is not None else None
                 )
+                target_compile_quantity = r2(submitted[key].made_today)
                 _previous_compile_quantity, daily_entry_quantity, previous_total_quantity = (
                     production_quantity_components(previous_counts.get(key, {}))
                 )
-                target_daily_entry_quantity = (
-                    daily_entry_quantity
-                    if submitted[key].made_today is None
-                    else r2(submitted[key].made_today)
+                target_total_quantity = (
+                    target_compile_quantity or daily_entry_quantity
                 )
-                target_compile_quantity = r2(_previous_compile_quantity)
-                target_total_quantity = r2(target_compile_quantity + target_daily_entry_quantity)
                 records = spec["records"]
                 before_quantity = sum(
                     float(apply_stock_movements(
@@ -10944,7 +11035,7 @@ async def update_daily_stock_reconciliation(
                     changed_count += 1
 
                 physical_adjustment = 0.0
-                if submitted_quantity is not None and target_quantity is not None:
+                if target_quantity is not None:
                     stock_targets = (
                         [(primary, target_quantity)]
                         + [(stock, 0) for stock in records if stock is not primary]
@@ -10989,7 +11080,7 @@ async def update_daily_stock_reconciliation(
                     "size": spec["size"],
                     "made_today": target_total_quantity,
                     "compile_made_today": target_compile_quantity,
-                    "daily_entry_quantity": target_daily_entry_quantity,
+                    "daily_entry_quantity": daily_entry_quantity,
                     "quantity": target_quantity,
                     "book_quantity_before": r2(before_quantity),
                     "adjustment": physical_adjustment,
@@ -10997,7 +11088,6 @@ async def update_daily_stock_reconciliation(
                 })
 
             record_data = {
-                "company_id": company_id,
                 "report_date": body.report_date,
                 "counts": saved_counts,
                 "adjusted_items": changed_count,
@@ -18039,11 +18129,8 @@ async def dashboard(
     period: str = "month",
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
-    profit_formula: str = "papa",
     user=Depends(get_current_user),
 ):
-    if profit_formula not in ("papa", "zuny"):
-        raise HTTPException(422, "profit_formula must be papa or zuny")
     (period_start, period_end), (previous_start, previous_end) = dashboard_period_ranges(
         period, start_date, end_date,
     )
@@ -18060,18 +18147,14 @@ async def dashboard(
     )
     if period == "custom":
         financial_tasks = [
-            asyncio.create_task(dashboard_financial_period(
-                *bounds, user=user, profit_formula=profit_formula,
-            ))
+            asyncio.create_task(dashboard_financial_period(*bounds, user=user))
             for bounds in financial_ranges
         ]
         financial_batch_task = None
     else:
         financial_tasks = None
         financial_batch_task = asyncio.create_task(
-            dashboard_financial_periods(
-                financial_ranges, user=user, profit_formula=profit_formula,
-            ),
+            dashboard_financial_periods(financial_ranges, user=user),
         )
     fleet_filters = vehicle_operational_filters()
     active_order_vehicle_filter = fleet_filters["orders"]
@@ -19464,6 +19547,23 @@ async def _raw_inventory_target(line, is_chemical, create=False):
         return "chemical_inventory", created
     category = _raw_inventory_category(line.get("category"))
     size = (line.get("size") or "").strip()
+    default_key = _company_inventory_default_key({
+        "name": product,
+        "category": category,
+        "unit": unit_value,
+    })
+    if default_key and (active_company_id.get() or DEFAULT_COMPANY_ID) == DEFAULT_COMPANY_ID:
+        target = await db.company_inventory.find_one(
+            {"system_default_key": default_key}, {"_id": 0},
+        )
+        if target or not create:
+            return "company_inventory", target
+        await ensure_superiqfoam_default_inventory()
+        target = await db.company_inventory.find_one(
+            {"system_default_key": default_key}, {"_id": 0},
+        )
+        if target:
+            return "company_inventory", target
     identity = _raw_inventory_identity({
         **line, "product": product, "category": category, "size": size, "unit": unit_value,
     })
@@ -19529,6 +19629,8 @@ async def _apply_raw_grv(grv, user, direction, *, allow_negative=False, allow_mi
                 raise HTTPException(409, f"Inventory item no longer exists: {entry['line']['product']}")
         if collection == "chemical_inventory":
             field = "count"
+        elif target.get("available_qty") is not None:
+            field = "available_qty"
         elif target.get("daily_remaining_quantity") is not None:
             field = "daily_remaining_quantity"
         else:
@@ -19608,26 +19710,31 @@ async def rebuild_superiqfoam_company_inventory(user):
         item async for item in db.company_inventory.find({}, {"_id": 0})
     ]
     existing_by_identity = {}
+    existing_defaults = {}
     for item in existing_items:
         existing_by_identity.setdefault(_raw_inventory_identity(item), item)
+        default_key = _company_inventory_default_key(item)
+        if default_key:
+            existing_defaults[default_key] = item
 
     user_name = user.get("name") or user.get("username") or ""
-    rebuilt_ids = set()
+    rebuilt_ids = {item["id"] for item in existing_defaults.values()}
     identity_to_id = {}
     for identity, entry in inventory_totals.items():
-        existing = existing_by_identity.get(identity)
+        default_key = _company_inventory_default_key(entry["line"])
+        existing = existing_defaults.get(default_key) if default_key else None
+        existing = existing or existing_by_identity.get(identity)
         item_id = existing["id"] if existing else new_id()
         identity_to_id[identity] = item_id
         rebuilt_ids.add(item_id)
         quantity = round(entry["quantity"], 4)
         item_data = {
-            "name": entry["line"]["product"],
-            "category": entry["line"]["category"],
             "size": entry["line"]["size"],
             "packaging": "",
             "packages": 0,
             "units_per_package": 0,
             "loose_units": quantity,
+            "available_qty": quantity,
             "unit": entry["line"]["unit"],
             "notes": "Rebuilt from confirmed GRVs",
             "stock_reference_quantity": quantity,
@@ -19636,6 +19743,23 @@ async def rebuild_superiqfoam_company_inventory(user):
             "created_by": user["id"],
             "created_by_name": user_name,
         }
+        if default_key and existing:
+            item_data.update({
+                "name": existing["name"],
+                "category": existing["category"],
+                "size": existing.get("size", ""),
+                "unit": existing.get("unit", entry["line"]["unit"]),
+                "aliases": existing.get("aliases", []),
+                "system_default_key": default_key,
+                "is_default": True,
+                "is_locked_name": True,
+                "reference_cost_key": existing.get("reference_cost_key"),
+            })
+        else:
+            item_data.update({
+                "name": entry["line"]["product"],
+                "category": entry["line"]["category"],
+            })
         if existing:
             await update_doc("company_inventory", item_id, item_data)
         else:
@@ -22951,10 +23075,7 @@ def build_financial_report(start, end, mode, *, invoices, payments, linked_payme
                            stock_value_zone2_status="available",
                            chemical_stock_value=Decimal("0"),
                            chemical_stock_value_unvalued_count=0,
-                           chemical_stock_value_status="available",
-                           profit_formula="papa"):
-    if profit_formula not in ("papa", "zuny"):
-        raise ValueError("profit_formula must be papa or zuny")
+                           chemical_stock_value_status="available"):
     invoices = unique_financial_records(invoices)
     payments = unique_financial_records(payments)
     linked_payments = unique_financial_records(linked_payments)
@@ -23394,7 +23515,7 @@ def build_financial_report(start, end, mode, *, invoices, payments, linked_payme
     # participate in the official OWNER PROFIT deduction.
     total_expenses = r2(expense_total + salary_total + grv_total)
     reported_sales = None if sales_history_unverifiable_count else revenue
-    papa_profit = owner_actual_profit(
+    final_profit = owner_actual_profit(
         outstanding=pending_total,
         payments_received=payment_total,
         stock_value=stock_value_zone2 if stock_value_available else None,
@@ -23403,23 +23524,7 @@ def build_financial_report(start, end, mode, *, invoices, payments, linked_payme
         grv=grv_total,
         salaries=salary_total,
     )
-    zuny_profit = owner_actual_profit(
-        outstanding=pending_total,
-        payments_received=payment_total,
-        stock_value=Decimal("0"),
-        sales=reported_sales,
-        expenses=expense_total,
-        grv=grv_total,
-        salaries=salary_total,
-    )
-    final_profit = zuny_profit if profit_formula == "zuny" else papa_profit
     profit_margin = owner_profit_margin(final_profit, reported_sales)
-    formula_label = "Formula Zuny" if profit_formula == "zuny" else "Formula Papa"
-    formula_text = (
-        "OWNER PROFIT = OUTSTANDING BALANCES + PAYMENTS RECEIVED - SALES - EXPENSES - GRV - SALARIES"
-        if profit_formula == "zuny"
-        else "OWNER PROFIT = OUTSTANDING BALANCES + PAYMENTS RECEIVED + STOCK VALUE - SALES - EXPENSES - GRV - SALARIES"
-    )
     if final_profit is None:
         unavailable_reasons = []
         if sales_history_unverifiable_count:
@@ -23428,13 +23533,16 @@ def build_financial_report(start, end, mode, *, invoices, payments, linked_payme
             unavailable_reasons.append("historical outstanding balance is unverifiable")
         if payment_total is None:
             unavailable_reasons.append("Payments Received history is incomplete")
-        if profit_formula == "papa" and not stock_value_available:
+        if not stock_value_available:
             unavailable_reasons.append("Zone 2 stock value is restricted or incomplete")
         if grv_manual_review_rows:
             unavailable_reasons.append("confirmed GRV totals require manual review")
-        profit_status = f"{formula_label} OWNER PROFIT unavailable: {', '.join(unavailable_reasons)}."
+        profit_status = f"OWNER PROFIT unavailable: {', '.join(unavailable_reasons)}."
     else:
-        profit_status = f"{formula_label} OWNER PROFIT: {formula_text.removeprefix('OWNER PROFIT = ')}."
+        profit_status = (
+            "OWNER PROFIT: Outstanding Balances + Payments Received + Stock Value "
+            "- Sales - Expenses - GRV - Salaries."
+        )
 
     daily = {}
     for offset in range((end - start).days + 1):
@@ -23516,18 +23624,12 @@ def build_financial_report(start, end, mode, *, invoices, payments, linked_payme
             "owner_profit": final_profit,
             "final_profit": final_profit,
             "profit_status": profit_status,
-            "profit_formula_key": profit_formula,
-            "profit_formula_label": formula_label,
-            "profit_formula": formula_text,
-            "owner_profit_papa": papa_profit,
-            "owner_profit_zuny": zuny_profit,
-            "owner_profit_margin_papa": owner_profit_margin(papa_profit, reported_sales),
-            "owner_profit_margin_zuny": owner_profit_margin(zuny_profit, reported_sales),
+            "profit_formula": "OWNER PROFIT = OUTSTANDING BALANCES + PAYMENTS RECEIVED + STOCK VALUE - SALES - EXPENSES - GRV - SALARIES",
             "overlap_note": "Sales and outstanding balances may overlap because outstanding balances are unpaid portions of invoices already included in sales.",
             "historical_cost_unavailable_count": len(unavailable_rows),
         },
         "accounting_notes": [
-            f"{formula_label}: {formula_text.replace(' - ', ' − ')}.",
+            "OWNER PROFIT = Outstanding Balances + Payments Received + Stock Value − Sales − Expenses − GRV − Salaries.",
             "Sales include both standard and Express Website invoices; opening balances are excluded from Sales and included in outstanding BLN when still due.",
             "Outstanding Balance is reconstructed at the selected period end. If invoice/payment history is incomplete, it is marked unavailable rather than replaced with today's balance.",
             "Zone 2 stock value uses current ledger quantities and active, confirmed selling prices for the selected company. Price history is not available for a historical stock valuation.",
@@ -23557,13 +23659,10 @@ async def get_financial_report(
     company_id: Optional[str] = None,
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
-    profit_formula: str = "papa",
     user=Depends(get_current_user),
 ):
     if mode not in ("expenses_only", "full_production_cost"):
         raise HTTPException(422, "Mode must be expenses_only or full_production_cost")
-    if profit_formula not in ("papa", "zuny"):
-        raise HTTPException(422, "profit_formula must be papa or zuny")
     if period == "custom":
         try:
             start = date.fromisoformat(str(start_date or ""))
@@ -23659,7 +23758,6 @@ async def get_financial_report(
             chemical_stock_value=chemical_value["value"],
             chemical_stock_value_unvalued_count=chemical_value["unvalued_count"],
             chemical_stock_value_status=chemical_value["status"],
-            profit_formula=profit_formula,
         )
 
     try:
@@ -23685,6 +23783,52 @@ async def get_financial_report(
     return report
 
 
+@api.get("/reports/performance")
+async def get_performance_report(
+    start_date: str,
+    end_date: str,
+    company_id: Optional[str] = None,
+    user=Depends(get_current_user),
+):
+    report_company_id = financial_report_company(user, company_id)
+    if report_company_id != DEFAULT_COMPANY_ID:
+        raise HTTPException(403, "The Performance Report is available only for SUPERIQFOAM")
+    report_user = {**user, "_active_company_id": report_company_id}
+    company_context = active_company_id.set(report_company_id)
+    try:
+        financial = await get_financial_report(
+            period="custom",
+            mode="expenses_only",
+            company_id=report_company_id,
+            start_date=start_date,
+            end_date=end_date,
+            user=report_user,
+        )
+        session = await client.start_session()
+        async with session:
+            async with session.start_transaction():
+                session_token = active_mongo_session.set(session)
+                try:
+                    require_company_inventory_access(report_user, read_only=True)
+                    require_chemical_access(report_user)
+                    company_items = await get_company_inventory(user=report_user)
+                    chemical_items = await get_chemical_inventory(user=report_user)
+                    stock_items = await get_stock(user=report_user)
+                    reference_versions = await list_reference_unit_cost_versions()
+                    stock_ready_pcs = sum(
+                        (max(Decimal("0"), D(row.get("current", 0))) for row in stock_items),
+                        Decimal("0"),
+                    )
+                    return build_performance_report(
+                        financial, company_items, chemical_items, financial["start"], financial["end"],
+                        stock_ready_pcs, reference_versions,
+                    )
+                finally:
+                    active_mongo_session.reset(session_token)
+    finally:
+        active_company_id.reset(company_context)
+
+
 @api.get("/reports/financial/export.xlsx")
 async def export_financial_report(
     period: str = "monthly",
@@ -23693,7 +23837,6 @@ async def export_financial_report(
     company_id: Optional[str] = None,
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
-    profit_formula: str = "papa",
     user=Depends(get_current_user),
 ):
     report = await get_financial_report(
@@ -23703,7 +23846,6 @@ async def export_financial_report(
         company_id=company_id,
         start_date=start_date,
         end_date=end_date,
-        profit_formula=profit_formula,
         user=user,
     )
     selected_company_id = report["company_id"]
@@ -23952,7 +24094,6 @@ def dashboard_financial_totals(
     zone2_stock=None,
     zone2_stock_status="restricted",
     zone2_stock_unpriced_count=0,
-    profit_formula="papa",
 ):
     start_date = date.fromisoformat(str(start)[:10])
     end_date = date.fromisoformat(str(end)[:10])
@@ -23997,7 +24138,6 @@ def dashboard_financial_totals(
         zone2_stock=zone2_stock,
         zone2_stock_status=zone2_stock_status,
         zone2_stock_unpriced_count=zone2_stock_unpriced_count,
-        profit_formula=profit_formula,
     )
     return {
         "total_invoiced": None if sales_unverified_count else issued_total,
@@ -24040,10 +24180,7 @@ def profit_from_records(
     zone2_stock=None,
     zone2_stock_status="restricted",
     zone2_stock_unpriced_count=0,
-    profit_formula="papa",
 ):
-    if profit_formula not in ("papa", "zuny"):
-        raise ValueError("profit_formula must be papa or zuny")
     start_date = date.fromisoformat(str(since)[:10])
     end_date = date.fromisoformat(str(until)[:10]) if until else None
 
@@ -24176,7 +24313,7 @@ def profit_from_records(
             profit_unavailable_reasons.append(f"Historical Outstanding: {detail}")
         else:
             profit_excluded_reasons.append(f"Outstanding Balances: {detail}")
-    if profit_formula == "papa" and zone2_stock_status != "available":
+    if zone2_stock_status != "available":
         detail = (
             f"{zone2_stock_unpriced_count} Zone 2 stock item(s) without an active confirmed selling price were omitted"
             if zone2_stock_unpriced_count
@@ -24221,7 +24358,7 @@ def profit_from_records(
     restricted_inputs = []
     if outstanding_status == "restricted":
         restricted_inputs.append("Outstanding Balances")
-    if profit_formula == "papa" and zone2_stock_status == "restricted":
+    if zone2_stock_status == "restricted":
         restricted_inputs.append("Zone 2 Stock Value")
     if restricted_inputs:
         actual_profit = None
@@ -24235,9 +24372,7 @@ def profit_from_records(
         actual_profit = owner_actual_profit(
             outstanding=outstanding if outstanding is not None else Decimal("0"),
             payments_received=revenue_known_total,
-            stock_value=(
-                zone2_stock if zone2_stock is not None else Decimal("0")
-            ) if profit_formula == "papa" else Decimal("0"),
+            stock_value=zone2_stock if zone2_stock is not None else Decimal("0"),
             sales=sales_component,
             expenses=expense_total,
             grv=grv_total,
@@ -24302,24 +24437,13 @@ def profit_from_records(
             else "unavailable"
         ),
         "owner_profit_margin": profit_margin,
-        "profit_formula_key": profit_formula,
-        "profit_formula_label": "Formula Zuny" if profit_formula == "zuny" else "Formula Papa",
         "label": (
-            (
-                "OWNER PROFIT — Outstanding Balances + Payments Received "
-                "- Sales - Expenses - GRV - Salaries"
-                if profit_formula == "zuny"
-                else "OWNER PROFIT — Outstanding Balances + Payments Received + Stock Value "
-                "- Sales - Expenses - GRV - Salaries"
-            )
+            "OWNER PROFIT — Outstanding Balances + Payments Received + Stock Value "
+            "- Sales - Expenses - GRV - Salaries"
             if actual_profit is not None
             else "OWNER PROFIT unavailable because one or more required inputs are restricted"
         ),
-        "basis": (
-            "invoice dates, month-end outstanding balance, expense dates, buying dates, salary period & GRV receipt dates"
-            if profit_formula == "zuny"
-            else "invoice dates, month-end outstanding balance, current Zone 2 stock at selling price, expense dates, buying dates, salary period & GRV receipt dates"
-        ),
+        "basis": "invoice dates, month-end outstanding balance, current Zone 2 stock at selling price, expense dates, buying dates, salary period & GRV receipt dates",
     }
 
 async def dashboard_vehicle_licence_alerts(today):
@@ -24520,7 +24644,7 @@ async def dashboard_invoice_outstanding_by_id(invoices):
         )
     return balances
 
-async def dashboard_financial_periods(periods, user=None, profit_formula="papa"):
+async def dashboard_financial_periods(periods, user=None):
     unique_periods = sorted({tuple(period) for period in periods})
     starts = [date.fromisoformat(bounds[0]) for bounds in unique_periods]
     ends = [date.fromisoformat(bounds[1]) for bounds in unique_periods]
@@ -24599,7 +24723,6 @@ async def dashboard_financial_periods(periods, user=None, profit_formula="papa")
                 zone2_stock_unpriced_count=contexts[
                     date.fromisoformat(period[1])
                 ]["stock_value"].get("unpriced_count", 0),
-                profit_formula=profit_formula,
             )
             if user is not None else dashboard_financial_totals(
                 period[0],
@@ -24616,7 +24739,6 @@ async def dashboard_financial_periods(periods, user=None, profit_formula="papa")
                 salary_resolved_piecework_count=salaries_by_period[period].get(
                     "resolved_piecework_reference_count", 0,
                 ),
-                profit_formula=profit_formula,
             )
         )
         for period in unique_periods
@@ -24630,7 +24752,7 @@ async def dashboard_completed_orders_in_period(start, end):
     )
     return len({record["id"] for record in records if record.get("id")})
 
-async def dashboard_financial_period(start, end, user=None, profit_formula="papa"):
+async def dashboard_financial_period(start, end, user=None):
     bounds = date.fromisoformat(str(start)[:10]), date.fromisoformat(str(end)[:10])
     invoices, payments, expenses, vehicle_records, buyings, grvs, salaries = await asyncio.gather(
         financial_period_records(
@@ -24693,7 +24815,6 @@ async def dashboard_financial_period(start, end, user=None, profit_formula="papa
         zone2_stock_unpriced_count=(
             context["stock_value"].get("unpriced_count", 0) if context else 0
         ),
-        profit_formula=profit_formula,
     )
 
 async def load_profit_records():
@@ -25362,69 +25483,10 @@ class AssistantOrderSubmitIn(BaseModel):
 
 
 ASSISTANT_CHAT_SYSTEM_MESSAGE = (
-    "You are a helpful conversational assistant. Reply in the same language as the user. "
-    "Be clear, direct, and honest about uncertainty. You can explain the verified, read-only OWNER PROFIT "
-    "summary supplied in the system context, but do not claim access to other live ERP data or the ability "
-    "to perform actions or modify records."
+    "You are a helpful conversational assistant. Always reply in English, regardless of the language used by the user. "
+    "Be clear, direct, and honest about uncertainty. You do not have access to this company's ERP, "
+    "cannot look up live business data, and cannot perform actions or modify records. Do not claim otherwise."
 )
-
-ASSISTANT_PROFIT_QUERY_RE = re.compile(
-    r"\b(?:owner\s+profit|profit|profitto|profitti|utile|utili|guadagno|guadagni|"
-    r"margin|margine|margini|redditivita)\b",
-    re.IGNORECASE,
-)
-
-
-async def _assistant_owner_profit_context(user):
-    current_date = today_str()
-    report = await get_financial_report(
-        period="custom",
-        start_date=f"{current_date[:7]}-01",
-        end_date=current_date,
-        mode="expenses_only",
-        user=user,
-    )
-    summary = report["summary"]
-    values = {
-        "period": {"start": report["start"], "end": report["end"]},
-        "currency": "ZAR",
-        "formula": summary["profit_formula"],
-        "inputs": {
-            "outstanding_balances": summary["pending_payments"],
-            "payments_received": summary["payments_received"],
-            "zone_2_stock_value_at_current_selling_prices": summary["stock_value_zone2"],
-            "sales": summary["total_invoices"],
-            "business_and_fleet_expenses": summary["expenses"],
-            "grv": summary["grv"],
-            "calculated_salaries": summary["salaries"],
-        },
-        "owner_profit": summary["owner_profit"],
-        "profit_margin_percent": summary["owner_profit_margin"],
-        "profit_status": summary["profit_status"],
-        "input_status": {
-            "sales": summary["sales_status"],
-            "payments_received": summary["payments_received_status"],
-            "outstanding_balances": summary["historical_outstanding_status"],
-            "zone_2_stock_value": summary["stock_value_zone2_status"],
-            "unpriced_zone_2_stock_items": summary["stock_value_zone2_unpriced_count"],
-            "grvs_requiring_manual_review": summary["grv_manual_review_count"],
-        },
-        "accounting_notes": [
-            "Stock value uses current Zone 2 quantities and confirmed selling prices, not a historical valuation.",
-            "Sales include Standard and Express invoices; opening balances are excluded from sales.",
-            "Buying records are not deducted separately to avoid double-counting amounts transferred to GRVs.",
-            "COGS and chemical inventory value are not part of this OWNER PROFIT formula.",
-            "Outstanding balances can overlap with sales because they are unpaid invoice amounts; this overlap is intentional.",
-        ],
-    }
-    return (
-        "Verified OWNER PROFIT report data for the current month-to-date follows as JSON. "
-        "Use these exact values to explain the calculation, list every input with its amount, "
-        "show the formula and result, and mention the report period. If any value is null or "
-        "a status is incomplete/restricted, explain that instead of estimating it. "
-        "Do not invent values or substitute other periods.\n"
-        + json.dumps(values, ensure_ascii=False, default=str)
-    )
 
 
 @api.post("/assistant/chat")
@@ -25438,10 +25500,6 @@ async def assistant_chat(body: AssistantIn, user=Depends(get_current_user)):
     except AssistantGatewayError as error:
         raise HTTPException(503, str(error)) from error
 
-    system_message = ASSISTANT_CHAT_SYSTEM_MESSAGE
-    if ASSISTANT_PROFIT_QUERY_RE.search(text):
-        system_message += "\n\n" + await _assistant_owner_profit_context(user)
-
     session_id = body.session_id
     history = []
     if session_id:
@@ -25454,7 +25512,7 @@ async def assistant_chat(body: AssistantIn, user=Depends(get_current_user)):
         history.reverse()
 
     messages = [
-        {"role": "system", "content": system_message},
+        {"role": "system", "content": ASSISTANT_CHAT_SYSTEM_MESSAGE},
         *[
             {"role": item["role"], "content": item.get("content", "")}
             for item in history
@@ -26805,28 +26863,6 @@ async def get_daily_prod(
             "monthly_chemical_sheets", {"id": {"$regex": id_pattern}},
         )
     merged_rows = merge_monthly_sheet_production(daily_records, monthly_sheets)
-    covered_piece_dates = [
-        (
-            record.get("period_start") or record.get("date", ""),
-            record.get("period_end") or record.get("date", ""),
-        )
-        for record in merged_rows
-    ]
-    for pieces in pieces_report["rows"]:
-        report_date = pieces["date"]
-        if not pieces["stock_received"] and not pieces["pcs_out"]:
-            continue
-        if any(start <= report_date <= end for start, end in covered_piece_dates):
-            continue
-        merged_rows.append({
-            "id": f"piece-production:{report_date}",
-            "date": report_date,
-            "blocks": [],
-            "total_blocks": 0,
-            "notes": "",
-            "source": "piece_production",
-        })
-    merged_rows.sort(key=lambda row: (row.get("date") or "", row.get("id") or ""), reverse=True)
     total = len(merged_rows)
     selected_rows = merged_rows if page is None else merged_rows[(page - 1) * page_size:page * page_size]
 
@@ -27330,7 +27366,6 @@ async def seed():
 
     for coll, keys, kw in (("payments", "idempotency_key", {"unique": True, "sparse": True}),
                            ("stock_movements", "dedupe_key", {"unique": True, "sparse": True}),
-                           ("stock_checked_updates", "idempotency_key", {"unique": True, "sparse": True}),
                            ("expenses", "source_key", {"unique": True, "sparse": True}),
                            ("invoices", [("google_sheets_spreadsheet_id", 1), ("google_sheets_source_row_id", 1)], {"unique": True, "sparse": True}),
                            ("payments", [("google_sheets_spreadsheet_id", 1), ("google_sheets_source_row_id", 1)], {"unique": True, "sparse": True}),
@@ -27346,6 +27381,25 @@ async def seed():
         except Exception as e:
             logging.warning(f"Index on {coll} not created: {e}")
     await db.audit_log.create_index([("company_id", 1), ("entity", 1), ("entity_id", 1)])
+    await create_company_unique_index(
+        db.company_inventory,
+        "system_default_key",
+        unique=True,
+        partialFilterExpression={"system_default_key": {"$type": "string"}},
+        name="company_inventory_system_default_once",
+    )
+    await create_company_unique_index(
+        db.company_inventory_name_claims,
+        "normalized_name",
+        unique=True,
+        name="company_inventory_name_claim_once",
+    )
+    await create_company_unique_index(
+        db.reference_unit_costs,
+        "version",
+        unique=True,
+        name="reference_unit_cost_version_once",
+    )
 
 async def initialize_company_profiles():
     for profile in COMPANY_PROFILES:
@@ -27775,43 +27829,38 @@ async def on_startup():
             "Local recovery mode enabled; database initialization and background jobs are skipped"
         )
         return
-    tasks = startup_task_states()
-    logging.warning("Startup task switches: %s", tasks)
-    if tasks["startup_setup"]:
-        startup_company = active_company_id.set(DEFAULT_COMPANY_ID)
-        try:
-            await seed()
-        finally:
-            active_company_id.reset(startup_company)
-        try:
-            await initialize_multi_company()
-        except OperationFailure as error:
-            logging.warning("Multi-company initialization incomplete (index or setup conflict): %s", error)
-    if tasks["legacy_migration"]:
-        legacy_migration_task = asyncio.create_task(run_legacy_migration_in_background())
-    if tasks["startup_setup"]:
-        try:
-            await initialize_workflow_indexes()
-        except OperationFailure as error:
-            logging.warning("Workflow indexes not fully created: %s", error)
-        try:
-            await create_startup_feed_indexes()
-        except OperationFailure as error:
-            logging.warning("Notification/intercompany indexes not fully created: %s", error)
-    if tasks["reminders"]:
-        fleet_notification_scheduler_task = asyncio.create_task(
-            scheduled_fleet_notification_loop()
-        )
-        calendar_reminder_scheduler_task = asyncio.create_task(
-            scheduled_calendar_reminder_loop()
-        )
-    if tasks["delivery_note_cleanup"]:
-        invoiced_delivery_note_cleanup_task = asyncio.create_task(
-            scheduled_invoiced_delivery_note_cleanup_loop()
-        )
-    if not tasks["scheduled_backups"]:
-        logging.warning("Scheduled backups are switched off (ERP_ENABLE_SCHEDULED_BACKUPS is not true)")
-        return
+    startup_company = active_company_id.set(DEFAULT_COMPANY_ID)
+    try:
+        await seed()
+    finally:
+        active_company_id.reset(startup_company)
+    try:
+        await initialize_multi_company()
+    except OperationFailure as error:
+        logging.warning("Multi-company initialization incomplete (index or setup conflict): %s", error)
+    startup_company = active_company_id.set(DEFAULT_COMPANY_ID)
+    try:
+        await ensure_superiqfoam_default_inventory()
+    finally:
+        active_company_id.reset(startup_company)
+    legacy_migration_task = asyncio.create_task(run_legacy_migration_in_background())
+    try:
+        await initialize_workflow_indexes()
+    except OperationFailure as error:
+        logging.warning("Workflow indexes not fully created: %s", error)
+    try:
+        await create_startup_feed_indexes()
+    except OperationFailure as error:
+        logging.warning("Notification/intercompany indexes not fully created: %s", error)
+    fleet_notification_scheduler_task = asyncio.create_task(
+        scheduled_fleet_notification_loop()
+    )
+    calendar_reminder_scheduler_task = asyncio.create_task(
+        scheduled_calendar_reminder_loop()
+    )
+    invoiced_delivery_note_cleanup_task = asyncio.create_task(
+        scheduled_invoiced_delivery_note_cleanup_loop()
+    )
     status = backup_runtime_status()
     if status["configured"] and status["tools_available"]:
         backup_scheduler_task = asyncio.create_task(scheduled_backup_loop(

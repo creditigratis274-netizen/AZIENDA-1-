@@ -353,7 +353,7 @@ export default function Assistant() {
 
   return (
     <div>
-      <PageHeader title="AI Chat" subtitle="Chat testuale, ordini e spiegazione OWNER PROFIT con i valori del mese corrente." />
+      <PageHeader title="AI Chat" subtitle="Chat testuale e ordini." />
       <div className={`grid min-h-[65vh] gap-4 ${showDraftPreview
         ? "lg:grid-cols-[220px_minmax(0,1.5fr)_minmax(280px,0.85fr)]"
         : orderMode
@@ -539,7 +539,7 @@ export default function Assistant() {
                 <p className="mt-1 text-sm text-slate-500">
                   {orderMode
                     ? "Descrivi l’ordine con parole tue: cliente, prodotti, quantità e destinazione. Puoi correggere i dettagli prima di confermare."
-                    : "Scrivi una domanda per iniziare una conversazione, ad esempio: “Spiegami l’OWNER PROFIT di questo mese e mostra i valori usati”."}
+                    : "Scrivi una domanda per iniziare una conversazione."}
                 </p>
               </div>
             )}

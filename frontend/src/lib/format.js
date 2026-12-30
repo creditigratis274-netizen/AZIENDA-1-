@@ -46,14 +46,7 @@ export function fmtDate(s) {
 }
 
 export function today() {
-  const parts = new Intl.DateTimeFormat("en", {
-    timeZone: TZ,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).formatToParts(new Date());
-  const part = (type) => parts.find((item) => item.type === type)?.value;
-  return `${part("year")}-${part("month")}-${part("day")}`;
+  return new Date().toLocaleDateString("en-CA", { timeZone: "Africa/Johannesburg" });
 }
 
 export const STATUS_META = {

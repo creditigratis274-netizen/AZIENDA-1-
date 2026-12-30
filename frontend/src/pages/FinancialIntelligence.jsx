@@ -16,7 +16,6 @@ import { api, apiError } from "@/lib/api";
 import { fmtDate, fmtMoney, today } from "@/lib/format";
 import {
   conventionalOperatingProfit, ownerDefinedMargin, ownerDefinedProfit,
-  ownerDefinedProfitWithoutStock,
   percentChange, periodReportParams, recentMonthKeys,
 } from "@/lib/financialIntelligence.mjs";
 import "./FinancialIntelligence.css";
@@ -54,20 +53,6 @@ const amountIsAvailable = (value) => value !== null
 
 const displayMoney = (value) => amountIsAvailable(value) ? fmtMoney(value) : "Unavailable";
 const dateText = (value) => value ? fmtDate(String(value).slice(0, 10)) : "Not recorded";
-
-function profitForFormula(summary, formula = summary.profit_formula_key) {
-  const inputs = [
-    summary.pending_payments,
-    summary.payments_received,
-    summary.total_invoices,
-    summary.expenses,
-    summary.grv,
-    summary.salaries,
-  ];
-  return formula === "zuny"
-    ? ownerDefinedProfitWithoutStock(...inputs)
-    : ownerDefinedProfit(inputs[0], inputs[1], summary.stock_value_zone2, ...inputs.slice(2));
-}
 
 function companyName(profiles, companyId) {
   return profiles.find((profile) => profile.id === companyId)?.name || companyId || "Company";
@@ -185,7 +170,7 @@ function SectionView({ view, report, suppliers, supplierBalance, supplierError, 
     return (
       <section className="fi-panel fi-detail-panel">
         <PanelHeading icon={ChartNoAxesCombined} title="Profit Analysis" />
-        <p className="fi-explanation">{summary.profit_formula_label} is intentionally separate from conventional accounting profit. It does not add or subtract COGS.</p>
+        <p className="fi-explanation">OWNER PROFIT is intentionally separate from conventional accounting profit. It uses all seven official components and does not add or subtract COGS again.</p>
         <div className="fi-detail-figures">
           <div><span>OWNER PROFIT</span><strong>{displayMoney(report?.summary?.actual_profit)}</strong></div>
           <div><span>OWNER PROFIT Margin</span><strong>{amountIsAvailable(report?.summary?.owner_profit_margin) ? `${Number(report.summary.owner_profit_margin).toFixed(1)}%` : "Unavailable"}</strong></div>
@@ -196,7 +181,7 @@ function SectionView({ view, report, suppliers, supplierBalance, supplierError, 
           <div><span>Operating Expenses</span><strong>{displayMoney(report?.summary?.expenses)}</strong></div>
           <div><span>Historical COGS unavailable</span><strong>{report?.summary?.historical_cost_unavailable_count ?? "Unavailable"}</strong></div>
         </div>
-        <div className="fi-formula">{summary.profit_formula}</div>
+        <div className="fi-formula">OWNER PROFIT = Outstanding Balances + Payments Received + Stock Value − Sales − Expenses − GRV − Salaries</div>
         <p className="fi-explanation">Conventional Operating Profit remains separate and is informational only. It is not used in the exact OWNER PROFIT formula.</p>
       </section>
     );
@@ -323,7 +308,15 @@ function MonthlyTable({ current, previous }) {
 
 function VerificationPanel({ report, supplierError, grvError }) {
   const summary = report?.summary || {};
-  const expected = profitForFormula(summary);
+  const expected = ownerDefinedProfit(
+    summary.pending_payments,
+    summary.payments_received,
+    summary.stock_value_zone2,
+    summary.total_invoices,
+    summary.expenses,
+    summary.grv,
+    summary.salaries,
+  );
   const profitMatches = amountIsAvailable(expected)
     && amountIsAvailable(summary.actual_profit)
     && Math.abs(expected - Number(summary.actual_profit)) <= 0.02;
@@ -342,7 +335,7 @@ function VerificationPanel({ report, supplierError, grvError }) {
     ["Company-scoped ERP report", Boolean(report?.company_id)],
     ["Invoice history", summary.sales_status === "available"],
     ["Outstanding balance history", summary.historical_outstanding_status === "available"],
-    ["Formula-required valuation", summary.profit_formula_key === "zuny" || summary.stock_value_zone2_status === "available"],
+    ["Stock valuation", summary.stock_value_zone2_status === "available"],
     ["Owner-defined profit and margin", profitMatches && marginMatches],
     ["Conventional operating profit", amountIsAvailable(accountingProfit)],
     ["Confirmed GRV totals", Number(summary.grv_manual_review_count || 0) === 0 && Number(summary.linked_grv_manual_review_count || 0) === 0],
@@ -404,7 +397,6 @@ export default function FinancialIntelligence({
   const navigate = useNavigate();
   const [view, setView] = useState("dashboard");
   const [period, setPeriod] = useState("this-month");
-  const [profitFormula, setProfitFormula] = useState("papa");
   const [customStart, setCustomStart] = useState(`${today().slice(0, 7)}-01`);
   const [customEnd, setCustomEnd] = useState(today());
   const [report, setReport] = useState(null);
@@ -432,7 +424,7 @@ export default function FinancialIntelligence({
   );
   const invalidRange = reportParams.period === "custom"
     && (!reportParams.start_date || !reportParams.end_date || reportParams.start_date > reportParams.end_date);
-  const reportKey = `${companyId}|${JSON.stringify(reportParams)}|${profitFormula}|${refreshKey}`;
+  const reportKey = `${companyId}|${JSON.stringify(reportParams)}|${refreshKey}`;
 
   const refresh = useCallback(() => {
     trendCache.current.clear();
@@ -453,12 +445,7 @@ export default function FinancialIntelligence({
     setReportError("");
     setSupplierError("");
     setGrvError("");
-    const query = {
-      ...reportParams,
-      mode: "full_production_cost",
-      company_id: companyId,
-      profit_formula: profitFormula,
-    };
+    const query = { ...reportParams, mode: "full_production_cost", company_id: companyId };
     const load = async () => {
       const [reportResult, supplierResult, grvResult] = await Promise.allSettled([
         api.getUncached("/reports/financial", query),
@@ -476,7 +463,7 @@ export default function FinancialIntelligence({
     };
     void load();
     return () => { active = false; };
-  }, [companyId, reportKey, invalidRange, reportParams, profitFormula]);
+  }, [companyId, reportKey, invalidRange, reportParams]);
 
   const reportEnd = report?.end || (reportParams.period === "custom" ? reportParams.end_date : today());
   const trendMonths = useMemo(() => recentMonthKeys(reportEnd, 5), [reportEnd]);
@@ -487,7 +474,7 @@ export default function FinancialIntelligence({
     setTrendError("");
     const currentMonthReport = report.period === "monthly" && report.value === trendMonths.at(-1);
     const requests = trendMonths.map((month) => {
-      const key = `${companyId}:${month}:${profitFormula}`;
+      const key = `${companyId}:${month}`;
       if (currentMonthReport && month === trendMonths.at(-1)) return Promise.resolve(report);
       if (trendCache.current.has(key)) return trendCache.current.get(key);
       const pending = api.getUncached("/reports/financial", {
@@ -495,7 +482,6 @@ export default function FinancialIntelligence({
         value: month,
         mode: "full_production_cost",
         company_id: companyId,
-        profit_formula: profitFormula,
       }).then((result) => {
         trendCache.current.set(key, Promise.resolve(result));
         return result;
@@ -510,7 +496,7 @@ export default function FinancialIntelligence({
           ? [{
             month: trendMonths[index],
             sales: result.value.summary?.total_invoices,
-            profit: result.value.summary?.owner_profit ?? result.value.summary?.actual_profit,
+            profit: result.value.summary?.actual_profit,
             grv: result.value.summary?.grv,
           }]
           : []
@@ -518,12 +504,12 @@ export default function FinancialIntelligence({
       setTrend(valid);
       if (valid.length !== results.length) {
         setTrendError("Some monthly trend data could not be loaded.");
-        trendMonths.forEach((month) => trendCache.current.delete(`${companyId}:${month}:${profitFormula}`));
+        trendMonths.forEach((month) => trendCache.current.delete(`${companyId}:${month}`));
       }
       setTrendLoading(false);
     });
     return () => { active = false; };
-  }, [companyId, report, trendMonths, refreshKey, profitFormula]);
+  }, [companyId, report, trendMonths, refreshKey]);
 
   const summary = report?.summary || {};
   const previous = report?.previous_period?.summary || {};
@@ -532,7 +518,15 @@ export default function FinancialIntelligence({
     if (!suppliers) return null;
     return suppliers.reduce((total, supplier) => total + Number(supplier.balance || 0), 0);
   }, [suppliers]);
-  const computedProfit = profitForFormula(summary, profitFormula);
+  const computedProfit = ownerDefinedProfit(
+    summary.pending_payments,
+    summary.payments_received,
+    summary.stock_value_zone2,
+    summary.total_invoices,
+    summary.expenses,
+    summary.grv,
+    summary.salaries,
+  );
   const computedMargin = ownerDefinedMargin(computedProfit, summary.total_invoices);
   const company = companyName(companyProfiles, companyId);
   const lastGrv = grvSummary?.recent_grvs?.[0];
@@ -543,7 +537,7 @@ export default function FinancialIntelligence({
     report
     && summary.sales_status === "available"
     && summary.historical_outstanding_status === "available"
-    && (profitFormula === "zuny" || summary.stock_value_zone2_status === "available")
+    && summary.stock_value_zone2_status === "available"
     && amountIsAvailable(summary.actual_profit)
     && amountIsAvailable(computedProfit)
     && Math.abs(Number(summary.actual_profit) - computedProfit) <= 0.02
@@ -584,7 +578,6 @@ export default function FinancialIntelligence({
       ...reportParams,
       mode: "full_production_cost",
       company_id: companyId || "",
-      profit_formula: profitFormula,
     });
     try {
       const workbook = await api.getBlob(`/reports/financial/export.xlsx?${params.toString()}`);
@@ -650,11 +643,11 @@ export default function FinancialIntelligence({
             <div><strong>{displayMoney(summary.owner_profit ?? summary.actual_profit)}</strong><span>OWNER PROFIT</span></div>
             <div><strong>{amountIsAvailable(summary.owner_profit_margin) ? `${Number(summary.owner_profit_margin).toFixed(1)}%` : "Unavailable"}</strong><span>Profit Margin</span></div>
           </div>
-          <p className="fi-profit-equation">{summary.profit_formula_label}: Outstanding + Payments{profitFormula === "papa" ? " + Stock" : ""} − Sales − Expenses − GRV − Salaries</p>
+          <p className="fi-profit-equation">Outstanding + Payments + Stock − Sales − Expenses − GRV − Salaries</p>
           <div className="fi-equation-list">
             <div><i style={{ background: PALETTE.outstanding }} /><span>Outstanding Balances</span><strong>{displayMoney(summary.pending_payments)}</strong></div>
             <div><i style={{ background: PALETTE.payments }} /><span>Payments Received</span><strong>{displayMoney(summary.payments_received)}</strong></div>
-            {profitFormula === "papa" && <div><i style={{ background: PALETTE.stock }} /><span>Stock Value</span><strong>{displayMoney(summary.stock_value_zone2)}</strong></div>}
+            <div><i style={{ background: PALETTE.stock }} /><span>Stock Value</span><strong>{displayMoney(summary.stock_value_zone2)}</strong></div>
             <div><i style={{ background: PALETTE.sales }} /><span>Less: Sales</span><strong>{displayMoney(summary.total_invoices)}</strong></div>
             <div><i style={{ background: PALETTE.expenses }} /><span>Less: Expenses</span><strong>{displayMoney(summary.expenses)}</strong></div>
             <div><i style={{ background: "#a046f4" }} /><span>Less: GRV</span><strong>{displayMoney(summary.grv)}</strong></div>
@@ -727,7 +720,7 @@ export default function FinancialIntelligence({
           <div className="fi-figure-row"><span>Total Sales</span><strong>{displayMoney(summary.total_invoices)}</strong></div>
           <div className="fi-figure-row"><span>Total Expenses</span><strong>{displayMoney(summary.total_expenses)}</strong></div>
           <div className="fi-figure-row"><span>Total Salaries</span><strong>{displayMoney(summary.salaries)}</strong></div>
-          <div className="fi-figure-row is-profit"><span>{summary.profit_formula_label}</span><strong>{displayMoney(summary.owner_profit ?? summary.actual_profit)}</strong></div>
+          <div className="fi-figure-row is-profit"><span>OWNER PROFIT</span><strong>{displayMoney(summary.owner_profit ?? summary.actual_profit)}</strong></div>
           <div className="fi-figure-row"><span>Profit Margin</span><strong>{amountIsAvailable(summary.owner_profit_margin) ? `${Number(summary.owner_profit_margin).toFixed(1)}%` : "Unavailable"}</strong></div>
           <p className="fi-accounting-note">Verified COGS: {displayMoney(summary.cogs)} · GRV purchases are not deducted a second time as COGS. Cost-basis inventory value: not available.</p>
         </article>
@@ -777,10 +770,6 @@ export default function FinancialIntelligence({
               <option value="this-month">This Month</option><option value="last-month">Last Month</option><option value="this-year">This Year</option><option value="custom">Custom Range</option>
             </select><ChevronDown size={14} /></label>
             {period === "custom" && <div className="fi-custom-range"><input aria-label="Start date" type="date" value={customStart} onChange={(event) => setCustomStart(event.target.value)} /><span>to</span><input aria-label="End date" type="date" value={customEnd} onChange={(event) => setCustomEnd(event.target.value)} /></div>}
-            <label className="fi-filter"><ChartNoAxesCombined size={17} /><select aria-label="Profit formula" data-testid="financial-profit-formula" value={profitFormula} onChange={(event) => setProfitFormula(event.target.value)}>
-              <option value="papa">Formula Papa (with stock value)</option>
-              <option value="zuny">Formula Zuny (without stock value)</option>
-            </select><ChevronDown size={14} /></label>
             <label className="fi-filter fi-company-filter"><Building2 size={17} /><select aria-label="Active company" value={companyId || ""} disabled={switchingCompany} onChange={(event) => onCompanyChange?.(event.target.value)}>
               {companyProfiles.map((profile) => <option key={profile.id} value={profile.id}>{profile.name || profile.id}</option>)}
             </select><ChevronDown size={14} /></label>

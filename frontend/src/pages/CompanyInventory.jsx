@@ -8,11 +8,15 @@ import { today } from "@/lib/format";
 
 const CATEGORIES = ["Glue", "Solo Tape", "Fabric Roll", "Ribbon", "Cotton"];
 const PACKAGINGS = ["Box", "Carton", "Pallet", "Roll", "Drum"];
-const UNITS = ["pcs", "rolls", "kg", "L", "m"];
+const UNITS = ["pcs", "Roll", "rolls", "kg", "L", "m"];
 const WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 const PLASTIC_ROLL_SIZES = ["32", "34", "36", "38", "40", "42", "45", "47", "62"];
 const OTHER = "__other__";
 const fmt = (value) => Number(value || 0).toLocaleString(undefined, { maximumFractionDigits: 2 });
+const fmtMoney = (value) => value == null
+  ? "—"
+  : `R ${Number(value).toLocaleString("it-IT", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+const normalizedName = (value) => String(value || "").toLocaleLowerCase().replace(/[^a-z0-9]/g, "");
 
 const blank = {
   name: "", category: CATEGORIES[0], categoryCustom: "", size: "",
@@ -43,13 +47,17 @@ export default function CompanyInventory() {
   const isSuperIqFoam = user?.company_id === "superiqfoam";
   const canEdit = !user?.is_worker;
   const canDelete = canEdit && (user?.is_owner || user?.is_company_owner);
+  const canOverrideCost = ["owner", "admin"].includes(user?._active_role)
+    || user?.is_owner || user?.is_admin || user?.is_company_owner;
   const [items, setItems] = useState(null);
   const [form, setForm] = useState(null);
   const [dailyUpdate, setDailyUpdate] = useState(null);
+  const [costOverride, setCostOverride] = useState(null);
   const [editId, setEditId] = useState(null);
   const [filter, setFilter] = useState("");
   const [saving, setSaving] = useState(false);
   const [savingDailyUpdate, setSavingDailyUpdate] = useState(false);
+  const [savingCostOverride, setSavingCostOverride] = useState(false);
   const [downloadingSummary, setDownloadingSummary] = useState(false);
   const set = (patch) => setForm((current) => ({ ...current, ...patch }));
 
@@ -87,6 +95,18 @@ export default function CompanyInventory() {
     if (!unit) return toast.error("Enter the unit of measure");
     if (form.packaged && !packaging) return toast.error("Enter the package type");
     if ([packages, loose_units].some((value) => !Number.isFinite(value) || value < 0)) return toast.error("Enter valid quantities");
+    if (!editId) {
+      const requestedName = normalizedName(form.name);
+      const duplicate = (items || []).find((item) => [
+        item.name, ...(Array.isArray(item.aliases) ? item.aliases : []),
+      ].some((name) => normalizedName(name) === requestedName));
+      if (duplicate) {
+        setForm(null);
+        openDailyUpdate(duplicate);
+        toast.info(`${duplicate.name} already exists. Update its quantity instead.`);
+        return;
+      }
+    }
     setSaving(true);
     try {
       const payload = { name: form.name.trim(), category, size: form.size.trim(), packaging, packages, loose_units, unit, notes: form.notes.trim() };
@@ -104,28 +124,57 @@ export default function CompanyInventory() {
 
   const openDailyUpdate = (item) => setDailyUpdate({
     item,
-    date: today(),
     quantity: String(item.total ?? 0),
+    reason: "",
   });
 
   const saveDailyUpdate = async () => {
     const quantity = Number(dailyUpdate?.quantity);
-    if (!dailyUpdate || !Number.isFinite(quantity) || quantity < 0) {
-      return toast.error("Enter a valid remaining quantity");
+    if (!dailyUpdate || !Number.isFinite(quantity) || quantity < 0 || !dailyUpdate.reason.trim()) {
+      return toast.error("Enter a valid quantity and audit reason");
     }
     setSavingDailyUpdate(true);
     try {
-      await api.post(`/company-inventory/${dailyUpdate.item.id}/daily-update`, {
-        date: dailyUpdate.date,
-        quantity,
+      await api.post(`/company-inventory/${dailyUpdate.item.id}/update-quantity`, {
+        new_quantity: quantity,
+        reason: dailyUpdate.reason.trim(),
       });
-      toast.success("Daily remaining quantity updated");
+      toast.success("Inventory quantity replaced");
       setDailyUpdate(null);
       await load();
     } catch (error) {
       toast.error(apiError(error));
     } finally {
       setSavingDailyUpdate(false);
+    }
+  };
+
+  const openCostOverride = (item) => setCostOverride({
+    item,
+    unit_cost: String(item.unit_cost ?? ""),
+    effective_from: today(),
+    reason: "",
+  });
+
+  const saveCostOverride = async () => {
+    const unitCost = Number(costOverride?.unit_cost);
+    if (!costOverride || !Number.isFinite(unitCost) || unitCost <= 0 || !costOverride.reason.trim()) {
+      return toast.error("Enter a valid cost and audit reason");
+    }
+    setSavingCostOverride(true);
+    try {
+      await api.post(`/company-inventory/${costOverride.item.id}/unit-cost-override`, {
+        unit_cost: unitCost,
+        effective_from: costOverride.effective_from,
+        reason: costOverride.reason.trim(),
+      });
+      toast.success("Versioned reference cost updated");
+      setCostOverride(null);
+      await load();
+    } catch (error) {
+      toast.error(apiError(error));
+    } finally {
+      setSavingCostOverride(false);
     }
   };
 
@@ -316,7 +365,7 @@ export default function CompanyInventory() {
         {items === null ? <p className="text-sm text-slate-400">Loading...</p> : visible.length === 0 ? <Empty icon={Boxes} title="No products" /> : (
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
-              <thead><tr className="text-left text-xs text-slate-500 border-b"><th className="py-2">Product</th><th>Category</th><th>Size</th><th>Packaging</th><th className="text-right">Loose</th><th className="text-right">Total</th><th>Last daily update</th><th /></tr></thead>
+              <thead><tr className="text-left text-xs text-slate-500 border-b"><th className="py-2">Product</th><th>Category</th><th>Size</th><th>Packaging</th><th className="text-right">Loose</th><th className="text-right">Total</th><th className="text-right">Unit cost</th><th className="text-right">Value</th><th>Last update</th><th /></tr></thead>
               <tbody>{visible.map((item) => (
                 <tr key={item.id} className="border-b last:border-0">
                   <td className="py-2 font-semibold text-slate-800">{item.name}</td>
@@ -328,11 +377,14 @@ export default function CompanyInventory() {
                     {fmt(item.total)} {item.unit}
                     {item.low_stock && <span className="ml-2 whitespace-nowrap rounded-full bg-amber-100 px-2 py-0.5 font-sans text-[11px] font-semibold text-amber-800">Low stock</span>}
                   </td>
-                  <td className="text-slate-500">{item.daily_remaining_date || "-"}</td>
+                  <td className="text-right font-mono">{fmtMoney(item.unit_cost)}</td>
+                  <td className="text-right font-mono font-semibold">{fmtMoney(item.line_value)}</td>
+                  <td className="text-slate-500">{item.daily_remaining_date || item.updated_at?.slice(0, 10) || "-"}</td>
                   {canEdit && <td className="text-right whitespace-nowrap">
                     <Btn variant="outline" onClick={() => openDailyUpdate(item)} aria-label={`Update remaining quantity for ${item.name}`} data-testid={`daily-update-${item.id}`}>Update</Btn>
                     <Btn variant="outline" onClick={() => openEdit(item)} aria-label="Edit product"><Pencil size={14} /></Btn>
-                    {canDelete && <Btn variant="outline" className="ml-1" onClick={() => remove(item)} aria-label="Delete product"><Trash2 size={14} /></Btn>}
+                    {canOverrideCost && item.is_default && <Btn variant="outline" className="ml-1" onClick={() => openCostOverride(item)} aria-label={`Override reference cost for ${item.name}`}>Cost</Btn>}
+                    {canDelete && !item.is_default && <Btn variant="outline" className="ml-1" onClick={() => remove(item)} aria-label="Delete product"><Trash2 size={14} /></Btn>}
                   </td>}
                 </tr>
               ))}</tbody>
@@ -341,41 +393,58 @@ export default function CompanyInventory() {
         )}
       </Card>
 
-      <Modal open={!!dailyUpdate} onClose={() => setDailyUpdate(null)} title="Daily stock update">
+      <Modal open={!!dailyUpdate} onClose={() => setDailyUpdate(null)} title="Replace inventory quantity">
         {dailyUpdate && <div className="space-y-4">
           <p className="text-sm text-slate-600">
             {dailyUpdate.item.name} · Unit: <span className="font-semibold">{dailyUpdate.item.unit}</span>
           </p>
-          <Input label="Date" type="date" value={dailyUpdate.date} max={today()} onChange={(event) => setDailyUpdate({ ...dailyUpdate, date: event.target.value })} data-testid="inventory-daily-date" />
-          <Input label={`Remaining quantity (${dailyUpdate.item.unit})`} type="number" min="0" step="any" value={dailyUpdate.quantity} onChange={(event) => setDailyUpdate({ ...dailyUpdate, quantity: event.target.value })} data-testid="inventory-daily-quantity" />
+          <p className="text-xs text-slate-500">This replaces the current quantity; it does not add to it.</p>
+          <Input label={`New quantity (${dailyUpdate.item.unit})`} type="number" min="0" step="any" value={dailyUpdate.quantity} onChange={(event) => setDailyUpdate({ ...dailyUpdate, quantity: event.target.value })} data-testid="inventory-daily-quantity" />
+          <Input label="Audit reason *" value={dailyUpdate.reason} onChange={(event) => setDailyUpdate({ ...dailyUpdate, reason: event.target.value })} data-testid="inventory-update-reason" />
           <div className="flex justify-end gap-2">
             <Btn variant="outline" onClick={() => setDailyUpdate(null)}>Cancel</Btn>
-            <Btn disabled={savingDailyUpdate} onClick={saveDailyUpdate} data-testid="inventory-daily-save">{savingDailyUpdate ? "Saving..." : "Save daily update"}</Btn>
+            <Btn disabled={savingDailyUpdate} onClick={saveDailyUpdate} data-testid="inventory-daily-save">{savingDailyUpdate ? "Saving..." : "Update quantity"}</Btn>
+          </div>
+        </div>}
+      </Modal>
+
+      <Modal open={!!costOverride} onClose={() => setCostOverride(null)} title="Override reference unit cost">
+        {costOverride && <div className="space-y-4">
+          <p className="text-sm text-slate-600">
+            {costOverride.item.name} · Current reference: {fmtMoney(costOverride.item.unit_cost)} / {costOverride.item.unit}
+          </p>
+          <Input label="New unit cost (R) *" type="number" min="0.01" step="0.01" value={costOverride.unit_cost} onChange={(event) => setCostOverride({ ...costOverride, unit_cost: event.target.value })} data-testid="inventory-cost-override" />
+          <Input label="Effective from *" type="date" value={costOverride.effective_from} onChange={(event) => setCostOverride({ ...costOverride, effective_from: event.target.value })} data-testid="inventory-cost-effective-date" />
+          <Input label="Audit reason *" value={costOverride.reason} onChange={(event) => setCostOverride({ ...costOverride, reason: event.target.value })} data-testid="inventory-cost-override-reason" />
+          <div className="flex justify-end gap-2">
+            <Btn variant="outline" onClick={() => setCostOverride(null)}>Cancel</Btn>
+            <Btn disabled={savingCostOverride} onClick={saveCostOverride}>{savingCostOverride ? "Saving..." : "Save versioned cost"}</Btn>
           </div>
         </div>}
       </Modal>
 
       <Modal open={!!form} onClose={() => setForm(null)} title={editId ? "Edit Product" : "Add Product"}>
         {form && <div className="space-y-4">
-          <Input label="Product name *" value={form.name} onChange={(event) => set({ name: event.target.value })} placeholder="e.g. Glue, Solo Tape" data-testid="inventory-name" />
+          <Input label="Product name *" value={form.name} disabled={!!(editId && items?.find((item) => item.id === editId)?.is_locked_name)} onChange={(event) => set({ name: event.target.value })} placeholder="e.g. Glue, Solo Tape" data-testid="inventory-name" />
+          {editId && <p className="text-xs text-slate-500">Use the Update action to replace this product's current quantity.</p>}
           <div className="grid grid-cols-2 gap-3 items-start">
             <Choice label="Category" options={categories} value={form.category} custom={form.categoryCustom} onValue={(category) => set({ category })} onCustom={(categoryCustom) => set({ categoryCustom })} testId="inventory-category" />
             <Input label="Size (optional)" value={form.size} onChange={(event) => set({ size: event.target.value })} placeholder="e.g. 34, 32" data-testid="inventory-size" />
           </div>
           <Choice label="Unit of measure" options={UNITS} value={form.unit} custom={form.unitCustom} onValue={(unit) => set({ unit })} onCustom={(unitCustom) => set({ unitCustom })} testId="inventory-unit" />
-          <label className="flex items-center gap-2 text-sm font-medium text-slate-700">
+          {!editId && <label className="flex items-center gap-2 text-sm font-medium text-slate-700">
             <input type="checkbox" checked={form.packaged} onChange={(event) => set({ packaged: event.target.checked })} data-testid="inventory-packaged" />
             This product comes in boxes / packages
-          </label>
-          {form.packaged && (
+          </label>}
+          {!editId && form.packaged && (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-start rounded-md border border-slate-200 bg-slate-50 p-3">
               <Choice label="Package type" options={PACKAGINGS} value={form.packaging} custom={form.packagingCustom} onValue={(packaging) => set({ packaging })} onCustom={(packagingCustom) => set({ packagingCustom })} testId="inventory-packaging" />
               <Input label="Number of packages" type="number" min="0" step="any" value={form.packages} onChange={(event) => set({ packages: event.target.value })} data-testid="inventory-packages" />
             </div>
           )}
-          <Input label={form.packaged ? "Quantity" : "Quantity"} type="number" min="0" step="any" value={form.loose_units} onChange={(event) => set({ loose_units: event.target.value })} data-testid="inventory-loose" />
+          {!editId && <Input label="Quantity" type="number" min="0" step="any" value={form.loose_units} onChange={(event) => set({ loose_units: event.target.value })} data-testid="inventory-loose" />}
           <Input label="Notes (optional)" value={form.notes} onChange={(event) => set({ notes: event.target.value })} />
-          <p className="text-xs text-slate-500">Total: <span className="font-mono font-bold text-slate-800">{fmt(preview)} {form.unit === OTHER ? form.unitCustom : form.unit}</span></p>
+          {!editId && <p className="text-xs text-slate-500">Total: <span className="font-mono font-bold text-slate-800">{fmt(preview)} {form.unit === OTHER ? form.unitCustom : form.unit}</span></p>}
           <div className="flex justify-end gap-2"><Btn variant="outline" onClick={() => setForm(null)}>Cancel</Btn><Btn disabled={saving} onClick={save} data-testid="inventory-save">{saving ? "Saving..." : "Save"}</Btn></div>
         </div>}
       </Modal>
