@@ -62,43 +62,19 @@ REFERENCE_SAMPLE = {
     "available_fabric": Decimal("52900.00"),
 }
 
-DEFAULT_OWNER_PROFIT_FORMULA_ID = "custom_owner_formula"
+DEFAULT_OWNER_PROFIT_FORMULA_ID = "comprehensive_profit_2_invoiced"
 OWNER_PROFIT_FORMULAS = (
     {
-        "id": DEFAULT_OWNER_PROFIT_FORMULA_ID,
-        "name": "Custom Owner Formula",
+        "id": "comprehensive_profit_2_invoiced",
+        "name": "Comprehensive Profit 2 (Invoiced)",
         "expression": (
-            "CUSTOMER OUTSTANDING + PAYMENTS RECEIVED + STOCK READY TO SELL + COMPANY CAPITAL "
-            "+ SENDING INVOICE - (Total Expenses - Wages) - GRV VALUE - Wages"
+            "TOTAL SALE + REMAINING CHEMICAL + COMPANY INVENTORY + STOCK VALUE"
         ),
         "terms": (
-            ("CUSTOMER OUTSTANDING", "customer_outstanding", 1),
-            ("PAYMENTS RECEIVED", "payments_received", 1),
-            ("STOCK READY TO SELL", "stock_ready_to_sell", 1),
-            ("COMPANY CAPITAL", "company_capital", 1),
-            ("SENDING INVOICE", "invoiced", 1),
-            ("EXPENSES (EXCLUDING WAGES)", "expenses_excluding_wages", -1),
-            ("GRV VALUE", "grv_value", -1),
-            ("WAGES", "wages", -1),
-        ),
-    },
-    {
-        "id": "owner_profit_no_double_count_net",
-        "name": "Owner Profit (No Double Count - Net)",
-        "expression": (
-            "CUSTOMER OUTSTANDING + PAYMENTS RECEIVED + STOCK READY TO SELL "
-            "+ (COMPANY CAPITAL_net - STOCK READY TO SELL) - SENDING INVOICE "
-            "- Total Expenses - GRV VALUE"
-        ),
-        "terms": (
-            ("CUSTOMER OUTSTANDING", "customer_outstanding", 1),
-            ("PAYMENTS RECEIVED", "payments_received", 1),
-            ("STOCK READY TO SELL", "stock_ready_to_sell", 1),
-            ("COMPANY CAPITAL_net", "company_capital", 1),
-            ("STOCK READY TO SELL (netted from capital)", "stock_ready_to_sell", -1),
-            ("SENDING INVOICE", "invoiced", -1),
-            ("TOTAL EXPENSES", "total_expenses", -1),
-            ("GRV VALUE", "grv_value", -1),
+            ("TOTAL SALE", "invoiced", 1),
+            ("REMAINING CHEMICAL", "remaining_chemical", 1),
+            ("COMPANY INVENTORY", "company_inventory", 1),
+            ("STOCK VALUE", "stock_ready_to_sell", 1),
         ),
     },
     {
@@ -112,33 +88,16 @@ OWNER_PROFIT_FORMULAS = (
         ),
     },
     {
-        "id": "comprehensive_profit_2_invoiced",
-        "name": "Comprehensive Profit 2 (Invoiced)",
+        "id": "zuny_1",
+        "name": "ZUNY.1",
         "expression": (
-            "SENDING INVOICE + STOCK READY TO SELL + REMAINING MATERIAL "
-            "- GRV VALUE - Total Expenses"
+            "SENDING INVOICES - GRV - EXPENSES (EXCLUDING SALARIES) - SALARIES"
         ),
         "terms": (
-            ("SENDING INVOICE", "invoiced", 1),
-            ("STOCK READY TO SELL", "stock_ready_to_sell", 1),
-            ("REMAINING MATERIAL", "remaining_material", 1),
-            ("GRV VALUE", "grv_value", -1),
-            ("TOTAL EXPENSES", "total_expenses", -1),
-        ),
-    },
-    {
-        "id": "comprehensive_profit_2b_collected",
-        "name": "Comprehensive Profit 2B (Collected)",
-        "expression": (
-            "PAYMENTS RECEIVED + STOCK READY TO SELL + REMAINING MATERIAL "
-            "- GRV VALUE - Total Expenses"
-        ),
-        "terms": (
-            ("PAYMENTS RECEIVED", "payments_received", 1),
-            ("STOCK READY TO SELL", "stock_ready_to_sell", 1),
-            ("REMAINING MATERIAL", "remaining_material", 1),
-            ("GRV VALUE", "grv_value", -1),
-            ("TOTAL EXPENSES", "total_expenses", -1),
+            ("SENDING INVOICES", "invoiced", 1),
+            ("GRV", "grv_value", -1),
+            ("EXPENSES (EXCLUDING SALARIES)", "expenses_excluding_wages", -1),
+            ("SALARIES", "wages", -1),
         ),
     },
 )
@@ -935,6 +894,8 @@ def build_performance_report(
             "grv_value": grv_value,
             "wages": wages,
             "remaining_material": remaining_material,
+            "remaining_chemical": remaining_chemical_value,
+            "company_inventory": remaining_material,
         },
     )
     owner_profit = _decimal(owner_profit_formula["value"])
@@ -969,23 +930,6 @@ def build_performance_report(
             )
     formula_audit_warnings = []
     formula_notes = []
-    if owner_profit_formula["id"] == DEFAULT_OWNER_PROFIT_FORMULA_ID:
-        if wages not in (None, ZERO):
-            formula_audit_warnings.append(
-                "OWNER PROFIT wage check: Wages are included in Total Expenses and are excluded from its expense subtotal before the separate Wages deduction."
-            )
-        formula_audit_warnings.append(
-            "OWNER PROFIT capital check: Stock Ready to Sell is added separately as requested, although Company Capital already includes Stock Ready to Sell and Remaining Material (including Remaining Chemical & Glue)."
-        )
-        formula_notes.extend([
-            "Custom Owner Formula adds Sending Invoice and subtracts GRV Value; the dashboard breakdown and PDF arithmetic check use these same signs.",
-            "OWNER PROFIT excludes the Wages line from Total Expenses, then subtracts Wages separately so salaries are deducted once.",
-            "OWNER PROFIT adds Stock Ready to Sell and Company Capital separately as requested; Company Capital already includes Stock Ready to Sell and Remaining Material, including Remaining Chemical & Glue.",
-        ])
-    elif owner_profit_formula["id"] == "owner_profit_no_double_count_net":
-        formula_notes.append(
-            "OWNER PROFIT nets Stock Ready to Sell out of Company Capital before combining them, preventing the stock balance from being counted twice."
-        )
     warnings.extend(formula_audit_warnings)
 
     profit1 = (
@@ -999,8 +943,11 @@ def build_performance_report(
         else None
     )
     profit2 = (
-        _round(profit1 + stock_ready + remaining_material)
-        if profit1 is not None and stock_ready is not None and remaining_material is not None
+        _round(total_invoices + remaining_chemical_value + remaining_material + stock_ready)
+        if total_invoices is not None
+        and remaining_chemical_value is not None
+        and remaining_material is not None
+        and stock_ready is not None
         else None
     )
     profit2_collected = (
@@ -1042,10 +989,13 @@ def build_performance_report(
         if payments_received is not None and grv_value is not None and total_expenses is not None else None,
     )
     _check(
-        warnings, checks, "Profit 2 = Profit 1 + Stock + Remaining Material",
+        warnings, checks, "Profit 2 = Total Sale + Remaining Chemical + Company Inventory + Stock Value",
         profit2,
-        _round(profit1 + stock_ready + remaining_material)
-        if profit1 is not None and stock_ready is not None and remaining_material is not None else None,
+        _round(total_invoices + remaining_chemical_value + remaining_material + stock_ready)
+        if total_invoices is not None
+        and remaining_chemical_value is not None
+        and remaining_material is not None
+        and stock_ready is not None else None,
     )
     _check(
         warnings, checks, "Profit 2B = Profit 1B + Stock + Remaining Material",
@@ -1122,6 +1072,7 @@ def build_performance_report(
             "stock_ready_pcs": _json_number(_decimal(stock_ready_pcs)),
             "remaining_chemical": _json_number(remaining_chemical_value),
             "remaining_material": _json_number(remaining_material),
+            "company_inventory": _json_number(remaining_material),
             "company_capital": _json_number(company_capital),
         },
         "expenses": {

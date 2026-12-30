@@ -67,6 +67,14 @@ from performance_report import (
     canonical_chemical_name,
     resolve_reference_cost_version,
 )
+from stock_rebuild import (
+    build_stock_rebuild,
+    normalize_stock_rebuild_value,
+    parse_stock_rebuild_cancellation,
+    parse_stock_rebuild_confirmation,
+    parse_stock_rebuild_intent,
+    stock_rebuild_fingerprint,
+)
 from smart_production_planner import build_smart_production_plan
 from tenancy import DEFAULT_COMPANY_ID, GLOBAL_COLLECTIONS, ScopedDatabase, active_company_id, active_mongo_session, tenant_database, uses_freeform_invoice_items, uses_price_zones, uses_unified_price_list
 from document_vault import create_document_vault_router, _read_bytes, _store_bytes
@@ -591,7 +599,6 @@ def require_global_owner(user):
 
 
 def require_assistant_access(user):
-    require_global_owner(user)
     company_id = (
         user.get("_active_company_id")
         or active_company_id.get()
@@ -600,6 +607,40 @@ def require_assistant_access(user):
     )
     if company_id != DEFAULT_COMPANY_ID:
         raise HTTPException(403, "AI Chat is only available in the SUPERIQFOAM profile.")
+    role = user.get("_active_role") or company_role(user, company_id) or user.get("role")
+    if user.get("is_worker") or user.get("is_worker_account") or (
+        not is_global_owner_account(user) and role not in ("admin", "owner")
+    ):
+        raise HTTPException(403, "AI Chat is available only to SUPERIQFOAM administrators.")
+
+
+def require_stock_rebuild_admin(user):
+    company_id = (
+        user.get("_active_company_id")
+        or active_company_id.get()
+        or user.get("company_id")
+        or DEFAULT_COMPANY_ID
+    )
+    role = user.get("_active_role") or company_role(user, company_id) or user.get("role")
+    if (
+        company_id != DEFAULT_COMPANY_ID
+        or user.get("is_worker")
+        or user.get("is_worker_account")
+        or role not in ("admin", "owner")
+    ):
+        raise HTTPException(403, "Stock rebuild is available only to SUPERIQFOAM administrators.")
+
+
+def require_assistant_order_access(user):
+    require_global_owner(user)
+    company_id = (
+        user.get("_active_company_id")
+        or active_company_id.get()
+        or user.get("company_id")
+        or DEFAULT_COMPANY_ID
+    )
+    if company_id != DEFAULT_COMPANY_ID:
+        raise HTTPException(403, "AI Chat orders are only available in the SUPERIQFOAM profile.")
 
 
 def enforce_superiqfoam_read_only(request, user):
@@ -4859,6 +4900,11 @@ COMPANY_INVENTORY_DEFAULT_PRODUCTS = (
         "category": "Glue", "unit": "kg", "cost_key": "GLUE",
         "cost_collection": "chemicals_per_kg",
     },
+    {
+        "key": "cotton", "name": "Cotton",
+        "aliases": ["COTTON"],
+        "category": "Cotton", "unit": "m", "cost_key": None,
+    },
 )
 
 
@@ -5125,6 +5171,7 @@ async def _claim_company_inventory_names(item):
 
 async def ensure_superiqfoam_default_inventory():
     items = await listall("company_inventory", limit=5000)
+    kept_item_ids = set()
     for product in COMPANY_INVENTORY_DEFAULT_PRODUCTS:
         matches = [
             item for item in items
@@ -5177,7 +5224,13 @@ async def ensure_superiqfoam_default_inventory():
                 "created_by_name": "System",
             })
             items.append(item)
+        kept_item_ids.add(item["id"])
         await _claim_company_inventory_names(item)
+    for item in items:
+        item_id = item.get("id")
+        if item_id not in kept_item_ids:
+            await db.company_inventory.delete_one({"id": item_id})
+            await db.company_inventory_name_claims.delete_many({"inventory_item_id": item_id})
     await ensure_reference_unit_cost_baseline()
     await migrate_superiqfoam_glue_inventory()
 
@@ -5379,9 +5432,17 @@ async def get_company_inventory_item(item_id: str, user=Depends(get_current_user
 @api.post("/company-inventory")
 async def add_company_inventory(body: CompanyInventoryIn, user=Depends(get_current_user)):
     require_company_inventory_access(user)
-    if (user.get("_active_company_id") or active_company_id.get() or DEFAULT_COMPANY_ID) == DEFAULT_COMPANY_ID:
+    is_superiqfoam = (user.get("_active_company_id") or active_company_id.get() or DEFAULT_COMPANY_ID) == DEFAULT_COMPANY_ID
+    if is_superiqfoam:
         await ensure_superiqfoam_default_inventory()
     inventory_data = body.model_dump()
+    if is_superiqfoam:
+        allowed = any(
+            _company_inventory_matches_default(inventory_data, product)
+            for product in COMPANY_INVENTORY_DEFAULT_PRODUCTS
+        )
+        if not allowed:
+            raise HTTPException(409, "Only Fabric Black, Pink, Simple, Plastic, Glue and Cotton are allowed in Super IQ-FOAM Company Inventory")
     total = company_inventory_total(inventory_data)
     inventory_data.update({
         "available_qty": total,
@@ -24565,7 +24626,7 @@ async def _load_performance_report_formula_setting(user):
         if setting else DEFAULT_OWNER_PROFIT_FORMULA_ID
     )
     if formula_id not in {formula["id"] for formula in OWNER_PROFIT_FORMULAS}:
-        raise HTTPException(500, "Saved Owner Profit formula configuration is invalid.")
+        formula_id = DEFAULT_OWNER_PROFIT_FORMULA_ID
     return setting, formula_id
 
 
@@ -26514,6 +26575,20 @@ class AssistantIn(BaseModel):
     stream: bool = False
 
 
+class AssistantStockRebuildIn(BaseModel):
+    message: str = Field(min_length=1, max_length=4000)
+    session_id: Optional[str] = None
+
+
+class StockRebuildPreviewActionIn(BaseModel):
+    preview_id: str = Field(min_length=1, max_length=100)
+    message: str = Field(default="Applica lo stock calcolato da te", max_length=4000)
+
+
+class StockRebuildProposalActionIn(BaseModel):
+    proposal_id: str = Field(min_length=1, max_length=100)
+
+
 class AssistantOrderDraftItem(BaseModel):
     category: str = ""
     size: str = ""
@@ -26710,6 +26785,609 @@ async def _persist_assistant_chat_turn(session_id, user, text, answer):
         {"$set": {"updated_at": answer_timestamp}},
     )
     return session_id
+
+
+def _stock_rebuild_period():
+    current = local_now()
+    start = current.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    return start.isoformat(), current.isoformat()
+
+
+STOCK_REBUILD_ZERO = Decimal("0")
+
+
+def _stock_rebuild_money(value):
+    if value is None:
+        return "Non disponibile"
+    amount = Decimal(str(value))
+    formatted = f"{abs(amount):,.2f}"
+    formatted = formatted.replace(",", "\0").replace(".", ",").replace("\0", ".")
+    return f"- R {formatted}" if amount < 0 else f"R {formatted}"
+
+
+async def _load_stock_rebuild_state():
+    stock_rows, movements, prices = await asyncio.gather(
+        listall("stock", limit=None),
+        listall("stock_movements", limit=None),
+        listall("prices", limit=None),
+    )
+    period_start, period_end = _stock_rebuild_period()
+    price_by_identity = {}
+    for stock in stock_rows:
+        product = str(stock.get("product") or "").strip()
+        category = str(stock.get("category") or product).strip()
+        size = str(stock.get("size") or "").strip()
+        if not product or not category or not size:
+            continue
+        resolved = await resolve_price(2, product, size)
+        price_by_identity[
+            (normalize_stock_rebuild_value(category), normalize_stock_rebuild_value(size))
+        ] = resolved.get("price") if resolved.get("found") else None
+    rebuilt = build_stock_rebuild(
+        stock_rows, movements, period_start, period_end, price_by_identity,
+    )
+    return {
+        "stock_rows": stock_rows,
+        "movements": movements,
+        "prices": prices,
+        "period_start": period_start,
+        "period_end": period_end,
+        "fingerprint": stock_rebuild_fingerprint(stock_rows, movements, prices),
+        **rebuilt,
+    }
+
+
+def _stock_rebuild_public_rows(rows):
+    return [{
+        key: row.get(key)
+        for key in (
+            "category", "measure", "size", "current_quantity",
+            "reconstructed_quantity", "delta_quantity", "unit_price",
+            "current_value", "reconstructed_value", "delta_value",
+        )
+    } for row in rows]
+
+
+def _stock_rebuild_owner_profit_impact(delta_value, formula_id):
+    formula = next(
+        (item for item in OWNER_PROFIT_FORMULAS if item["id"] == formula_id),
+        None,
+    )
+    if formula is None:
+        formula = next(
+            item for item in OWNER_PROFIT_FORMULAS
+            if item["id"] == DEFAULT_OWNER_PROFIT_FORMULA_ID
+        )
+    coefficient = sum(
+        sign
+        for _label, key, sign in formula["terms"]
+        if key in {"stock_ready_to_sell", "company_capital"}
+    )
+    return float((Decimal(str(delta_value)) * coefficient).quantize(
+        Decimal("0.01"), rounding=ROUND_HALF_UP,
+    ))
+
+
+def _stock_rebuild_blockers(state):
+    blockers = list(state["warnings"])
+    if not state["stock_rows"]:
+        blockers.append("Nessun prodotto finito Stock Ready to Sell trovato.")
+    if state["unpriced_count"]:
+        blockers.append(
+            f"{state['unpriced_count']} riga/e non hanno un prezzo vendita confermato."
+        )
+    return list(dict.fromkeys(blockers))
+
+
+async def _stock_rebuild_owned_record(collection, record_id, user_id):
+    return await db[collection].find_one(
+        {"id": record_id, "user_id": user_id},
+        {"_id": 0},
+    )
+
+
+@api.post("/assistant/stock-rebuild/preview")
+async def assistant_stock_rebuild_preview(
+    body: AssistantStockRebuildIn,
+    user=Depends(get_current_user),
+):
+    require_stock_rebuild_admin(user)
+    if not parse_stock_rebuild_intent(body.message):
+        raise HTTPException(400, "Descrivi la richiesta come ricostruzione dello stock finito.")
+    if body.session_id and not await db.assistant_sessions.find_one(
+        {"id": body.session_id, "user_id": user["id"]}, {"_id": 0, "id": 1},
+    ):
+        raise HTTPException(404, "Conversazione non trovata.")
+
+    company_context = active_company_id.set(DEFAULT_COMPANY_ID)
+    try:
+        state = await _load_stock_rebuild_state()
+        setting = await db.report_settings.find_one(
+            {"id": _performance_report_setting_id(user["id"])}, {"_id": 0},
+        )
+        formula_id = (setting or {}).get(
+            "owner_profit_formula_id", DEFAULT_OWNER_PROFIT_FORMULA_ID,
+        )
+        delta_value = state["delta_stock_value"]
+        owner_impact = (
+            _stock_rebuild_owner_profit_impact(delta_value, formula_id)
+            if not state["unpriced_count"] else None
+        )
+        snapshot_id = new_id()
+        generated_at = now_iso()
+        snapshot = {
+            "id": snapshot_id,
+            "company_id": DEFAULT_COMPANY_ID,
+            "user_id": user["id"],
+            "period_start": state["period_start"],
+            "period_end": state["period_end"],
+            "generated_at": generated_at,
+            "fingerprint": state["fingerprint"],
+            "status": "preview",
+            "items": state["rows"],
+            "warnings": state["warnings"],
+            "totals": {
+                "current_stock_value": state["current_stock_value"],
+                "reconstructed_stock_value": state["reconstructed_stock_value"],
+                "delta_stock_value": delta_value,
+                "company_capital_impact": delta_value,
+                "owner_profit_formula_id": formula_id,
+                "owner_profit_impact": owner_impact,
+            },
+            "created_by": user["id"],
+        }
+        await insert("stock_rebuild_snapshots", snapshot)
+        preview_id = new_id()
+        preview = {
+            "id": preview_id,
+            "company_id": DEFAULT_COMPANY_ID,
+            "user_id": user["id"],
+            "session_id": body.session_id,
+            "pre_rebuild_snapshot_id": snapshot_id,
+            "fingerprint": state["fingerprint"],
+            "status": "preview",
+            "blockers": _stock_rebuild_blockers(state),
+            "created_at": generated_at,
+        }
+        await insert("stock_rebuild_previews", preview)
+        changed_rows = [
+            row for row in state["rows"]
+            if Decimal(str(row["delta_quantity"])) != STOCK_REBUILD_ZERO
+        ]
+        answer = (
+            f"Ricostruzione stock finito dal {state['period_start']} "
+            f"al {state['period_end']}. {len(changed_rows)} righe con differenze; "
+            f"impatto stimato su COMPANY CAPITAL: "
+            f"{_stock_rebuild_money(delta_value)}; OWNER PROFIT: "
+            f"{_stock_rebuild_money(owner_impact)}. "
+            "Ho allegato il PDF di riconciliazione. In attesa della tua conferma; "
+            "nessuna giacenza è stata modificata."
+        )
+        session_id = await _persist_assistant_chat_turn(
+            body.session_id, user, body.message, answer,
+        )
+        return {
+            "session_id": session_id,
+            "answer": answer,
+            "preview_id": preview_id,
+            "pre_rebuild_snapshot_id": snapshot_id,
+            "generated_at": generated_at,
+            "period_start": state["period_start"],
+            "period_end": state["period_end"],
+            "rows": _stock_rebuild_public_rows(state["rows"]),
+            "warnings": state["warnings"],
+            "blockers": preview["blockers"],
+            "current_stock_value": state["current_stock_value"],
+            "reconstructed_stock_value": state["reconstructed_stock_value"],
+            "delta_stock_value": delta_value,
+            "company_capital_impact": delta_value,
+            "owner_profit_formula_id": formula_id,
+            "owner_profit_impact": owner_impact,
+        }
+    finally:
+        active_company_id.reset(company_context)
+
+
+@api.post("/assistant/stock-rebuild/proposal")
+async def assistant_stock_rebuild_proposal(
+    body: StockRebuildPreviewActionIn,
+    user=Depends(get_current_user),
+):
+    require_stock_rebuild_admin(user)
+    company_context = active_company_id.set(DEFAULT_COMPANY_ID)
+    try:
+        preview = await _stock_rebuild_owned_record(
+            "stock_rebuild_previews", body.preview_id, user["id"],
+        )
+        if not preview or preview.get("status") != "preview":
+            raise HTTPException(404, "Anteprima stock non trovata o già utilizzata.")
+        snapshot = await _stock_rebuild_owned_record(
+            "stock_rebuild_snapshots", preview["pre_rebuild_snapshot_id"], user["id"],
+        )
+        if not snapshot:
+            raise HTTPException(409, "Snapshot pre-rebuild non disponibile.")
+        state = await _load_stock_rebuild_state()
+        if state["fingerprint"] != preview["fingerprint"]:
+            raise HTTPException(
+                409,
+                "Lo stock o i prezzi sono cambiati dopo l'anteprima. Esegui una nuova ricostruzione.",
+            )
+        blockers = list(preview.get("blockers") or [])
+        proposal_id = new_id()
+        proposal = {
+            "id": proposal_id,
+            "company_id": DEFAULT_COMPANY_ID,
+            "user_id": user["id"],
+            "session_id": preview.get("session_id"),
+            "preview_id": preview["id"],
+            "pre_rebuild_snapshot_id": preview["pre_rebuild_snapshot_id"],
+            "fingerprint": preview["fingerprint"],
+            "status": "proposed",
+            "blockers": blockers,
+            "created_at": now_iso(),
+        }
+        await insert("stock_rebuild_proposals", proposal)
+        preview_claim = await db.stock_rebuild_previews.update_one(
+            {"id": preview["id"], "user_id": user["id"], "status": "preview"},
+            {"$set": {"status": "proposed", "proposal_id": proposal_id}},
+        )
+        if preview_claim.matched_count != 1:
+            await db.stock_rebuild_proposals.delete_one(
+                {"id": proposal_id, "user_id": user["id"]},
+            )
+            raise HTTPException(409, "L'anteprima è già stata utilizzata o annullata.")
+        snapshot_claim = await db.stock_rebuild_snapshots.update_one(
+            {"id": snapshot["id"], "user_id": user["id"], "status": "preview"},
+            {"$set": {"status": "proposed", "proposal_id": proposal_id}},
+        )
+        if snapshot_claim.matched_count != 1:
+            await db.stock_rebuild_previews.update_one(
+                {
+                    "id": preview["id"],
+                    "user_id": user["id"],
+                    "status": "proposed",
+                    "proposal_id": proposal_id,
+                },
+                {"$set": {"status": "preview"}, "$unset": {"proposal_id": ""}},
+            )
+            await db.stock_rebuild_proposals.delete_one(
+                {"id": proposal_id, "user_id": user["id"]},
+            )
+            raise HTTPException(409, "Lo snapshot non è più disponibile per una proposta.")
+        answer = (
+            "Controllo completato. La proposta è bloccata sullo snapshot "
+            f"{snapshot['id']}. "
+            + (
+                f"Ci sono {len(blockers)} anomalie bloccanti: correggile e genera una nuova anteprima."
+                if blockers else
+                "Conferma con REPLACE STOCK per applicare la sostituzione atomica, oppure CANCEL."
+            )
+        )
+        if preview.get("session_id"):
+            await _persist_assistant_chat_turn(
+                preview["session_id"], user, body.message, answer,
+            )
+        return {
+            "proposal_id": proposal_id,
+            "pre_rebuild_snapshot_id": snapshot["id"],
+            "period_start": snapshot["period_start"],
+            "period_end": snapshot["period_end"],
+            "generated_at": proposal["created_at"],
+            "rows": _stock_rebuild_public_rows(snapshot["items"]),
+            "blockers": blockers,
+            "current_stock_value": snapshot["totals"]["current_stock_value"],
+            "reconstructed_stock_value": snapshot["totals"]["reconstructed_stock_value"],
+            "delta_stock_value": snapshot["totals"]["delta_stock_value"],
+            "company_capital_impact": snapshot["totals"]["company_capital_impact"],
+            "owner_profit_formula_id": snapshot["totals"]["owner_profit_formula_id"],
+            "owner_profit_impact": snapshot["totals"]["owner_profit_impact"],
+            "answer": answer,
+        }
+    finally:
+        active_company_id.reset(company_context)
+
+
+@api.post("/assistant/stock-rebuild/cancel")
+async def assistant_stock_rebuild_cancel(
+    body: StockRebuildPreviewActionIn,
+    user=Depends(get_current_user),
+):
+    require_stock_rebuild_admin(user)
+    company_context = active_company_id.set(DEFAULT_COMPANY_ID)
+    try:
+        preview = await _stock_rebuild_owned_record(
+            "stock_rebuild_previews", body.preview_id, user["id"],
+        )
+        if not preview or preview.get("status") not in {"preview", "proposed"}:
+            raise HTTPException(404, "Anteprima stock non trovata o già chiusa.")
+        proposal_id = preview.get("proposal_id")
+        preview_cancel = await db.stock_rebuild_previews.update_one(
+            {
+                "id": preview["id"],
+                "user_id": user["id"],
+                "status": preview["status"],
+            },
+            {"$set": {"status": "cancelled", "cancelled_at": now_iso()}},
+        )
+        if preview_cancel.matched_count != 1:
+            raise HTTPException(409, "L'anteprima è stata modificata da un'altra operazione.")
+        if proposal_id:
+            await db.stock_rebuild_proposals.update_one(
+                {"id": proposal_id, "user_id": user["id"], "status": "proposed"},
+                {"$set": {"status": "cancelled", "cancelled_at": now_iso()}},
+            )
+        await db.stock_rebuild_snapshots.update_one(
+            {
+                "id": preview["pre_rebuild_snapshot_id"],
+                "user_id": user["id"],
+                "status": {"$in": ["preview", "proposed"]},
+            },
+            {"$set": {"status": "cancelled", "cancelled_at": now_iso()}},
+        )
+        return {"ok": True, "status": "cancelled", "message": "Proposta annullata; stock invariato."}
+    finally:
+        active_company_id.reset(company_context)
+
+
+async def _require_stock_rebuild_transactions():
+    topology = await client.admin.command("hello")
+    if not topology.get("setName") and topology.get("msg") != "isdbgrid":
+        raise HTTPException(
+            503,
+            "La sostituzione atomica richiede MongoDB configurato come replica set o mongos.",
+        )
+
+
+def _stock_rebuild_quantities_by_id(state, key):
+    result = {}
+    for row in state["rows"]:
+        result.update(row.get(key) or {})
+    return result
+
+
+def _stock_rebuild_audit_record(action, snapshot, user, before, after):
+    actor_email = user.get("email") or ""
+    actor_username = user.get("username") or ""
+    actor_id = user.get("id") or ""
+    actor_name = user.get("name") or actor_username or actor_email or actor_id or "System"
+    return {
+        "id": new_id(),
+        "company_id": DEFAULT_COMPANY_ID,
+        "entity": "stock_rebuild",
+        "entity_id": snapshot["id"],
+        "action": action,
+        "before": before,
+        "after": after,
+        "reason": "Admin-confirmed finished-stock rebuild",
+        "user": actor_email or actor_username or actor_id or "system",
+        "user_id": actor_id,
+        "user_name": actor_name,
+        "at": now_iso(),
+    }
+
+
+async def _apply_stock_rebuild_targets(targets, state, proposal_id, snapshot_id, user):
+    current_by_stock_id = _stock_rebuild_quantities_by_id(state, "current_by_stock_id")
+    stock_by_id = {str(stock["id"]): stock for stock in state["stock_rows"]}
+    movement_ids = []
+    for stock_id, target in targets.items():
+        stock = stock_by_id.get(str(stock_id))
+        if stock is None:
+            raise HTTPException(409, f"Stock item {stock_id} non esiste più.")
+        quantity_before = Decimal(str(current_by_stock_id.get(str(stock_id), 0)))
+        quantity_after = Decimal(str(target))
+        delta = (quantity_after - quantity_before).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP,
+        )
+        if delta == STOCK_REBUILD_ZERO:
+            continue
+        movement = await post_movement(
+            stock,
+            "adjustment_in" if delta > STOCK_REBUILD_ZERO else "adjustment_out",
+            float(abs(delta)),
+            user,
+            reason="Admin-confirmed finished-stock rebuild",
+            reference=snapshot_id,
+            notes=f"Snapshot {snapshot_id}; stock rebuild proposal {proposal_id}.",
+            dedupe_key=f"stock-rebuild:{proposal_id}:{stock_id}",
+            direction=1 if delta > STOCK_REBUILD_ZERO else -1,
+            allow_negative=True,
+            extra={
+                "stock_rebuild_id": proposal_id,
+                "pre_rebuild_snapshot_id": snapshot_id,
+            },
+        )
+        movement_ids.append(movement["id"])
+    return movement_ids
+
+
+@api.post("/assistant/stock-rebuild/replace")
+async def assistant_stock_rebuild_replace(
+    body: StockRebuildProposalActionIn,
+    user=Depends(get_current_user),
+):
+    require_stock_rebuild_admin(user)
+    company_context = active_company_id.set(DEFAULT_COMPANY_ID)
+    try:
+        proposal = await _stock_rebuild_owned_record(
+            "stock_rebuild_proposals", body.proposal_id, user["id"],
+        )
+        if not proposal or proposal.get("status") != "proposed":
+            raise HTTPException(404, "Proposta non trovata o già chiusa.")
+        if proposal.get("blockers"):
+            raise HTTPException(409, {
+                "message": "La proposta è bloccata da anomalie non risolte.",
+                "blockers": proposal["blockers"],
+            })
+        snapshot = await _stock_rebuild_owned_record(
+            "stock_rebuild_snapshots", proposal["pre_rebuild_snapshot_id"], user["id"],
+        )
+        if not snapshot or snapshot.get("status") != "proposed":
+            raise HTTPException(409, "Snapshot pre-rebuild non più valido.")
+        stock_ids = [
+            str(stock["id"]) for row in snapshot["items"] for stock in row["stock_ids"]
+        ]
+        if not stock_ids:
+            raise HTTPException(409, "La proposta non contiene articoli stock sostituibili.")
+        await _require_stock_rebuild_transactions()
+        async with StockLock(stock_ids):
+            session = await client.start_session()
+            async with session:
+                async with session.start_transaction():
+                    session_token = active_mongo_session.set(session)
+                    try:
+                        live_proposal = await db.stock_rebuild_proposals.find_one(
+                            {"id": proposal["id"], "user_id": user["id"], "status": "proposed"},
+                            {"_id": 0, "id": 1},
+                        )
+                        live_snapshot = await db.stock_rebuild_snapshots.find_one(
+                            {"id": snapshot["id"], "user_id": user["id"], "status": "proposed"},
+                            {"_id": 0, "id": 1},
+                        )
+                        if not live_proposal or not live_snapshot:
+                            raise HTTPException(409, "La proposta è stata annullata o già utilizzata.")
+                        state = await _load_stock_rebuild_state()
+                        if state["fingerprint"] != proposal["fingerprint"]:
+                            raise HTTPException(
+                                409,
+                                "Stock o prezzi modificati dopo la proposta. Nessuna modifica applicata.",
+                            )
+                        targets = _stock_rebuild_quantities_by_id(
+                            {"rows": snapshot["items"]}, "target_by_stock_id",
+                        )
+                        movement_ids = await _apply_stock_rebuild_targets(
+                            targets, state, proposal["id"], snapshot["id"], user,
+                        )
+                        after_state = await _load_stock_rebuild_state()
+                        snapshot_update = await db.stock_rebuild_snapshots.update_one(
+                            {"id": snapshot["id"], "user_id": user["id"], "status": "proposed"},
+                            {"$set": {
+                                "status": "replaced",
+                                "replaced_at": now_iso(),
+                                "movement_ids": movement_ids,
+                                "after_fingerprint": after_state["fingerprint"],
+                                "after_items": after_state["rows"],
+                            }},
+                        )
+                        proposal_update = await db.stock_rebuild_proposals.update_one(
+                            {"id": proposal["id"], "user_id": user["id"], "status": "proposed"},
+                            {"$set": {"status": "replaced", "replaced_at": now_iso()}},
+                        )
+                        if snapshot_update.matched_count != 1 or proposal_update.matched_count != 1:
+                            raise HTTPException(409, "La proposta è stata modificata durante la sostituzione.")
+                        preview_update = await db.stock_rebuild_previews.update_one(
+                            {
+                                "id": proposal["preview_id"],
+                                "user_id": user["id"],
+                                "status": "proposed",
+                                "proposal_id": proposal["id"],
+                            },
+                            {"$set": {"status": "replaced", "replaced_at": now_iso()}},
+                        )
+                        if preview_update.matched_count != 1:
+                            raise HTTPException(409, "L'anteprima è stata modificata durante la sostituzione.")
+                        await db.audit_log.insert_one(_stock_rebuild_audit_record(
+                            "replaced",
+                            snapshot,
+                            user,
+                            {"pre_rebuild_snapshot_id": snapshot["id"]},
+                            {
+                                "proposal_id": proposal["id"],
+                                "movement_ids": movement_ids,
+                                "post_rebuild_fingerprint": after_state["fingerprint"],
+                            },
+                        ))
+                    finally:
+                        active_mongo_session.reset(session_token)
+        return {
+            "ok": True,
+            "status": "replaced",
+            "snapshot_id": snapshot["id"],
+            "movement_count": len(movement_ids),
+            "rollback_available": True,
+            "message": (
+                "REPLACE STOCK completato atomicamente. Il report ricalcolerà "
+                "Stock Ready to Sell, COMPANY CAPITAL e OWNER PROFIT al prossimo aggiornamento."
+            ),
+        }
+    finally:
+        active_company_id.reset(company_context)
+
+
+@api.post("/assistant/stock-rebuild/rollback")
+async def assistant_stock_rebuild_rollback(
+    body: StockRebuildProposalActionIn,
+    user=Depends(get_current_user),
+):
+    require_stock_rebuild_admin(user)
+    company_context = active_company_id.set(DEFAULT_COMPANY_ID)
+    try:
+        snapshot = await _stock_rebuild_owned_record(
+            "stock_rebuild_snapshots", body.proposal_id, user["id"],
+        )
+        if not snapshot or snapshot.get("status") != "replaced":
+            raise HTTPException(404, "Snapshot pre-rebuild non disponibile per rollback.")
+        stock_ids = [
+            str(stock["id"]) for row in snapshot["items"] for stock in row["stock_ids"]
+        ]
+        await _require_stock_rebuild_transactions()
+        async with StockLock(stock_ids):
+            session = await client.start_session()
+            async with session:
+                async with session.start_transaction():
+                    session_token = active_mongo_session.set(session)
+                    try:
+                        live_snapshot = await db.stock_rebuild_snapshots.find_one(
+                            {"id": snapshot["id"], "user_id": user["id"], "status": "replaced"},
+                            {"_id": 0, "id": 1},
+                        )
+                        if not live_snapshot:
+                            raise HTTPException(409, "Il rollback è già stato eseguito.")
+                        state = await _load_stock_rebuild_state()
+                        if state["fingerprint"] != snapshot.get("after_fingerprint"):
+                            raise HTTPException(
+                                409,
+                                "Lo stock è cambiato dopo REPLACE STOCK. "
+                                "Rollback interrotto per non sovrascrivere movimenti successivi.",
+                            )
+                        targets = _stock_rebuild_quantities_by_id(
+                            {"rows": snapshot["items"]}, "current_by_stock_id",
+                        )
+                        movement_ids = await _apply_stock_rebuild_targets(
+                            targets,
+                            state,
+                            f"rollback:{snapshot['id']}",
+                            snapshot["id"],
+                            user,
+                        )
+                        snapshot_update = await db.stock_rebuild_snapshots.update_one(
+                            {"id": snapshot["id"], "user_id": user["id"], "status": "replaced"},
+                            {"$set": {
+                                "status": "rolled_back",
+                                "rolled_back_at": now_iso(),
+                                "rollback_movement_ids": movement_ids,
+                            }},
+                        )
+                        if snapshot_update.matched_count != 1:
+                            raise HTTPException(409, "Lo snapshot è stato modificato durante il rollback.")
+                        await db.audit_log.insert_one(_stock_rebuild_audit_record(
+                            "rolled_back",
+                            snapshot,
+                            user,
+                            {"post_rebuild_fingerprint": snapshot.get("after_fingerprint")},
+                            {"movement_ids": movement_ids},
+                        ))
+                    finally:
+                        active_mongo_session.reset(session_token)
+        return {
+            "ok": True,
+            "status": "rolled_back",
+            "snapshot_id": snapshot["id"],
+            "movement_count": len(movement_ids),
+            "message": "Rollback applicato atomicamente; quantità pre-rebuild ripristinate.",
+        }
+    finally:
+        active_company_id.reset(company_context)
 
 
 def _assistant_sse_event(event):
@@ -26940,7 +27618,7 @@ def _assistant_order_resolve_customer(customer_name, customers):
 
 @api.post("/assistant/order-draft")
 async def assistant_order_draft(body: AssistantOrderDraftIn, user=Depends(get_current_user)):
-    require_assistant_access(user)
+    require_assistant_order_access(user)
     text = body.message.strip()
     if not text:
         raise HTTPException(400, "Message is empty")
@@ -27366,7 +28044,7 @@ async def add_order(body: OrderIn, user=Depends(get_current_user)):
 
 @api.post("/assistant/orders")
 async def assistant_submit_order(body: AssistantOrderSubmitIn, user=Depends(get_current_user)):
-    require_assistant_access(user)
+    require_assistant_order_access(user)
     customers, categories = await _assistant_order_catalog()
     customer = None
     if body.customer_id:

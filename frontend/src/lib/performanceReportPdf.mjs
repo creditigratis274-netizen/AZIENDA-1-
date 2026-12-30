@@ -21,7 +21,7 @@ const PAGE_BOTTOM = 286;
 function money(value) {
   if (value == null || !Number.isFinite(Number(value))) return "Unavailable";
   const amount = Number(value);
-  const formatted = Math.abs(amount).toLocaleString("it-IT", {
+  const formatted = Math.abs(amount).toLocaleString("de-DE", {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   });
@@ -481,7 +481,10 @@ function drawPageThree(pdf, report) {
       report.kpis.payments_received, report.kpis.grv_value, report.expenses.total,
     ], "-", report.profit.collected),
     arithmeticLine("Profit 2", [
-      report.profit.invoiced, report.kpis.stock_ready_to_sell, report.kpis.remaining_material,
+      report.kpis.invoiced,
+      report.kpis.remaining_chemical,
+      report.kpis.company_inventory ?? report.kpis.remaining_material,
+      report.kpis.stock_ready_to_sell,
     ], "+", report.profit.comprehensive_invoiced),
     arithmeticLine("Profit 2B", [
       report.profit.collected, report.kpis.stock_ready_to_sell, report.kpis.remaining_material,

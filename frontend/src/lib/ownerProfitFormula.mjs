@@ -1,34 +1,15 @@
-export const DEFAULT_OWNER_PROFIT_FORMULA_ID = "custom_owner_formula";
+export const DEFAULT_OWNER_PROFIT_FORMULA_ID = "comprehensive_profit_2_invoiced";
 
 export const OWNER_PROFIT_FORMULAS = [
   {
-    id: DEFAULT_OWNER_PROFIT_FORMULA_ID,
-    name: "Custom Owner Formula",
-    expression: "CUSTOMER OUTSTANDING + PAYMENTS RECEIVED + STOCK READY TO SELL + COMPANY CAPITAL + SENDING INVOICE - (Total Expenses - Wages) - GRV VALUE - Wages",
+    id: "comprehensive_profit_2_invoiced",
+    name: "Comprehensive Profit 2 (Invoiced)",
+    expression: "TOTAL SALE + REMAINING CHEMICAL + COMPANY INVENTORY + STOCK VALUE",
     terms: [
-      ["CUSTOMER OUTSTANDING", "customer_outstanding", 1],
-      ["PAYMENTS RECEIVED", "payments_received", 1],
-      ["STOCK READY TO SELL", "stock_ready_to_sell", 1],
-      ["COMPANY CAPITAL", "company_capital", 1],
-      ["SENDING INVOICE", "invoiced", 1],
-      ["EXPENSES (EXCLUDING WAGES)", "expenses_excluding_wages", -1],
-      ["GRV VALUE", "grv_value", -1],
-      ["WAGES", "wages", -1],
-    ],
-  },
-  {
-    id: "owner_profit_no_double_count_net",
-    name: "Owner Profit (No Double Count - Net)",
-    expression: "CUSTOMER OUTSTANDING + PAYMENTS RECEIVED + STOCK READY TO SELL + (COMPANY CAPITAL_net - STOCK READY TO SELL) - SENDING INVOICE - Total Expenses - GRV VALUE",
-    terms: [
-      ["CUSTOMER OUTSTANDING", "customer_outstanding", 1],
-      ["PAYMENTS RECEIVED", "payments_received", 1],
-      ["STOCK READY TO SELL", "stock_ready_to_sell", 1],
-      ["COMPANY CAPITAL_net", "company_capital", 1],
-      ["STOCK READY TO SELL (netted from capital)", "stock_ready_to_sell", -1],
-      ["SENDING INVOICE", "invoiced", -1],
-      ["TOTAL EXPENSES", "total_expenses", -1],
-      ["GRV VALUE", "grv_value", -1],
+      ["TOTAL SALE", "invoiced", 1],
+      ["REMAINING CHEMICAL", "remaining_chemical", 1],
+      ["COMPANY INVENTORY", "company_inventory", 1],
+      ["STOCK VALUE", "stock_ready_to_sell", 1],
     ],
   },
   {
@@ -42,27 +23,14 @@ export const OWNER_PROFIT_FORMULAS = [
     ],
   },
   {
-    id: "comprehensive_profit_2_invoiced",
-    name: "Comprehensive Profit 2 (Invoiced)",
-    expression: "SENDING INVOICE + STOCK READY TO SELL + REMAINING MATERIAL - GRV VALUE - Total Expenses",
+    id: "zuny_1",
+    name: "ZUNY.1",
+    expression: "SENDING INVOICES - GRV - EXPENSES (EXCLUDING SALARIES) - SALARIES",
     terms: [
-      ["SENDING INVOICE", "invoiced", 1],
-      ["STOCK READY TO SELL", "stock_ready_to_sell", 1],
-      ["REMAINING MATERIAL", "remaining_material", 1],
-      ["GRV VALUE", "grv_value", -1],
-      ["TOTAL EXPENSES", "total_expenses", -1],
-    ],
-  },
-  {
-    id: "comprehensive_profit_2b_collected",
-    name: "Comprehensive Profit 2B (Collected)",
-    expression: "PAYMENTS RECEIVED + STOCK READY TO SELL + REMAINING MATERIAL - GRV VALUE - Total Expenses",
-    terms: [
-      ["PAYMENTS RECEIVED", "payments_received", 1],
-      ["STOCK READY TO SELL", "stock_ready_to_sell", 1],
-      ["REMAINING MATERIAL", "remaining_material", 1],
-      ["GRV VALUE", "grv_value", -1],
-      ["TOTAL EXPENSES", "total_expenses", -1],
+      ["SENDING INVOICES", "invoiced", 1],
+      ["GRV", "grv_value", -1],
+      ["EXPENSES (EXCLUDING SALARIES)", "expenses_excluding_wages", -1],
+      ["SALARIES", "wages", -1],
     ],
   },
 ];
@@ -82,6 +50,7 @@ export function calculateOwnerProfitFormula(report, formulaId = DEFAULT_OWNER_PR
   const wagesRow = (report.expenses?.rows || []).find((row) => row.name === "Wages");
   const values = {
     ...report.kpis,
+    company_inventory: report.kpis?.company_inventory ?? report.kpis?.remaining_material,
     expenses_excluding_wages: report.profit?.owner_expenses_excluding_wages
       ?? (isAmount(report.expenses?.total) && isAmount(wagesRow?.amount)
         ? roundMoney(Number(report.expenses.total) - Number(wagesRow.amount))
@@ -113,25 +82,6 @@ export function applyOwnerProfitFormula(report, formulaId) {
   const formula = calculateOwnerProfitFormula(report, formulaId);
   const formulaWarnings = [];
   const formulaNotes = [];
-  if (formula.id === DEFAULT_OWNER_PROFIT_FORMULA_ID) {
-    if (Number(formula.components.find((item) => item.label === "WAGES")?.value || 0) !== 0) {
-      formulaWarnings.push(
-        "OWNER PROFIT wage check: Wages are included in Total Expenses and are excluded from its expense subtotal before the separate Wages deduction.",
-      );
-    }
-    formulaWarnings.push(
-      "OWNER PROFIT capital check: Stock Ready to Sell is added separately as requested, although Company Capital already includes Stock Ready to Sell and Remaining Material (including Remaining Chemical & Glue).",
-    );
-    formulaNotes.push(
-      "Custom Owner Formula adds Sending Invoice and subtracts GRV Value; the dashboard breakdown and PDF arithmetic check use these same signs.",
-      "OWNER PROFIT excludes the Wages line from Total Expenses, then subtracts Wages separately so salaries are deducted once.",
-      "OWNER PROFIT adds Stock Ready to Sell and Company Capital separately as requested; Company Capital already includes Stock Ready to Sell and Remaining Material, including Remaining Chemical & Glue.",
-    );
-  } else if (formula.id === "owner_profit_no_double_count_net") {
-    formulaNotes.push(
-      "OWNER PROFIT nets Stock Ready to Sell out of Company Capital before combining them, preventing the stock balance from being counted twice.",
-    );
-  }
   if (formula.value == null) {
     const wages = report.profit?.owner_wages ?? report.expenses?.rows?.find((row) => row.name === "Wages")?.amount;
     if (isAmount(report.expenses?.total) && isAmount(wages) && Number(wages) > Number(report.expenses.total)) {

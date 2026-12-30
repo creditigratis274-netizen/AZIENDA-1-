@@ -15,7 +15,9 @@ const report = {
     company_capital: 1807002.3,
     invoiced: 2590433,
     grv_value: 1846206,
+    remaining_chemical: 722535.3,
     remaining_material: 775435.3,
+    company_inventory: 775435.3,
   },
   expenses: {
     total: 287803,
@@ -29,41 +31,88 @@ const report = {
   notes: [],
 };
 
-test("all Owner Profit formulas recalculate with the report's raw values", () => {
+test("available Owner Profit formulas recalculate with the report's raw values", () => {
   const expected = new Map([
-    ["custom_owner_formula", 7388993.3],
-    ["owner_profit_no_double_count_net", 1176560.3],
     ["cash_basis_owner_profit", -140009],
-    ["comprehensive_profit_2_invoiced", 2263426.3],
-    ["comprehensive_profit_2b_collected", 1666993.3],
+    ["zuny_1", 456424],
+    ["comprehensive_profit_2_invoiced", 5119970.6],
   ]);
   assert.equal(OWNER_PROFIT_FORMULAS[0].id, DEFAULT_OWNER_PROFIT_FORMULA_ID);
+  assert.equal(OWNER_PROFIT_FORMULAS.length, 3);
+  assert.ok(!OWNER_PROFIT_FORMULAS.some((formula) => formula.id === "custom_owner_formula"));
+  assert.ok(!OWNER_PROFIT_FORMULAS.some((formula) => formula.id === "owner_profit_no_double_count_net"));
+  assert.ok(!OWNER_PROFIT_FORMULAS.some((formula) => formula.id === "comprehensive_profit_2b_collected"));
   for (const formula of OWNER_PROFIT_FORMULAS) {
     const calculation = calculateOwnerProfitFormula(report, formula.id);
     assert.equal(calculation.value, expected.get(formula.id));
-    if (formula.id === DEFAULT_OWNER_PROFIT_FORMULA_ID) {
-      assert.equal(calculation.components.find((component) => component.label === "SENDING INVOICE").sign, "+");
-      assert.equal(calculation.components.find((component) => component.label === "GRV VALUE").sign, "-");
-      assert.match(calculation.expression, /\+ SENDING INVOICE .* - GRV VALUE/);
+    if (formula.id === "zuny_1") {
+      assert.equal(calculation.name, "ZUNY.1");
+      assert.deepEqual(
+        calculation.components.map(({ label, sign }) => [label, sign]),
+        [
+          ["SENDING INVOICES", "+"],
+          ["GRV", "-"],
+          ["EXPENSES (EXCLUDING SALARIES)", "-"],
+          ["SALARIES", "-"],
+        ],
+      );
     }
   }
 });
 
-test("applying a formula updates the report value and replaces formula-specific audit notes", () => {
-  const custom = applyOwnerProfitFormula(report, DEFAULT_OWNER_PROFIT_FORMULA_ID);
-  assert.equal(custom.profit.owner_profit, 7388993.3);
-  assert.ok(custom.audit.warnings.some((warning) => warning.includes("Company Capital already includes")));
+test("Owner Profit formulas match the requested cent-precision audit example", () => {
+  const auditReport = {
+    ...report,
+    kpis: {
+      ...report.kpis,
+      customer_outstanding: 395405,
+      payments_received: 31642,
+      stock_ready_to_sell: 886556,
+      company_capital: 1036686,
+      invoiced: 10337,
+      grv_value: 0,
+      remaining_material: 150130,
+      remaining_chemical: 144045,
+      company_inventory: 150130,
+    },
+    expenses: {
+      total: 3408.35,
+      rows: [{ name: "Wages", amount: 2408.35 }],
+    },
+    profit: {
+      owner_expenses_excluding_wages: 1000,
+      owner_wages: 2408.35,
+    },
+  };
+  const expected = new Map([
+    ["cash_basis_owner_profit", 28233.65],
+    ["zuny_1", 6928.65],
+    ["comprehensive_profit_2_invoiced", 1191068],
+  ]);
 
-  const net = applyOwnerProfitFormula(custom, "owner_profit_no_double_count_net");
-  assert.equal(net.profit.owner_profit, 1176560.3);
-  assert.ok(!net.audit.warnings.some((warning) => warning.includes("Company Capital already includes")));
-  assert.ok(net.audit.warnings.some((warning) => warning === "Existing report warning."));
+  for (const [formulaId, value] of expected) {
+    assert.equal(calculateOwnerProfitFormula(auditReport, formulaId).value, value);
+  }
+});
+
+test("applying a formula updates the report value and replaces formula-specific audit notes", () => {
+  const comprehensive = applyOwnerProfitFormula(report, DEFAULT_OWNER_PROFIT_FORMULA_ID);
+  assert.equal(comprehensive.profit.owner_profit, 5119970.6);
+
+  const cash = applyOwnerProfitFormula(comprehensive, "cash_basis_owner_profit");
+  assert.equal(cash.profit.owner_profit, -140009);
+  assert.ok(!cash.audit.warnings.some((warning) => warning.includes("Company Capital already includes")));
+  assert.ok(cash.audit.warnings.some((warning) => warning === "Existing report warning."));
 });
 
 test("formula recalculation stays unavailable when required fields are missing", () => {
   assert.equal(
-    calculateOwnerProfitFormula({ ...report, kpis: { ...report.kpis, grv_value: null } }).value,
+    calculateOwnerProfitFormula({ ...report, kpis: { ...report.kpis, remaining_chemical: null } }).value,
     null,
   );
   assert.throws(() => calculateOwnerProfitFormula(report, "unknown"), /Unknown Owner Profit formula/);
+  assert.throws(
+    () => calculateOwnerProfitFormula(report, "owner_profit_no_double_count_net"),
+    /Unknown Owner Profit formula/,
+  );
 });

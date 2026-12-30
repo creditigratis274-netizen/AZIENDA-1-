@@ -66,7 +66,10 @@ export default function CompanyInventory() {
     .catch((error) => { toast.error(apiError(error)); setItems([]); });
   useEffect(() => { load(); }, []);
 
-  const categories = useMemo(() => [...new Set([...CATEGORIES, ...(items || []).map((item) => item.category)])], [items]);
+  const categories = useMemo(() => isSuperIqFoam
+    ? ["Fabric Roll", "Plastic Roll", "Glue", "Cotton"]
+    : [...new Set([...CATEGORIES, ...(items || []).map((item) => item.category)])],
+  [items, isSuperIqFoam]);
   const visible = (items || []).filter((item) => !filter || item.category === filter);
 
   const openAdd = () => { setEditId(null); setForm({ ...blank }); };
@@ -227,7 +230,7 @@ export default function CompanyInventory() {
   return (
     <div data-testid="company-inventory-page">
       <PageHeader title="Company Inventory" subtitle="Resources used by the company: glue, tape, fabric rolls, ribbon, cotton and more.">
-        {canEdit && <Btn onClick={openAdd} data-testid="add-inventory-product-btn"><Plus size={16} /> Add Product</Btn>}
+        {canEdit && !isSuperIqFoam && <Btn onClick={openAdd} data-testid="add-inventory-product-btn"><Plus size={16} /> Add Product</Btn>}
       </PageHeader>
 
       {isSuperIqFoam && (

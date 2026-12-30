@@ -91,6 +91,46 @@ def _report_inputs():
     return financial, company_items, chemical_items
 
 
+def _arithmetic_audit_inputs():
+    financial = {
+        "summary": {
+            "total_invoices": 10337.00,
+            "sales_status": "available",
+            "payments_received": 31642.00,
+            "payments_received_status": "available",
+            "pending_payments": 395405.00,
+            "historical_outstanding_status": "available",
+            "grv": 0,
+            "grv_manual_review_count": 0,
+            "stock_value_zone2": 886556.00,
+            "stock_value_zone2_status": "available",
+            "expenses": 1000.00,
+            "salaries": 2408.35,
+        },
+        "transactions": {
+            "grvs": [],
+            "expenses": [{"category": "Other", "amount": 1000.00}],
+            "salaries": [{"amount": 2408.35}],
+        },
+    }
+    company_items = [
+        {"name": "Fabric Roll Black", "category": "Fabric", "total": 1},
+        {"name": "Fabric Roll Pink", "category": "Fabric", "total": 1},
+        {"name": "Fabric Roll Simple", "category": "Fabric", "total": 1},
+        {"name": "Plastic", "category": "Plastic Roll", "unit": "Roll", "total": 1},
+        {"name": "Glue", "category": "Glue", "unit": "kg", "total": 0},
+    ]
+    chemical_items = [
+        {"chemical": "PPG", "available_quantity": 0},
+        {"chemical": "TDI", "available_quantity": 0},
+        {"chemical": "MCL", "available_quantity": 0},
+        {"chemical": "AMINE", "available_quantity": 5761.8},
+        {"chemical": "T9", "available_quantity": 0},
+        {"chemical": "GLUE", "available_quantity": 9999},
+    ]
+    return financial, company_items, chemical_items
+
+
 def test_performance_report_matches_reference_calculations_and_fixed_costs():
     financial, company_items, chemical_items = _report_inputs()
 
@@ -112,6 +152,7 @@ def test_performance_report_matches_reference_calculations_and_fixed_costs():
         "stock_ready_pcs": 5342.0,
         "remaining_chemical": 722535.3,
         "remaining_material": 775435.3,
+        "company_inventory": 775435.3,
         "company_capital": 1807002.3,
     }
     assert report["expenses"]["total"] == 287803.0
@@ -144,26 +185,22 @@ def test_performance_report_matches_reference_calculations_and_fixed_costs():
     assert report["profit"] == {
         "invoiced": 456424.0,
         "collected": -140009.0,
-        "comprehensive_invoiced": 2263426.3,
+        "comprehensive_invoiced": 5119970.6,
         "comprehensive_collected": 1666993.3,
-        "owner_profit": 7388993.3,
+        "owner_profit": 5119970.6,
         "owner_expenses_excluding_wages": 182803.0,
         "owner_wages": 105000.0,
     }
-    assert any("Wages are included in Total Expenses" in warning
-               for warning in report["audit"]["warnings"])
-    assert any("Company Capital already includes Stock Ready to Sell" in warning
-               for warning in report["audit"]["warnings"])
     owner_components = report["owner_profit_formula"]["components"]
-    assert next(item for item in owner_components if item["label"] == "SENDING INVOICE") == {
-        "label": "SENDING INVOICE",
+    assert next(item for item in owner_components if item["label"] == "TOTAL SALE") == {
+        "label": "TOTAL SALE",
         "sign": "+",
         "value": 2590433.0,
     }
-    assert next(item for item in owner_components if item["label"] == "GRV VALUE") == {
-        "label": "GRV VALUE",
-        "sign": "-",
-        "value": 1846206.0,
+    assert next(item for item in owner_components if item["label"] == "REMAINING CHEMICAL") == {
+        "label": "REMAINING CHEMICAL",
+        "sign": "+",
+        "value": 722535.3,
     }
     owner_check = next(
         check for check in report["audit"]["checks"]
@@ -177,17 +214,110 @@ def test_performance_report_matches_reference_calculations_and_fixed_costs():
     assert REFERENCE_UNIT_COSTS[0]["chemicals_per_kg"]["GLUE"] == 40
 
 
-def test_performance_report_recalculates_all_owner_profit_formulas():
+def test_performance_report_reconciles_requested_arithmetic_and_input_coverage():
+    financial, company_items, chemical_items = _arithmetic_audit_inputs()
+
+    report = build_performance_report(
+        financial, company_items, chemical_items, "2026-12-01", "2026-12-30", 4368,
+    )
+
+    assert sum(
+        report["reference_unit_costs"]["fabric_per_roll"][name]
+        for name in ("Black", "Pink", "Simple")
+    ) == 6050
+    assert report["fabric"]["rows"][-1]["available_value"] == 6050
+    assert report["chemicals"]["total_available_value"] == 144045
+    assert report["plastic"]["available_value"] == 35
+    assert report["kpis"]["remaining_material"] == 150130
+    assert report["kpis"]["company_capital"] == 1036686
+    assert report["expenses"]["total"] == 3408.35
+    expense_rows = {row["name"]: row["amount"] for row in report["expenses"]["rows"]}
+    assert expense_rows["Wages"] == 2408.35
+    assert expense_rows["Other Operating Expenses"] == 1000
+    assert all(
+        expense_rows[name] == 0
+        for name in ("Home Expenses", "Factory", "Diesel", "Truck Repairs")
+    )
+    assert report["profit"]["invoiced"] == 6928.65
+    assert report["profit"]["collected"] == 28233.65
+    assert report["profit"]["comprehensive_invoiced"] == 1191068.0
+    assert report["profit"]["comprehensive_collected"] == 1064919.65
+    assert report["profit"]["owner_profit"] == 1191068.0
+
+    selected_formula_values = {
+        formula["id"]: formula["value"]
+        for formula in (
+            build_performance_report(
+                financial, company_items, chemical_items,
+                "2026-12-01", "2026-12-30", 4368,
+                owner_profit_formula_id=formula_id,
+            )["owner_profit_formula"]
+            for formula_id in (
+                "cash_basis_owner_profit",
+                "zuny_1",
+                "comprehensive_profit_2_invoiced",
+            )
+        )
+    }
+    assert selected_formula_values == {
+        "cash_basis_owner_profit": 28233.65,
+        "zuny_1": 6928.65,
+        "comprehensive_profit_2_invoiced": 1191068.0,
+    }
+
+    chemicals = {
+        row["name"]: row for row in report["chemicals"]["available"]
+    }
+    assert chemicals["AMINE"]["value"] == 144045
+    assert chemicals["T9"]["value"] == 0
+    assert chemicals["GLUE"]["value"] == 0
+    warnings = "\n".join(report["audit"]["warnings"])
+    assert "No current Chemicals inventory record" not in warnings
+    assert "No current Company Inventory record was found for GLUE" not in warnings
+    assert "GRV VALUE is R 0,00 for 2026-12-01 to 2026-12-30" in warnings
+    assert "Chemicals Received is R 0,00 for 2026-12-01 to 2026-12-30" in warnings
+    for category in ("Home Expenses", "Factory", "Diesel", "Truck Repairs"):
+        assert f"{category} is R 0,00" in warnings
+    assert any(
+        check["label"] == "Company Capital (Net / Reconciled) = Stock + Remaining Material"
+        and check["status"] == "pass"
+        for check in report["audit"]["checks"]
+    )
+    checks_by_label = {check["label"]: check for check in report["audit"]["checks"]}
+    for label in (
+        "Remaining Material = Chemicals & Glue + Fabric + Plastic",
+        "Company Capital (Net / Reconciled) = Stock + Remaining Material",
+        "Profit 1 = Invoiced Sales - GRV - Expenses",
+        "Profit 1B = Payments - GRV - Expenses",
+        "Profit 2 = Total Sale + Remaining Chemical + Company Inventory + Stock Value",
+        "Profit 2B = Profit 1B + Stock + Remaining Material",
+        "Operating expense details match ERP expense total",
+        "Calculated wage details match ERP salary total",
+    ):
+        assert checks_by_label[label]["status"] == "pass"
+        assert checks_by_label[label]["difference"] == 0
+    assert any(
+        check["label"] == "Live fabric inventory vs. base report snapshot"
+        and check["status"] == "warning"
+        and check["difference"] == -46850
+        for check in report["audit"]["checks"]
+    )
+
+
+def test_performance_report_recalculates_all_selectable_owner_profit_formulas():
     financial, company_items, chemical_items = _report_inputs()
     expected = {
-        "custom_owner_formula": 7388993.3,
-        "owner_profit_no_double_count_net": 1176560.3,
         "cash_basis_owner_profit": -140009.0,
-        "comprehensive_profit_2_invoiced": 2263426.3,
-        "comprehensive_profit_2b_collected": 1666993.3,
+        "zuny_1": 456424.0,
+        "comprehensive_profit_2_invoiced": 5119970.6,
     }
 
     assert OWNER_PROFIT_FORMULAS[0]["id"] == DEFAULT_OWNER_PROFIT_FORMULA_ID
+    formula_ids = {formula["id"] for formula in OWNER_PROFIT_FORMULAS}
+    assert len(formula_ids) == 3
+    assert "custom_owner_formula" not in formula_ids
+    assert "owner_profit_no_double_count_net" not in formula_ids
+    assert "comprehensive_profit_2b_collected" not in formula_ids
     for formula_id, owner_profit in expected.items():
         report = build_performance_report(
             financial,
@@ -200,15 +330,23 @@ def test_performance_report_recalculates_all_owner_profit_formulas():
         )
         assert report["profit"]["owner_profit"] == owner_profit
         assert report["owner_profit_formula"]["id"] == formula_id
+        if formula_id == "zuny_1":
+            assert report["owner_profit_formula"]["name"] == "ZUNY.1"
+            assert [
+                (component["label"], component["sign"])
+                for component in report["owner_profit_formula"]["components"]
+            ] == [
+                ("SENDING INVOICES", "+"),
+                ("GRV", "-"),
+                ("EXPENSES (EXCLUDING SALARIES)", "-"),
+                ("SALARIES", "-"),
+            ]
 
-    net_report = build_performance_report(
-        financial, company_items, chemical_items, "2026-12-01", "2026-12-30", 5342,
-        owner_profit_formula_id="owner_profit_no_double_count_net",
-    )
-    assert not any(
-        "Company Capital already includes Stock Ready to Sell" in warning
-        for warning in net_report["audit"]["warnings"]
-    )
+    with pytest.raises(ValueError, match="Unknown Owner Profit formula"):
+        build_performance_report(
+            financial, company_items, chemical_items, "2026-12-01", "2026-12-30", 5342,
+            owner_profit_formula_id="owner_profit_no_double_count_net",
+        )
 
 
 def test_performance_report_includes_live_plastic_in_remaining_material_and_profit():
@@ -221,7 +359,7 @@ def test_performance_report_includes_live_plastic_in_remaining_material_and_prof
 
     assert report["plastic"]["available_value"] == 3500
     assert report["kpis"]["remaining_material"] == 778935.3
-    assert report["profit"]["comprehensive_invoiced"] == 2266926.3
+    assert report["profit"]["comprehensive_invoiced"] == 5123470.6
     assert report["reconciliation"]["status"] == "pass"
 
 
@@ -263,14 +401,13 @@ def test_performance_report_marks_unavailable_erp_values_instead_of_zeroing_them
     )
 
     assert report["kpis"]["customer_outstanding"] is None
-    assert report["profit"]["owner_profit"] is None
+    assert report["profit"]["owner_profit"] == 4707720.6
     assert report["chemicals"]["available"][1]["quantity_kg"] is None
     assert report["chemicals"]["total_available_value"] is None
     assert report["kpis"]["remaining_chemical"] == 516410.3
     assert report["chemical_status"] == "partial"
     assert any("TDI" in warning for warning in report["audit"]["warnings"])
     assert any("Remaining Chemical is a partial subtotal" in warning for warning in report["audit"]["warnings"])
-    assert any("Owner Formula is unavailable" in warning for warning in report["audit"]["warnings"])
 
 
 def test_performance_report_shows_priced_stock_subtotal_when_some_items_are_unpriced():
@@ -530,7 +667,7 @@ def test_owner_profit_formula_setting_persists_per_user_with_audit_metadata(monk
     assert saved["updated_at"] == "2026-12-30T10:00:00+00:00"
     assert loaded["owner_profit_formula_id"] == formula_id
     assert loaded["selected_formula"]["id"] == formula_id
-    assert len(loaded["formulas"]) == 5
+    assert len(loaded["formulas"]) == 3
     assert another_user["owner_profit_formula_id"] == DEFAULT_OWNER_PROFIT_FORMULA_ID
     assert settings.documents["owner-profit-formula:owner-1"]["updated_by"] == "owner-1"
 
@@ -540,6 +677,22 @@ def test_owner_profit_formula_settings_reject_unknown_formula_ids():
         server.PerformanceReportFormulaSettingsIn(
             owner_profit_formula_id="not-a-formula",
         )
+
+
+def test_removed_saved_owner_profit_formula_falls_back_to_default(monkeypatch):
+    class Settings:
+        async def find_one(self, *_args):
+            return {
+                "id": "owner-profit-formula:owner-1",
+                "owner_profit_formula_id": "owner_profit_no_double_count_net",
+            }
+
+    monkeypatch.setattr(server, "db", SimpleNamespace(report_settings=Settings()))
+
+    setting, formula_id = asyncio.run(server._load_performance_report_formula_setting({"id": "owner-1"}))
+
+    assert setting["owner_profit_formula_id"] == "owner_profit_no_double_count_net"
+    assert formula_id == DEFAULT_OWNER_PROFIT_FORMULA_ID
 
 
 def test_pdf_export_snapshot_persists_the_full_report_and_reference_version(monkeypatch):

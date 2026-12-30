@@ -218,6 +218,23 @@ def test_company_inventory_defaults_lock_aliases_and_reference_cost_keys():
     ) == 40
     assert server._company_inventory_default_key({**glue, "unit": "L"}) is None
 
+    cotton = {
+        "name": "Cotton",
+        "category": "Cotton",
+        "aliases": ["COTTON"],
+        "is_default": True,
+    }
+    assert server._company_inventory_default_key(cotton) == "cotton"
+    assert server.company_inventory_unit_cost(cotton, server.REFERENCE_UNIT_COSTS[0]) is None
+    assert {product["key"] for product in server.COMPANY_INVENTORY_DEFAULT_PRODUCTS} == {
+        "fabric_black",
+        "fabric_pink",
+        "fabric_simple",
+        "plastic",
+        "glue",
+        "cotton",
+    }
+
 
 def test_legacy_glue_inventory_migrates_once_to_company_inventory_preserving_units(monkeypatch):
     company_items = [{
