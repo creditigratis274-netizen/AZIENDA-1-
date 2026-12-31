@@ -219,13 +219,13 @@ def test_assistant_stock_zero_requires_confirmation_and_can_be_cancelled(monkeyp
     preview, cancel = asyncio.run(run())
 
     assert preview["session_id"] == "chat-1"
-    assert "tutti i 2 prodotti" in preview["answer"]
-    assert "1 richiedono una rettifica" in preview["answer"]
-    assert "Nessuna modifica" in preview["answer"]
-    assert "CONFERMA AZZERAMENTO STOCK" in preview["answer"]
+    assert "Ho trovato 2 prodotti" in preview["answer"]
+    assert "1. Azzerare solo le giacenze negative" in preview["answer"]
+    assert "2. Azzerare le quantità di tutti i prodotti" in preview["answer"]
     assert cancel["answer"] == "Anteprima annullata. Le giacenze non sono state modificate."
     assert operations.rows[0]["status"] == "cancelled"
     assert operations.rows[0]["stock_ids"] == ["stock-1", "stock-2"]
+    assert operations.rows[0]["awaiting_option"] is True
     assert server.parse_assistant_stock_zero_intent("non azzerare tutto lo stock") is False
     assert server.parse_assistant_stock_zero_intent("azzerare tutto lo stock")
     assert server.parse_assistant_stock_zero_intent("azzera lo stock")
@@ -233,16 +233,39 @@ def test_assistant_stock_zero_requires_confirmation_and_can_be_cancelled(monkeyp
     assert server.parse_assistant_stock_zero_intent("zero all stock")
     assert server.parse_assistant_stock_zero_intent("metti tutti i prodotti current stock a 0")
     assert server.parse_assistant_stock_zero_intent("azzera Simple 910x100 stock") is False
+    assert server.parse_assistant_stock_zero_option("1") == "negative"
+    assert server.parse_assistant_stock_zero_option("opzione 2") == "all"
 
 
-def test_assistant_stock_zero_confirmation_posts_a_tracked_adjustment(monkeypatch):
+@pytest.mark.parametrize(
+    ("selection", "expected_movements", "expected_answer"),
+    [
+        (
+            "1",
+            [("stock-2", "adjustment_in", 4.0, 1)],
+            "Completato: ho azzerato le giacenze negative di 1 prodotti.",
+        ),
+        (
+            "2",
+            [
+                ("stock-1", "adjustment_out", 12.0, -1),
+                ("stock-2", "adjustment_in", 4.0, 1),
+            ],
+            "Completato: ho azzerato le quantità di 2 prodotti",
+        ),
+    ],
+)
+def test_assistant_stock_zero_option_posts_scoped_adjustments(
+    monkeypatch, selection, expected_movements, expected_answer,
+):
     operation = {
         "id": "zero-op-1",
         "user_id": "owner-1",
         "session_id": "chat-1",
         "status": "preview",
+        "awaiting_option": True,
         "fingerprint": "stock-fingerprint",
-        "stock_ids": ["stock-1", "stock-2"],
+        "stock_ids": ["stock-1", "stock-2", "stock-3"],
         "expires_at": "2099-01-01T00:00:00+00:00",
     }
 
@@ -291,7 +314,8 @@ def test_assistant_stock_zero_confirmation_posts_a_tracked_adjustment(monkeypatc
     monkeypatch.setattr(server, "_assistant_stock_zero_state", lambda **_kwargs: asyncio.sleep(0, result={
         "stocks": [
             {"id": "stock-1", "product": "Simple", "size": "910x100", "current": 12},
-            {"id": "stock-2", "product": "Other", "size": "A", "current": 0},
+            {"id": "stock-2", "product": "Other", "size": "A", "current": -4},
+            {"id": "stock-3", "product": "Other", "size": "B", "current": 0},
         ],
         "fingerprint": "stock-fingerprint",
     }))
@@ -300,19 +324,19 @@ def test_assistant_stock_zero_confirmation_posts_a_tracked_adjustment(monkeypatc
 
     async def post_movement(stock, movement_type, quantity, user, **kwargs):
         posted.append((stock["id"], movement_type, quantity, kwargs["direction"], kwargs["reason"]))
-        return {"id": "movement-1"}
+        return {"id": f"movement-{stock['id']}"}
 
     monkeypatch.setattr(server, "post_movement", post_movement)
 
     async def confirm():
         not_confirmed = await server.assistant_chat(
-            server.AssistantIn(message="solo le giacenze", session_id="chat-1"),
+            server.AssistantIn(message="non ho scelto", session_id="chat-1"),
             {"id": "owner-1", "company_id": server.DEFAULT_COMPANY_ID, "role": "admin"},
         )
         posts_before_confirmation = len(posted)
         confirmed = await server.assistant_chat(
             server.AssistantIn(
-                message="CONFERMA AZZERAMENTO STOCK",
+                message=selection,
                 session_id="chat-1",
             ),
             {"id": "owner-1", "company_id": server.DEFAULT_COMPANY_ID, "role": "admin"},
@@ -321,19 +345,20 @@ def test_assistant_stock_zero_confirmation_posts_a_tracked_adjustment(monkeypatc
 
     not_confirmed, posts_before_confirmation, result = asyncio.run(confirm())
 
-    assert "Nessuna modifica applicata" in not_confirmed["answer"]
+    assert "Scegli l'operazione rispondendo 1 o 2" in not_confirmed["answer"]
     assert posts_before_confirmation == 0
-    assert result["answer"].startswith("Completato:")
-    assert locked_stock_ids == ["stock-1", "stock-2"]
-    assert posted == [(
-        "stock-1",
-        "adjustment_out",
-        12.0,
-        -1,
-        "AI Chat confirmed zeroing of all products in the Stock section",
-    )]
-    assert fake_db.assistant_stock_zero_operations.rows[0]["status"] == "confirmed"
-    assert fake_db.assistant_stock_zero_operations.rows[0]["movement_ids"] == ["movement-1"]
+    assert result["answer"].startswith(expected_answer)
+    assert locked_stock_ids == ["stock-1", "stock-2", "stock-3"]
+    assert [
+        movement[:4] for movement in posted
+    ] == expected_movements
+    assert fake_db.assistant_stock_zero_operations.rows[0]["status"] == "completed"
+    assert fake_db.assistant_stock_zero_operations.rows[0]["selected_option"] == (
+        "negative" if selection == "1" else "all"
+    )
+    assert fake_db.assistant_stock_zero_operations.rows[0]["movement_ids"] == [
+        f"movement-{movement[0]}" for movement in expected_movements
+    ]
 
 
 def test_stock_rebuild_parser_reads_card_rows_and_date():

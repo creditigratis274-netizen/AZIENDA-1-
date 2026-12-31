@@ -541,6 +541,82 @@ def test_daily_aggregate_replaces_legacy_pcs_out_without_double_counting():
     assert values == {"2026-12-28": 25}
 
 
+def test_outgoing_stock_shortage_saves_pcs_out_without_conflicting_upsert(monkeypatch):
+    class Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        def start_transaction(self):
+            return self
+
+    class DeductionCollection:
+        async def find_one(self, *_args, **_kwargs):
+            return None
+
+        async def find_one_and_update(self, _query, update, **_kwargs):
+            set_fields = set(update.get("$set", {}))
+            insert_fields = set(update.get("$setOnInsert", {}))
+            assert not set_fields.intersection(insert_fields)
+            assert update["$set"]["company_id"] == server.DEFAULT_COMPANY_ID
+            assert update["$setOnInsert"]["id"]
+            return {"ok": True}
+
+    stock = {
+        "id": "stock-1",
+        "product": "Simple",
+        "size": "760x50",
+        "opening": 0,
+    }
+    pcs_out_records = []
+
+    async def listall(collection, *_args, **_kwargs):
+        if collection == "stock":
+            return [stock]
+        if collection == "stock_movements":
+            return []
+        raise AssertionError(f"Unexpected collection: {collection}")
+
+    async def insert(collection, data, **_kwargs):
+        assert collection == "stock_pcs_out"
+        record = dict(data)
+        pcs_out_records.append(record)
+        return record
+
+    monkeypatch.setattr(server, "listall", listall)
+    monkeypatch.setattr(server, "StockLock", NoopStockLock)
+    monkeypatch.setattr(server, "client", SimpleNamespace(
+        start_session=lambda: asyncio.sleep(0, result=Session()),
+    ))
+    monkeypatch.setattr(server, "db", SimpleNamespace(
+        stock_outgoing_deductions=DeductionCollection(),
+    ))
+    monkeypatch.setattr(server, "insert", insert)
+
+    result = asyncio.run(server.confirm_outgoing_deduction(
+        server.StockOutgoingDeductionIn(
+            report_date="2026-12-31",
+            confirm=True,
+            lines=[server.StockOutgoingDeductionLine(
+                product="Simple",
+                size="760x50",
+                category="Simple",
+                quantity=5,
+            )],
+        ),
+        owner(),
+    ))
+
+    assert result["ok"] is True
+    assert result["movement_ids"] == []
+    assert len(result["pcs_out_records"]) == 1
+    assert result["pcs_out_records"][0]["quantity"] == 5
+    assert result["pcs_out_records"][0]["record_type"] == "automatic_stock_shortage"
+    assert len(pcs_out_records) == 1
+
+
 def test_pcs_out_is_saved_to_the_selected_company_without_stock_movement(monkeypatch):
     monkeypatch.setenv("ADMIN_EMAIL", "owner@example.com")
     selected_company = "imraan-plastics"

@@ -11369,7 +11369,6 @@ async def confirm_outgoing_deduction(body: StockOutgoingDeductionIn, user=Depend
                                 }, "$setOnInsert": {
                                     "_id": row["identity"],
                                     "id": row["identity"],
-                                    "company_id": company_id,
                                 }},
                                 upsert=True,
                             )
@@ -26653,6 +26652,33 @@ def parse_assistant_stock_zero_confirmation(message):
     }
 
 
+def parse_assistant_stock_zero_option(message):
+    text = re.sub(r"[^\w\s]", " ", str(message or "").casefold())
+    text = " ".join(text.split())
+    if text in {
+        "1",
+        "opzione 1",
+        "option 1",
+        "solo negative",
+        "solo le negative",
+        "solo giacenze negative",
+        "solo le giacenze negative",
+    }:
+        return "negative"
+    if text in {
+        "2",
+        "opzione 2",
+        "option 2",
+        "tutte",
+        "tutte le quantita",
+        "tutte le giacenze",
+        "tutti i prodotti",
+        "tutto lo stock",
+    }:
+        return "all"
+    return None
+
+
 def parse_assistant_stock_zero_cancellation(message):
     text = re.sub(r"[^\w\s]", " ", str(message or "").casefold())
     text = " ".join(text.split())
@@ -27368,11 +27394,12 @@ async def _assistant_stock_rebuild_chat(body, user, text):
 async def _assistant_stock_zero_chat(body, user, text):
     is_intent = parse_assistant_stock_zero_intent(text)
     is_confirmation = parse_assistant_stock_zero_confirmation(text)
+    option = parse_assistant_stock_zero_option(text)
     is_cancellation = parse_assistant_stock_zero_cancellation(text)
-    if not (is_intent or is_confirmation or is_cancellation):
+    has_action = is_intent or is_confirmation or option or is_cancellation
+    if not has_action and not body.session_id:
         return None
 
-    require_stock_rebuild_admin(user)
     if body.session_id and not await db.assistant_sessions.find_one(
         {"id": body.session_id, "user_id": user["id"]}, {"_id": 0, "id": 1},
     ):
@@ -27381,11 +27408,28 @@ async def _assistant_stock_zero_chat(body, user, text):
     company_context = active_company_id.set(DEFAULT_COMPANY_ID)
     try:
         pending = await _assistant_stock_zero_pending(body.session_id, user["id"])
+        if not has_action and not pending:
+            return None
+        require_stock_rebuild_admin(user)
+
+        if pending and not (is_intent or is_confirmation or option or is_cancellation):
+            answer = (
+                "Scegli l'operazione rispondendo 1 o 2:\n"
+                "1. Azzerare solo le giacenze negative; quelle positive restano invariate.\n"
+                "2. Azzerare le quantità di tutti i prodotti, sia negative sia positive.\n"
+                "Per annullare, scrivi ANNULLA."
+            )
+            session_id = await _persist_assistant_chat_turn(
+                body.session_id, user, text, answer,
+            )
+            return {"session_id": session_id, "answer": answer}
+
         if pending and is_intent:
             answer = (
-                "Ho già preparato l'anteprima per tutti i prodotti nella sezione Stock. "
-                "Per azzerare tutte le quantità correnti, scrivi esattamente: "
-                "CONFERMA AZZERAMENTO STOCK. Per annullare, scrivi ANNULLA AZZERAMENTO STOCK."
+                "Scegli l'operazione rispondendo 1 o 2:\n"
+                "1. Azzerare solo le giacenze negative; quelle positive restano invariate.\n"
+                "2. Azzerare le quantità di tutti i prodotti, sia negative sia positive.\n"
+                "Per annullare, scrivi ANNULLA."
             )
             session_id = await _persist_assistant_chat_turn(
                 body.session_id, user, text, answer,
@@ -27412,12 +27456,13 @@ async def _assistant_stock_zero_chat(body, user, text):
 
             expires_at = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
             answer = (
-                f"Anteprima: porterò a 0 la quantità corrente di tutti i {len(state['stocks'])} "
-                f"prodotti presenti nella sezione Stock ({len(changed_stocks)} richiedono una "
-                "rettifica; gli altri sono già a 0). Prodotti, prezzi e cronologia dei movimenti "
-                "resteranno invariati. Current Stock e Stock Value risulteranno a 0. Nessuna "
-                "modifica è ancora applicata. Per procedere, scrivi esattamente: "
-                "CONFERMA AZZERAMENTO STOCK. L'anteprima scade tra 10 minuti."
+                f"Ho trovato {len(state['stocks'])} prodotti nella sezione Stock, "
+                f"{sum(Decimal(str(stock.get('current', 0))) < 0 for stock in state['stocks'])} "
+                "con giacenza negativa. Scegli l'operazione rispondendo 1 o 2:\n"
+                "1. Azzerare solo le giacenze negative; le giacenze positive restano invariate.\n"
+                "2. Azzerare le quantità di tutti i prodotti, sia negative sia positive.\n"
+                "Prodotti, prezzi e cronologia dei movimenti resteranno invariati. "
+                "Nessuna modifica è ancora applicata. La scelta scade tra 10 minuti."
             )
             session_id = await _persist_assistant_chat_turn(
                 body.session_id, user, text, answer,
@@ -27434,14 +27479,15 @@ async def _assistant_stock_zero_chat(body, user, text):
                 "fingerprint": state["fingerprint"],
                 "stock_ids": [str(stock["id"]) for stock in state["stocks"] if stock.get("id")],
                 "expires_at": expires_at,
+                "awaiting_option": True,
                 "created_by": user["id"],
             })
             return {"session_id": session_id, "answer": answer}
 
         if not pending:
-            if not is_confirmation:
+            if not is_confirmation and not option:
                 return None
-            answer = "Non c'è un'anteprima di azzeramento aperta. Chiedimi prima di azzerare tutto lo stock."
+            answer = "Non c'è una richiesta di azzeramento aperta. Chiedimi prima di azzerare lo stock."
             session_id = await _persist_assistant_chat_turn(
                 body.session_id, user, text, answer,
             )
@@ -27463,17 +27509,17 @@ async def _assistant_stock_zero_chat(body, user, text):
                 {"id": pending["id"], "user_id": user["id"], "status": "preview"},
                 {"$set": {"status": "expired", "updated_at": now_iso()}},
             )
-            answer = "L'anteprima è scaduta; nessuna modifica applicata. Chiedimi di nuovo di azzerare tutto lo stock per crearne una aggiornata."
+            answer = "La scelta è scaduta; nessuna giacenza è stata modificata. Chiedimi di nuovo di azzerare lo stock."
             session_id = await _persist_assistant_chat_turn(
                 body.session_id, user, text, answer,
             )
             return {"session_id": session_id, "answer": answer}
 
-        if not is_confirmation:
+        if not option:
             answer = (
-                "Nessuna modifica applicata. Per azzerare solo le giacenze e mantenere prodotti "
-                "e cronologia, scrivi esattamente: CONFERMA AZZERAMENTO STOCK. "
-                "Per annullare, scrivi ANNULLA AZZERAMENTO STOCK."
+                "Rispondi 1 per azzerare solo le giacenze negative oppure 2 per azzerare "
+                "le quantità di tutti i prodotti, negative e positive. "
+                "Per annullare, scrivi ANNULLA."
             )
             session_id = await _persist_assistant_chat_turn(
                 body.session_id, user, text, answer,
@@ -27507,7 +27553,7 @@ async def _assistant_stock_zero_chat(body, user, text):
                         if state["fingerprint"] != live_pending.get("fingerprint"):
                             raise HTTPException(
                                 409,
-                                "Le giacenze sono cambiate dopo l'anteprima. Nessuna modifica applicata; chiedimi di nuovo di azzerare lo stock.",
+                                "Le giacenze sono cambiate dopo la richiesta. Nessuna modifica applicata; chiedimi di nuovo di azzerare lo stock.",
                             )
                         stocks_by_id = {str(stock["id"]): stock for stock in state["stocks"]}
                         before = []
@@ -27516,7 +27562,9 @@ async def _assistant_stock_zero_chat(body, user, text):
                             if not stock:
                                 raise HTTPException(409, "Un articolo Stock dell'anteprima non esiste più.")
                             quantity = Decimal(str(stock.get("current", 0)))
-                            if quantity == STOCK_REBUILD_ZERO:
+                            if option == "negative" and quantity >= STOCK_REBUILD_ZERO:
+                                continue
+                            if option == "all" and quantity == STOCK_REBUILD_ZERO:
                                 continue
                             direction = -1 if quantity > STOCK_REBUILD_ZERO else 1
                             movement = await post_movement(
@@ -27524,9 +27572,13 @@ async def _assistant_stock_zero_chat(body, user, text):
                                 "adjustment_out" if direction < 0 else "adjustment_in",
                                 float(abs(quantity)),
                                 user,
-                                reason="AI Chat confirmed zeroing of all products in the Stock section",
+                                reason=(
+                                    "AI Chat zeroed negative stock quantities"
+                                    if option == "negative"
+                                    else "AI Chat zeroed all stock quantities"
+                                ),
                                 reference=live_pending["id"],
-                                notes="Stock quantity set to zero through the confirmed AI Chat operation.",
+                                notes=f"Stock quantity set to zero through AI Chat option {option}.",
                                 dedupe_key=f"assistant-stock-zero:{live_pending['id']}:{stock_id}",
                                 direction=direction,
                                 allow_negative=True,
@@ -27548,9 +27600,10 @@ async def _assistant_stock_zero_chat(body, user, text):
                                 "status": "preview",
                             },
                             {"$set": {
-                                "status": "confirmed",
+                                "status": "completed",
+                                "selected_option": option,
                                 "movement_ids": movement_ids,
-                                "confirmed_at": now_iso(),
+                                "completed_at": now_iso(),
                             }},
                             session=session,
                         )
@@ -27563,15 +27616,26 @@ async def _assistant_stock_zero_chat(body, user, text):
                             {"items": before},
                             {"movement_ids": movement_ids, "item_count": len(movement_ids)},
                         )
-                        audit["reason"] = "Admin-confirmed AI Chat zeroing of the Stock section"
+                        audit["reason"] = (
+                            "Admin AI Chat zeroing of negative stock quantities"
+                            if option == "negative"
+                            else "Admin AI Chat zeroing of all Stock quantities"
+                        )
                         await db.audit_log.insert_one(audit, session=session)
                     finally:
                         active_mongo_session.reset(session_token)
 
-        answer = (
-            f"Completato: ho azzerato le giacenze di {len(movement_ids)} articoli "
-            "nella sezione Stock con movimenti di rettifica. Prodotti e cronologia sono stati conservati."
-        )
+        if option == "negative":
+            answer = (
+                f"Completato: ho azzerato le giacenze negative di {len(movement_ids)} prodotti. "
+                "Le giacenze positive sono rimaste invariate."
+            )
+        else:
+            answer = (
+                f"Completato: ho azzerato le quantità di {len(movement_ids)} prodotti nella sezione "
+                "Stock. Current Stock e Stock Value risultano a 0. Prodotti, prezzi e cronologia "
+                "sono stati conservati."
+            )
         session_id = await _persist_assistant_chat_turn(
             body.session_id, user, text, answer,
         )
