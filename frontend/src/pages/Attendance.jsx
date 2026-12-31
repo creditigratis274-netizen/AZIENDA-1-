@@ -5,7 +5,7 @@ import { today } from "@/lib/format";
 import { calculateAttendanceHours } from "@/lib/attendanceHours.mjs";
 import { attendanceStatusMatchesFilter } from "@/lib/attendanceFilters.mjs";
 import { Card, Btn, Input, Select, Modal, PageHeader, Empty } from "@/components/common";
-import { Users, Plus, CheckCheck, Pencil, CalendarCheck, Wallet, Trash2, Download } from "lucide-react";
+import { Users, Plus, CheckCheck, Pencil, CalendarCheck, Wallet, Trash2, Download, RotateCcw } from "lucide-react";
 import SalariesManagement from "@/pages/SalariesManagement";
 import { useAuth } from "@/context/AuthContext";
 
@@ -39,6 +39,7 @@ export default function Attendance() {
   const [employees, setEmployees] = useState([]);
   const [companyDepartments, setCompanyDepartments] = useState([]);
   const [deletedEmployees, setDeletedEmployees] = useState([]);
+  const [restoringEmployeeId, setRestoringEmployeeId] = useState(null);
   const [records, setRecords] = useState([]);
   const [pieceRecords, setPieceRecords] = useState([]);
   const [pieceDraft, setPieceDraft] = useState({});
@@ -78,6 +79,19 @@ export default function Attendance() {
       })
       .catch((e) => { if (requestId === loadRequest.current) toast.error(apiError(e)); })
       .finally(() => { if (requestId === loadRequest.current) setLoading(false); });
+  };
+  const restoreEmployee = async (employee) => {
+    setRestoringEmployeeId(employee.id);
+    try {
+      await api.post(`/employees/${employee.id}/restore`);
+      setDeletedEmployees((current) => current.filter((item) => item.id !== employee.id));
+      toast.success(`${employee.name} restored`);
+      load();
+    } catch (error) {
+      toast.error(apiError(error));
+    } finally {
+      setRestoringEmployeeId(null);
+    }
   };
   useEffect(() => { load(); }, [date, user?.company_id]);
   useEffect(() => {
@@ -623,9 +637,10 @@ export default function Attendance() {
         <Card className="overflow-hidden">
           {deletedEmployees.length === 0 ? <Empty icon={Users} title="No deleted employees" /> : <div className="overflow-x-auto">
             <table className="w-full text-sm">
-              <thead><tr className="bg-slate-50 text-left text-xs text-slate-400"><th className="px-4 py-3">Name</th><th className="px-4 py-3">Department</th><th className="px-4 py-3">Deleted</th></tr></thead>
+              <thead><tr className="bg-slate-50 text-left text-xs text-slate-400"><th className="px-4 py-3">Name</th><th className="px-4 py-3">Department</th><th className="px-4 py-3">Deleted</th><th className="px-4 py-3 text-right">Action</th></tr></thead>
               <tbody>{deletedEmployees.map((employee) => <tr key={employee.id} className="border-t border-border/60" data-testid={`deleted-employee-row-${employee.id}`}>
                 <td className="px-4 py-3 font-semibold text-slate-800">{employee.name}</td><td className="px-4 py-3 text-slate-500">{employeeDepartment(employee)}</td><td className="px-4 py-3 text-slate-500">{employee.deleted_at ? new Date(employee.deleted_at).toLocaleString() : "—"}</td>
+                <td className="px-4 py-3 text-right"><button type="button" onClick={() => restoreEmployee(employee)} disabled={restoringEmployeeId === employee.id} className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 px-2 py-1 text-emerald-700 hover:bg-emerald-50 disabled:opacity-50" aria-label={`Restore ${employee.name}`} data-testid={`restore-employee-${employee.id}`}><RotateCcw size={14} /> {restoringEmployeeId === employee.id ? "Restoring..." : "Restore"}</button></td>
               </tr>)}</tbody>
             </table>
           </div>}

@@ -2,7 +2,7 @@ import axios from "axios";
 import { GET_CACHE_MS, isCacheEntryFresh, pruneExpiredCache } from "./apiCache.mjs";
 import { activeAuthToken } from "./activeAuthToken.mjs";
 
-export const API_BASE_URL = import.meta.env.DEV
+export const API_BASE_URL = import.meta.env?.DEV
   ? "/__api"
   : "/api";
 const BASE = API_BASE_URL;
@@ -72,7 +72,10 @@ async function postStream(url, data, onEvent) {
     }
     dataLines = [];
     if (event.type === "error") throw new Error(event.detail || "The AI chat could not complete the response.");
-    if (event.type === "done") completed = true;
+    if (event.type === "done") {
+      completed = true;
+      invalidateGetCache();
+    }
     onEvent(event);
   };
   const processLine = (line) => {

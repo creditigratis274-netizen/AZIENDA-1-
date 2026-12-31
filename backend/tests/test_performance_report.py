@@ -311,6 +311,28 @@ def test_performance_report_reconciles_requested_arithmetic_and_input_coverage()
     )
 
 
+def test_calculated_payroll_replaces_conflicting_wages_expense_in_owner_formula():
+    financial, company_items, chemical_items = _arithmetic_audit_inputs()
+    financial["summary"]["expenses"] = 46000
+    financial["summary"]["salaries"] = 140000
+    financial["transactions"]["expenses"] = [
+        {"category": "Wages", "amount": 36000},
+        {"category": "Factory", "amount": 10000},
+    ]
+    financial["transactions"]["salaries"] = [{"amount": 140000}]
+
+    report = build_performance_report(
+        financial, company_items, chemical_items, "2026-12-01", "2026-12-30", 4368,
+    )
+
+    expense_rows = {row["name"]: row["amount"] for row in report["expenses"]["rows"]}
+    assert expense_rows["Wages"] == 140000
+    assert report["expenses"]["total"] == 150000
+    assert report["profit"]["owner_wages"] == 140000
+    assert report["profit"]["owner_expenses_excluding_wages"] == 10000
+    assert any("differ from calculated payroll" in warning for warning in report["audit"]["warnings"])
+
+
 def test_performance_report_recalculates_all_selectable_owner_profit_formulas():
     financial, company_items, chemical_items = _report_inputs()
     expected = {

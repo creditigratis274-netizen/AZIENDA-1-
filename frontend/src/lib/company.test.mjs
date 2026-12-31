@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   defaultInvoicePaymentTerms,
+  invoiceStockDeductionEnabled,
   includePreviousInvoiceBalanceByDefault,
   invoiceCustomerBalanceLabels,
   usesFreeformInvoiceItems,
@@ -37,4 +38,10 @@ test("IMRAAN invoices use stock-backed items and keep the existing single price 
   assert.equal(usesPriceZones("superiqfoam"), true);
   assert.equal(usesPriceZones("iqfoam-manufactoring"), false);
   assert.equal(usesFreeformInvoiceItems("iqfoam-manufactoring"), false);
+});
+
+test("stock deduction is disabled only for Super IQ-Foam", () => {
+  assert.equal(invoiceStockDeductionEnabled("superiqfoam"), false);
+  assert.equal(invoiceStockDeductionEnabled("imraan-plastics"), true);
+  assert.equal(invoiceStockDeductionEnabled("iqfoam-manufactoring"), true);
 });

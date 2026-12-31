@@ -16,7 +16,7 @@ const COLORS = {
   white: [255, 255, 255],
 };
 
-export const drawStockRangeReportPdf = (pdf, { blank, getQuantity }) => {
+export const drawStockRangeReportPdf = (pdf, { blank, getQuantity, date = "" }) => {
   const scale = pdf.internal.pageSize.getWidth() / SHEET_WIDTH;
   const px = (value) => value * scale;
   const fontSize = (value) => value * scale * 72 / 25.4;
@@ -52,6 +52,7 @@ export const drawStockRangeReportPdf = (pdf, { blank, getQuantity }) => {
   drawRect(528, 23, 212, 22, COLORS.white, COLORS.border);
   drawRect(528, 23, 58, 22, COLORS.dateLabel, COLORS.border);
   drawText("DATE:", 538, 38, 12, COLORS.navy, "bold");
+  if (date) drawText(date, 594, 38, 12, COLORS.text, "bold");
   drawLine(27, 58, 741, 58, COLORS.navy, 2);
 
   DAILY_STOCK_CARD_TABLES.forEach(({ rows, x, columns }) => {

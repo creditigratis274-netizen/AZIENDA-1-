@@ -699,7 +699,7 @@ def test_financial_report_excludes_opening_balances_from_sales_but_keeps_them_ou
     assert sum(day["invoice_count"] for day in report["daily"]) == 1
 
 
-def test_financial_report_prorates_monthly_fixed_salary_for_weekly_periods():
+def test_financial_report_uses_monthly_salary_totals_for_weekly_periods():
     report = server.build_financial_report(
         date(2026, 10, 26),
         date(2026, 11, 1),
@@ -716,18 +716,18 @@ def test_financial_report_prorates_monthly_fixed_salary_for_weekly_periods():
             {
                 "employee_id": "employee-1", "name": "Monthly worker",
                 "pay_frequency": "monthly_fixed", "monthly_salary": 3100,
-                "gross_salary": 0,
+                "gross_salary": 3100,
             },
             {
                 "employee_id": "employee-2", "name": "Next month worker",
                 "pay_frequency": "monthly_fixed", "monthly_salary": 3000,
-                "gross_salary": 0,
+                "gross_salary": 3000,
             },
         ],
     )
 
-    assert report["summary"]["salaries"] == 1383.98
-    assert sum(row["amount"] for row in report["transactions"]["salaries"]) == 1383.98
+    assert report["summary"]["salaries"] == 6100
+    assert sum(row["amount"] for row in report["transactions"]["salaries"]) == 6100
 
 
 def test_financial_report_diesel_costs_follow_period_expenses_and_vehicle():

@@ -544,7 +544,6 @@ def _expense_report(financial, warnings):
     other_notes = []
     missing_count = 0
     source_expense_total = ZERO
-    has_expense_wages = False
     for row in source_expenses:
         amount = _decimal(row.get("amount"))
         if amount is None:
@@ -581,8 +580,6 @@ def _expense_report(financial, warnings):
             ), "")
             if note and note not in by_category_notes[matched]:
                 by_category_notes[matched].append(note)
-            if matched == "Wages":
-                has_expense_wages = True
         else:
             other += amount
             note = next((
@@ -593,29 +590,33 @@ def _expense_report(financial, warnings):
             if note and note not in other_notes:
                 other_notes.append(note)
     salary_total = ZERO
+    salary_rows_complete = True
     for row in salary_rows:
         amount = _decimal(row.get("amount"))
         if amount is None:
             missing_count += 1
+            salary_rows_complete = False
         else:
             salary_total += amount
-    if salary_total:
-        if by_category["Wages"]:
+    recorded_wages = by_category["Wages"]
+    salary_source_used = salary_rows_complete and salary_total > ZERO
+    if salary_source_used:
+        if recorded_wages and recorded_wages != salary_total:
             warnings.append(
-                "Wages appear in expense entries and calculated payroll; expense entries are used to avoid a possible duplicate."
+                "Wages recorded as expenses differ from calculated payroll; "
+                "calculated payroll is used and recorded Wages are excluded to avoid double counting."
             )
-        else:
-            by_category["Wages"] = salary_total
+        by_category["Wages"] = salary_total
+        by_category_notes["Wages"] = []
     if missing_count:
         warnings.append(f"{missing_count} operating expense or salary record(s) have no valid amount.")
-    salary_source_used = salary_total > 0 and not has_expense_wages
     rows = []
     for name in EXPENSE_CATEGORIES:
         notes = by_category_notes[name]
         if notes:
             note = "; ".join(notes)
         elif name == "Wages" and salary_source_used:
-            note = "Calculated payroll for selected period"
+            note = "Calculated payroll for complete calendar month(s)"
         elif by_category[name] == ZERO:
             note = "No expense entries in selected period"
         else:
@@ -632,7 +633,7 @@ def _expense_report(financial, warnings):
             "note": "; ".join(other_notes) or "Expenses recorded in selected period",
         })
     total = None if missing_count else source_expense_total + (
-        salary_total if salary_source_used else ZERO
+        salary_total - recorded_wages if salary_source_used else ZERO
     )
     return (
         rows,

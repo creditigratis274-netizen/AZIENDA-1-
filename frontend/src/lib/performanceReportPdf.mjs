@@ -196,7 +196,7 @@ function drawPageOne(pdf, report) {
     value: money(row.amount),
   })).concat([{
     label: "Total Expenses",
-    note: "Selected-period operating expenses and calculated payroll",
+    note: "Selected-period operating expenses; payroll for complete calendar month(s)",
     value: money(report.expenses.total),
     bold: true,
     color: COLORS.navy,
@@ -211,7 +211,7 @@ function drawPageOne(pdf, report) {
   pdf.setTextColor(...COLORS.muted);
   const noteY = Math.min(tableBottom + 6, 271);
   pdf.text("Revision: Home Expenses uses corrected R 37.087,00; crossed-out R 31.487,00 is excluded.", MARGIN, noteY);
-  pdf.text("Figures use the selected period; stock and inventory balances are current at generation time.", MARGIN, noteY + 5);
+  pdf.text("Flows use the selected period; payroll covers complete calendar month(s); stock and inventory are current.", MARGIN, noteY + 5);
   if (report.audit.warnings.length) {
     pdf.setTextColor(...COLORS.warning);
     pdf.text(`Pre-export review: ${report.audit.warnings.length} active warning(s) — details on page 3.`, MARGIN, noteY + 10);

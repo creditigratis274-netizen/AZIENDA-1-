@@ -14,6 +14,8 @@ export const usesPriceZones = (companyId) =>
 // Keep legacy freeform invoice handling server-side for previously issued invoices.
 export const usesFreeformInvoiceItems = () => false;
 
+export const invoiceStockDeductionEnabled = (companyId) => companyId !== "superiqfoam";
+
 export const includePreviousInvoiceBalanceByDefault = (companyId) => companyId !== "superiqfoam";
 
 export const defaultInvoicePaymentTerms = (companyId) =>

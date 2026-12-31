@@ -12,6 +12,7 @@ import {
   defaultInvoicePaymentTerms,
   includePreviousInvoiceBalanceByDefault,
   invoiceCustomerBalanceLabels,
+  invoiceStockDeductionEnabled,
   companyProfileName,
   usesFreeformInvoiceItems,
   usesPriceZones,
@@ -117,6 +118,7 @@ export default function InvoiceEditor({
   const unifiedPriceList = usesUnifiedPriceList(user?.company_id);
   const priceZonesEnabled = usesPriceZones(user?.company_id);
   const freeformInvoiceItems = usesFreeformInvoiceItems(user?.company_id);
+  const stockDeductionEnabled = invoiceStockDeductionEnabled(user?.company_id);
   const makeEmptyItem = () => emptyItem(freeformInvoiceItems ? "" : undefined);
   const { id } = useParams();
   const nav = useNavigate();
@@ -967,7 +969,7 @@ export default function InvoiceEditor({
       deductStock = false;
     }
     if (!validate(status) || busy || saveLockRef.current) return false;
-    if (freeformInvoiceItems) deductStock = false;
+    if (!stockDeductionEnabled) deductStock = false;
     const matchedCustomer = customers.find((customer) =>
       customer.active !== false
       && customer.name.trim().toLocaleLowerCase("it-IT")
@@ -1167,6 +1169,10 @@ export default function InvoiceEditor({
     if (reason === null) return;
     if (!reason.trim()) return toast.error("A reason is required to edit an invoice");
     if (targetStatus !== "draft") {
+      if (!stockDeductionEnabled) {
+        await submitEdit(false, reason, false, targetStatus);
+        return;
+      }
       if (snapshot?.stock_deducted && !invoiceStockLinesChanged(snapshot.items, inv.items)) {
         await submitEdit(false, reason, false, targetStatus);
         return;
@@ -1183,7 +1189,7 @@ export default function InvoiceEditor({
       deductStock = false;
     }
     if (busy || saveLockRef.current) return;
-    if (freeformInvoiceItems) deductStock = false;
+    if (!stockDeductionEnabled) deductStock = false;
     saveLockRef.current = true;
     setBusy(true);
     try {
@@ -1239,13 +1245,13 @@ export default function InvoiceEditor({
     } finally { saveLockRef.current = false; setBusy(false); }
   };
 
-  const issueExisting = () => freeformInvoiceItems
+  const issueExisting = () => !stockDeductionEnabled
     ? issueWithStock(false, "issue")
     : setPendingStockSubmit({ action: "issue" });
 
   const issueWithStock = async (deductStock, action, allowNegativeStock = false) => {
     if (busy) return;
-    if (freeformInvoiceItems) deductStock = false;
+    if (!stockDeductionEnabled) deductStock = false;
     setBusy(true);
     try {
       const res = await api.post(`/invoices/${id}/issue`, {

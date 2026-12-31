@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { AlertTriangle, Boxes, Download, Layers3, Pencil, Plus, Trash2 } from "lucide-react";
 import { Btn, Card, Empty, Input, Modal, PageHeader } from "@/components/common";
@@ -9,8 +9,8 @@ import { today } from "@/lib/format";
 const CATEGORIES = ["Glue", "Solo Tape", "Fabric Roll", "Ribbon", "Cotton"];
 const PACKAGINGS = ["Box", "Carton", "Pallet", "Roll", "Drum"];
 const UNITS = ["pcs", "Roll", "rolls", "kg", "L", "m"];
-const WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 const PLASTIC_ROLL_SIZES = ["32", "34", "36", "38", "40", "42", "45", "47", "62"];
+const SHEET_CATEGORY_ORDER = ["Plastic Roll", "Glue", "Fabric Roll", "Solo Tape", "Ribbon", "Cotton"];
 const OTHER = "__other__";
 const fmt = (value) => Number(value || 0).toLocaleString(undefined, { maximumFractionDigits: 2 });
 const fmtMoney = (value) => value == null
@@ -71,6 +71,37 @@ export default function CompanyInventory() {
     : [...new Set([...CATEGORIES, ...(items || []).map((item) => item.category)])],
   [items, isSuperIqFoam]);
   const visible = (items || []).filter((item) => !filter || item.category === filter);
+  const sheetCategories = useMemo(() => {
+    if (!items?.length) {
+      return [
+        { name: "Plastic Rolls", rows: PLASTIC_ROLL_SIZES.map((size) => ({ label: size })) },
+        { name: "Glue", rows: [{ label: "20 Lts Glue (Box)" }] },
+        { name: "Other Materials", rows: ["Solo Tapes", "Cotton", "Ribbon"].map((label) => ({ label })) },
+      ];
+    }
+
+    const grouped = new Map();
+    items.forEach((item) => {
+      const category = String(item.category || "Other Materials");
+      if (!grouped.has(category)) grouped.set(category, []);
+      const size = String(item.size || "").trim();
+      const packaging = String(item.packaging || "").trim();
+      const label = [item.name, size ? `- ${size}` : "", packaging ? `(${packaging})` : ""]
+        .filter(Boolean)
+        .join(" ");
+      const existing = grouped.get(category);
+      if (!existing.some((row) => row.label === label)) existing.push({ label });
+    });
+
+    const categoryNames = [...new Set([
+      ...SHEET_CATEGORY_ORDER.filter((category) => grouped.has(category)),
+      ...[...grouped.keys()].filter((category) => !SHEET_CATEGORY_ORDER.includes(category)),
+    ])];
+    return categoryNames.map((name) => ({
+      name: name === "Plastic Roll" ? "Plastic Rolls" : name === "Other" ? "Other Materials" : name,
+      rows: grouped.get(name),
+    }));
+  }, [items]);
 
   const openAdd = () => { setEditId(null); setForm({ ...blank }); };
   const openEdit = (item) => {
@@ -212,14 +243,14 @@ export default function CompanyInventory() {
         height: sheet.scrollHeight,
         windowWidth: Math.max(document.documentElement.clientWidth, window.innerWidth),
       });
-      const pdf = new jsPDF({ orientation: "landscape", unit: "mm", format: "a4" });
+      const pdf = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
       const margin = 6;
-      const scale = Math.min((297 - margin * 2) / canvas.width, (210 - margin * 2) / canvas.height);
+      const scale = Math.min((210 - margin * 2) / canvas.width, (297 - margin * 2) / canvas.height);
       const width = canvas.width * scale;
       const height = canvas.height * scale;
-      pdf.addImage(canvas.toDataURL("image/png"), "PNG", (297 - width) / 2, (210 - height) / 2, width, height);
-      pdf.save("superiqfoam-blank-company-inventory-calculation.pdf");
-      toast.success("Blank company inventory calculation downloaded");
+      pdf.addImage(canvas.toDataURL("image/png"), "PNG", (210 - width) / 2, (297 - height) / 2, width, height);
+      pdf.save("superiqfoam-company-inventory-monthly-check-sheet.pdf");
+      toast.success("Vertical monthly company inventory PDF sheet downloaded");
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Could not download the stock summary PDF");
     } finally {
@@ -241,15 +272,15 @@ export default function CompanyInventory() {
             disabled={downloadingSummary}
             data-testid="download-weekly-stock-summary"
           >
-            <Download size={16} /> {downloadingSummary ? "Preparing..." : "Download Blank Company Inventory Calculation Sheet"}
+            <Download size={16} /> {downloadingSummary ? "Preparing PDF..." : "Download Monthly Company Inventory PDF Sheet"}
           </Btn>
           <div className="download-only-sheet" aria-hidden="true">
             <div
               id="superiqfoam-weekly-stock-summary"
-              className="company-inventory-sheet mx-auto min-w-[880px] max-w-[1120px] rounded-lg border border-slate-300 bg-white p-3 text-slate-900 shadow-sm"
+              className="company-inventory-sheet mx-auto min-w-[560px] max-w-[660px] rounded-lg border border-slate-300 bg-white p-3 text-slate-900 shadow-sm"
               data-testid="weekly-stock-summary-sheet"
             >
-              <header className="mb-2 grid grid-cols-[1.05fr_1.1fr_1fr] items-center gap-2">
+              <header className="mb-2 grid grid-cols-[1fr_1fr] items-center gap-2">
                 <div className="flex items-center gap-2 border-r-2 border-slate-300 pr-2">
                   <Layers3 size={48} strokeWidth={2.5} className="shrink-0 text-slate-900" aria-hidden="true" />
                   <div className="min-w-0">
@@ -258,68 +289,51 @@ export default function CompanyInventory() {
                   </div>
                 </div>
                 <div className="text-center">
-                  <h3 className="rounded-md bg-[#10263e] px-2 py-1 text-[clamp(15px,2vw,24px)] font-black leading-[1.05] text-white">WEEKLY DAILY<br />STOCK SUMMARY</h3>
-                  <p className="mt-1 text-[11px] font-extrabold tracking-wide">MONDAY – SATURDAY (6 DAYS)</p>
+                  <h3 className="rounded-md bg-[#10263e] px-2 py-1 text-[clamp(15px,2vw,24px)] font-black leading-[1.05] text-white">MONTHLY<br />STOCK CHECK</h3>
+                  <p className="mt-1 text-[11px] font-extrabold tracking-wide">ONE CHECK PER MONTH</p>
                 </div>
-                <div className="space-y-1 rounded-md bg-slate-100 px-2 py-1.5 text-[10px] font-bold">
-                  {["WEEK START DATE:", "CHECKED BY:", "WAREHOUSE:"].map((label) => (
+              </header>
+              <div className="mb-2 grid grid-cols-3 gap-2 rounded-md bg-slate-100 px-2 py-1.5 text-[10px] font-bold">
+                  {["CHECK DATE:", "CHECKED BY:", "WAREHOUSE:"].map((label) => (
                     <div key={label} className="flex items-end gap-1">
                       <span className="whitespace-nowrap">{label}</span>
                       <span className="mb-0.5 min-w-0 flex-1 border-b border-slate-500" aria-hidden="true" />
                     </div>
                   ))}
-                </div>
-              </header>
+              </div>
 
               <table className="w-full table-fixed border-collapse text-[11px] leading-tight">
                 <colgroup>
-                  <col style={{ width: "24%" }} />
-                  {WEEKDAYS.map((day) => <col key={day} style={{ width: "12.666%" }} />)}
+                  <col style={{ width: "30%" }} />
+                  <col style={{ width: "70%" }} />
                 </colgroup>
                 <thead>
                   <tr className="bg-[#10263e] text-white">
-                    {["ITEM / SIZE", ...WEEKDAYS].map((label) => (
-                      <th key={label} scope="col" className="border border-slate-400 px-1 py-2 text-center font-extrabold">
-                        {label}
-                        {label !== "ITEM / SIZE" && <span className="mx-auto mt-1 block w-3/4 border-b border-slate-300" />}
-                      </th>
-                    ))}
+                    <th scope="col" className="border border-slate-400 px-2 py-2 text-left font-extrabold">ITEM / SIZE</th>
+                    <th scope="col" className="border border-slate-400 px-2 py-2 text-center font-extrabold">
+                      MONTHLY COUNT
+                      <span className="mx-auto mt-1 block w-3/4 border-b border-slate-300" />
+                    </th>
                   </tr>
                 </thead>
                 <tbody>
-                  <tr className="bg-[#10263e] text-white">
-                    <th scope="row" className="border border-slate-500 px-2 py-1 text-left font-extrabold">
-                      <span className="mr-2 inline-flex align-middle"><Layers3 size={22} aria-hidden="true" /></span> PLASTIC ROLLS
-                    </th>
-                    <td colSpan={WEEKDAYS.length} className="border border-slate-500" />
-                  </tr>
-                  {PLASTIC_ROLL_SIZES.map((size) => (
-                    <tr key={size} className="h-6">
-                      <th scope="row" className="border border-slate-400 bg-slate-100 px-2 text-center font-semibold">{size}</th>
-                      {WEEKDAYS.map((day) => <td key={day} className="border border-slate-400 bg-white" />)}
-                    </tr>
-                  ))}
-                  <tr className="bg-[#10263e] text-white">
-                    <th scope="row" className="border border-slate-500 px-2 py-1 text-left font-extrabold">
-                      <span className="mr-2 inline-flex align-middle"><Boxes size={22} aria-hidden="true" /></span> GLUE
-                    </th>
-                    <td colSpan={WEEKDAYS.length} className="border border-slate-500" />
-                  </tr>
-                  <tr className="h-6">
-                    <th scope="row" className="border border-slate-400 bg-slate-100 px-2 text-left font-medium">20 Lts Glue (Box)</th>
-                    {WEEKDAYS.map((day) => <td key={day} className="border border-slate-400 bg-white" />)}
-                  </tr>
-                  <tr className="bg-[#10263e] text-white">
-                    <th scope="row" className="border border-slate-500 px-2 py-1 text-left font-extrabold">
-                      <span className="mr-2 inline-flex align-middle"><Boxes size={22} aria-hidden="true" /></span> OTHER MATERIALS
-                    </th>
-                    <td colSpan={WEEKDAYS.length} className="border border-slate-500" />
-                  </tr>
-                  {["Solo Tapes", "Cotton", "Ribbon"].map((item) => (
-                    <tr key={item} className="h-6">
-                      <th scope="row" className="border border-slate-400 bg-slate-100 px-2 text-left font-medium">{item}</th>
-                      {WEEKDAYS.map((day) => <td key={day} className="border border-slate-400 bg-white" />)}
-                    </tr>
+                  {sheetCategories.map((category) => (
+                    <Fragment key={category.name}>
+                      <tr key={`${category.name}-heading`} className="bg-[#10263e] text-white">
+                        <th scope="row" className="border border-slate-500 px-2 py-1 text-left font-extrabold">
+                          <span className="mr-2 inline-flex align-middle">
+                            {category.name === "Plastic Rolls" ? <Layers3 size={22} aria-hidden="true" /> : <Boxes size={22} aria-hidden="true" />}
+                          </span> {category.name.toUpperCase()}
+                        </th>
+                        <td className="border border-slate-500" />
+                      </tr>
+                      {category.rows.map((row) => (
+                        <tr key={`${category.name}-${row.label}`} className="h-6">
+                          <th scope="row" className="border border-slate-400 bg-slate-100 px-2 text-left font-medium">{row.label}</th>
+                          <td className="border border-slate-400 bg-white" />
+                        </tr>
+                      ))}
+                    </Fragment>
                   ))}
                 </tbody>
               </table>

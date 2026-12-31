@@ -139,6 +139,52 @@ def test_employee_delete_removes_live_salary_dependencies_but_keeps_payment_hist
     assert not any(name == "salary_payments" for name, _ in deleted_many)
 
 
+def test_restore_employee_reuses_profile_id_for_existing_attendance(monkeypatch):
+    archived_employee = {
+        "id": "employee-123",
+        "name": "Test Worker",
+        "department": "Production",
+        "active": True,
+        "deleted_at": "2026-12-01T10:00:00Z",
+        "deleted_by": "owner",
+        "attendance_marker": "attendance-remains-linked-to-this-id",
+    }
+    restored_profiles = []
+    removed_archives = []
+
+    class Collection:
+        def __init__(self, name):
+            self.name = name
+
+        async def find_one(self, *_args, **_kwargs):
+            if self.name == "deleted_employees":
+                return dict(archived_employee)
+            return None
+
+        async def insert_one(self, document):
+            restored_profiles.append(dict(document))
+
+        async def delete_one(self, query):
+            removed_archives.append((self.name, query))
+
+    class FakeDB:
+        deleted_employees = Collection("deleted_employees")
+        employees = Collection("employees")
+
+    monkeypatch.setattr(server, "db", FakeDB())
+    monkeypatch.setattr(server, "require_owner", lambda _user: None)
+    monkeypatch.setattr(server, "log_audit", lambda *_args, **_kwargs: asyncio.sleep(0))
+
+    result = asyncio.run(server.restore_employee("employee-123", user={"id": "owner"}))
+
+    assert result["id"] == "employee-123"
+    assert result["attendance_marker"] == "attendance-remains-linked-to-this-id"
+    assert "deleted_at" not in result
+    assert "deleted_by" not in result
+    assert restored_profiles == [result]
+    assert removed_archives == [("deleted_employees", {"id": "employee-123"})]
+
+
 def test_security_guard_has_fixed_1000_weekly_salary_for_45_hours():
     security = next(
         employee for employee in seed_data.EMPLOYEE_PAYROLL_ROSTER

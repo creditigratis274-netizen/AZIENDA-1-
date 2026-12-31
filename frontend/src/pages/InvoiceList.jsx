@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { fmtMoney, fmtDate, fmtDateTime, STATUS_META, documentFilename, today } from "@/lib/format";
 import { Card, Btn, Input, Badge, PageHeader, Empty, Modal } from "@/components/common";
-import { Eye, FileText, Package, Search, Plus, Pencil, Trash2, Download, RotateCcw, Archive, Link2Off, RefreshCw, LoaderCircle, Printer, Send, Building2, Copy } from "lucide-react";
+import { Eye, FileText, Package, Search, Plus, Pencil, Trash2, Download, RotateCcw, Archive, Link2Off, RefreshCw, LoaderCircle, Printer, Send, Building2 } from "lucide-react";
 import { toast } from "sonner";
 import { api, apiError } from "@/lib/api";
 import { useAuth } from "@/context/AuthContext";
@@ -98,6 +98,7 @@ export default function InvoiceList({ express = false }) {
   const [dailyItems, setDailyItems] = useState(null);
   const [dailyItemsLoading, setDailyItemsLoading] = useState(false);
   const [dailyItemsError, setDailyItemsError] = useState("");
+  const [dailyItemsDeducting, setDailyItemsDeducting] = useState(false);
   const [stockFromOpen, setStockFromOpen] = useState(false);
   const [stockFromText, setStockFromText] = useState("");
   const [stockPreview, setStockPreview] = useState(null);
@@ -1054,6 +1055,45 @@ export default function InvoiceList({ express = false }) {
       setStockPreviewLoading(false);
     }
   };
+  const deductDailyItemsFromStock = async () => {
+    if (!dailyItems?.items?.length || dailyItemsDeducting) return;
+    const lines = dailyItems.items.map((item) => ({
+      product: item.product || "",
+      size: item.size || "",
+      category: item.category || "",
+      sku: item.sku || "",
+      product_id: item.product_id || "",
+      quantity: Number(item.quantity),
+    })).filter((line) => Number.isFinite(line.quantity) && line.quantity > 0);
+    if (lines.length === 0) return;
+
+    setDailyItemsDeducting(true);
+    setDailyItemsError("");
+    try {
+      const preview = await api.post("/stock/outgoing-deduction/preview", {
+        report_date: dailyItems.report_date,
+        lines,
+      });
+      if (preview.has_lower_cumulative) {
+        toast.error("The daily outgoing total decreased. No stock was added back.");
+        return;
+      }
+      if (preview.manual_resolution_required) {
+        toast.error("Some outgoing pieces could not be matched to a single stock item.");
+        return;
+      }
+      await api.post("/stock/outgoing-deduction/confirm", {
+        report_date: dailyItems.report_date,
+        confirm: true,
+        lines,
+      });
+      toast.success("Outgoing pieces deducted from stock");
+    } catch (error) {
+      setDailyItemsError(apiError(error));
+    } finally {
+      setDailyItemsDeducting(false);
+    }
+  };
   const confirmStockDeduction = async () => {
     if (!stockPreview) return;
     const lines = parseStockPastedLines(stockFromText).map((line) => {
@@ -1127,17 +1167,6 @@ export default function InvoiceList({ express = false }) {
               }}
               data-testid={express ? "express-daily-items-open" : "invoice-daily-items-open"}
             ><Package size={16} /> Today's Outgoing Pieces</Btn>}
-            {!express && <Btn
-              className="whitespace-nowrap"
-              variant="outline"
-              onClick={() => {
-                setStockFromText("");
-                setStockPreview(null);
-                setStockPreviewError("");
-                setStockFromOpen(true);
-              }}
-              data-testid="from-stock-open"
-            ><Package size={16} /> - from stock</Btn>}
           </div>
         </div>
       </PageHeader>
@@ -1683,26 +1712,21 @@ export default function InvoiceList({ express = false }) {
                   </table>
                 </div>
               )}
-              {dailyItems.items.length > 0 && <div className="flex justify-end">
-                <Btn
-                  type="button"
-                  variant="outline"
-                  onClick={async () => {
-                    const lines = dailyItems.items.map((item) =>
-                      [item.product, item.size, item.category, item.sku || "", item.product_id || "", Number(item.quantity)].join("\t")
-                    );
-                    const tsv = ["Product\tSize\tCategory\tSKU\tProduct ID\tQuantity PCS", ...lines].join("\n");
-                    try {
-                      await navigator.clipboard.writeText(tsv);
-                      toast.success("Outgoing pieces copied");
-                    } catch {
-                      toast.error("Could not access the clipboard");
-                    }
-                  }}
-                  data-testid="daily-items-copy"
-                ><Copy size={16} /> COPY</Btn>
-              </div>}
             </>
+          )}
+          {!express && dailyItems?.items?.length > 0 && (
+            <div className="flex justify-end">
+              <Btn
+                type="button"
+                variant="outline"
+                disabled={dailyItemsDeducting}
+                onClick={deductDailyItemsFromStock}
+                data-testid="daily-items-from-stock"
+              >
+                <Package size={16} />
+                {dailyItemsDeducting ? "Deducting..." : "- from stock these pcs"}
+              </Btn>
+            </div>
           )}
         </div>
       </Modal>

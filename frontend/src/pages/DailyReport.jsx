@@ -295,7 +295,7 @@ const FINANCIAL_SECTIONS = [
   ["cogs", "Cost of goods sold", "Verified historical batch cost"],
   ["historical_cost_unavailable", "Historical cost unavailable", "Sales not linked to verified batch costs"],
   ["expenses", "Expenses", "Recorded expenses and completed fleet costs"],
-  ["salaries", "Salaries", "Calculated gross payroll; monthly fixed pay is prorated to the period"],
+  ["salaries", "Salaries", "Calculated gross payroll for each complete calendar month touched by the period"],
   ["buyings", "Buyings", "Purchases included in Total Expenses under existing report rules"],
   ["grvs", "GRV", "Accepted stock receipt value included in Total Expenses under existing report rules"],
 ];

@@ -235,16 +235,33 @@ def test_dashboard_profit_filters_timestamp_records_by_local_company_date():
     assert result["profit"] is None
 
 
-def test_salary_cost_for_period_prorates_monthly_fixed_pay(monkeypatch):
+def test_salary_cost_for_period_uses_the_complete_calendar_month(monkeypatch):
     async def salary_report(start_date, end_date):
-        assert (start_date, end_date) == ("2026-01-16", "2026-01-31")
+        assert (start_date, end_date) == ("2026-01-01", "2026-01-31")
         return {"employees": [
-            {"pay_frequency": "monthly_fixed", "monthly_salary": 3100, "gross_salary": 0},
+            {"pay_frequency": "monthly_fixed", "monthly_salary": 3100, "gross_salary": 3100},
             {"pay_frequency": "weekly_fixed", "gross_salary": 120},
         ]}
 
     monkeypatch.setattr(server, "salary_report", salary_report)
-    assert asyncio.run(server.salary_cost_for_period("2026-01-16", "2026-01-31")) == 1720
+    assert asyncio.run(server.salary_cost_for_period("2026-01-16", "2026-01-20")) == 3220
+
+
+def test_salary_cost_for_period_sums_full_months_across_month_boundary(monkeypatch):
+    async def salary_report(start_date, end_date):
+        assert (start_date, end_date) in {
+            ("2026-01-01", "2026-01-31"),
+            ("2026-02-01", "2026-02-28"),
+        }
+        return {
+            "employees": [{
+                "employee_id": f"worker-{start_date[5:7]}",
+                "gross_salary": 1000,
+            }],
+        }
+
+    monkeypatch.setattr(server, "salary_report", salary_report)
+    assert asyncio.run(server.salary_cost_for_period("2026-01-30", "2026-02-02")) == 2000
 
 
 def test_salary_cost_summary_marks_missing_rates_and_unmatched_work_incomplete(monkeypatch):

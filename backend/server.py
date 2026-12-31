@@ -12587,6 +12587,21 @@ async def get_deleted_employees(user=Depends(get_current_user)):
     require_owner(user)
     return await listall("deleted_employees", sort=("deleted_at", -1))
 
+@api.post("/employees/{eid}/restore")
+async def restore_employee(eid: str, user=Depends(get_current_user)):
+    require_owner(user)
+    employee = await db.deleted_employees.find_one({"id": eid}, {"_id": 0})
+    if not employee:
+        raise HTTPException(404, "Deleted employee not found")
+    if await db.employees.find_one({"id": eid}, {"_id": 0}):
+        raise HTTPException(409, "Employee is already active")
+
+    restored = {key: value for key, value in employee.items() if key not in ("deleted_at", "deleted_by", "archive_reason", "merged_into_employee_id")}
+    await db.employees.insert_one(restored)
+    await db.deleted_employees.delete_one({"id": eid})
+    await log_audit("employee", eid, "restored", user, before=employee, after=restored)
+    return clean(restored)
+
 @api.post("/employees")
 async def add_employee(body: EmployeeIn, user=Depends(get_current_user)):
     validate_employee_worker_type(body, user)
@@ -13425,66 +13440,78 @@ async def salary_report(start_date, end_date, *, include_monthly_salaries=False)
     }
 
 
-async def salary_cost_summary_for_period(start_date, end_date):
+async def salary_reports_for_period(start_date, end_date):
     period_start = date.fromisoformat(str(start_date)[:10])
     period_end = date.fromisoformat(str(end_date)[:10])
-    report = await salary_report(period_start.isoformat(), period_end.isoformat())
-    employees = report["employees"]
-    missing_rate_count = sum(
-        bool(employee.get("salary_rate_missing"))
+    salary_period_dates(period_start.isoformat(), period_end.isoformat())
+    month_periods = []
+    month_start = period_start.replace(day=1)
+    while month_start <= period_end:
+        month_end = month_start.replace(
+            day=calendar.monthrange(month_start.year, month_start.month)[1],
+        )
+        month_periods.append((month_start.isoformat(), month_end.isoformat()))
+        month_start = (month_end + timedelta(days=1)).replace(day=1)
+    return await asyncio.gather(*(
+        salary_report(month_start, month_end)
+        for month_start, month_end in month_periods
+    ))
+
+
+async def salary_cost_summary_for_period(start_date, end_date):
+    reports = await salary_reports_for_period(start_date, end_date)
+    employees = [
+        employee
+        for report in reports
+        for employee in report["employees"]
+    ]
+    missing_rate_employee_ids = {
+        employee.get("employee_id")
         for employee in employees
-        if employee.get("active", True) or employee.get("days") or employee.get("piece_days")
+        if employee.get("salary_rate_missing")
+        and (
+            employee.get("active", True)
+            or employee.get("days")
+            or employee.get("piece_days")
+        )
+    }
+    unmatched_attendance_count = sum(
+        len(report.get("unmatched_attendance_records") or [])
+        for report in reports
     )
-    unmatched_attendance_count = len(report.get("unmatched_attendance_records") or [])
-    unmatched_piecework_count = len(report.get("unmatched_piecework_records") or [])
+    unmatched_piecework_count = sum(
+        len(report.get("unmatched_piecework_records") or [])
+        for report in reports
+    )
     return {
         "value": r2(sum(
             (
-                D(salary_amount_for_period(employee, period_start, period_end))
+                D(employee.get("gross_salary", 0))
                 for employee in employees
             ),
             Decimal("0"),
         )),
         "status": (
             "incomplete"
-            if missing_rate_count or unmatched_attendance_count or unmatched_piecework_count
+            if missing_rate_employee_ids or unmatched_attendance_count or unmatched_piecework_count
             else "available"
         ),
-        "missing_rate_count": missing_rate_count,
+        "missing_rate_count": len(missing_rate_employee_ids),
         "unmatched_attendance_count": unmatched_attendance_count,
         "unmatched_piecework_count": unmatched_piecework_count,
-        "resolved_attendance_reference_count": report.get(
-            "resolved_attendance_reference_count", 0,
+        "resolved_attendance_reference_count": sum(
+            report.get("resolved_attendance_reference_count", 0)
+            for report in reports
         ),
-        "resolved_piecework_reference_count": report.get(
-            "resolved_piecework_reference_count", 0,
+        "resolved_piecework_reference_count": sum(
+            report.get("resolved_piecework_reference_count", 0)
+            for report in reports
         ),
     }
 
 
 async def salary_cost_for_period(start_date, end_date):
     return (await salary_cost_summary_for_period(start_date, end_date))["value"]
-
-
-def salary_amount_for_period(employee, period_start, period_end):
-    if employee.get("pay_frequency") != "monthly_fixed" or employee.get("monthly_salary") is None:
-        return r2(employee.get("gross_salary", 0))
-    total = Decimal("0")
-    month_start = period_start.replace(day=1)
-    while month_start <= period_end:
-        month_end = month_start.replace(
-            day=calendar.monthrange(month_start.year, month_start.month)[1],
-        )
-        overlap_start = max(period_start, month_start)
-        overlap_end = min(period_end, month_end)
-        if overlap_start <= overlap_end:
-            total += (
-                D(employee["monthly_salary"])
-                * D((overlap_end - overlap_start).days + 1)
-                / D((month_end - month_start).days + 1)
-            )
-        month_start = (month_end + timedelta(days=1)).replace(day=1)
-    return r2(total)
 
 
 @api.get("/salaries")
@@ -24170,15 +24197,15 @@ def build_financial_report(start, end, mode, *, invoices, payments, linked_payme
     salary_rows = [
         {
             "id": row.get("employee_id"),
-            "date": end.isoformat(),
+            "date": row.get("salary_period_end") or end.isoformat(),
             "category": "Salary",
             "description": row.get("name") or "",
             "supplier": row.get("department") or "",
-            "amount": salary_amount_for_period(row, start, end),
+            "amount": r2(row.get("gross_salary", 0)),
             "reference": "",
             "status": "Calculated",
         }
-        for row in salary_rows if salary_amount_for_period(row, start, end) > 0
+        for row in salary_rows if D(row.get("gross_salary", 0)) > 0
     ]
 
     movements_by_invoice = {}
@@ -24433,6 +24460,7 @@ def build_financial_report(start, end, mode, *, invoices, payments, linked_payme
             "Outstanding Balance is reconstructed at the selected period end. If invoice/payment history is incomplete, it is marked unavailable rather than replaced with today's balance.",
             "Zone 2 stock value uses current ledger quantities and active, confirmed selling prices for the selected company. Price history is not available for a historical stock valuation.",
             "Total Expenses includes recorded business/fleet expenses, confirmed GRV totals, and calculated salaries. Buyings remain a separate register and are excluded to prevent duplicate Buying/GRV counting. Production costs are excluded.",
+            "Calculated salaries cover each complete calendar month touched by the selected period, from the first through the last day of the month.",
             "OWNER PROFIT Margin = OWNER PROFIT / Total Sales × 100; it is unavailable when Sales are zero or a required value is incomplete.",
             "Chemical inventory value is reported separately in ZAR and is not included in estimated profit. No verified Chemical unit-cost basis is configured.",
             "Payments Received are reported separately from invoice Sales. Outstanding Balance may overlap with Sales because it represents unpaid invoice portions; this overlap is retained by owner instruction.",
@@ -24487,15 +24515,20 @@ async def get_financial_report(
     }
 
     async def load_period(period_start, period_end, outstanding_snapshot):
-        invoices, payments, expenses, vehicle_records, buyings, grvs, salary_data = await asyncio.gather(
+        invoices, payments, expenses, vehicle_records, buyings, grvs, salary_reports = await asyncio.gather(
             financial_period_records("invoices", period_start, period_end, conditions={}),
             financial_period_records("payments", period_start, period_end, conditions={}),
             financial_period_records("expenses", period_start, period_end, conditions={"archived": {"$ne": True}}),
             financial_period_records("vehicle_records", period_start, period_end),
             financial_period_records("buyings", period_start, period_end, conditions={"archived": {"$ne": True}}),
             financial_period_records("grvs", period_start, period_end, date_field="received_date"),
-            salary_report(period_start.isoformat(), period_end.isoformat()),
+            salary_reports_for_period(period_start, period_end),
         )
+        salary_rows = [
+            {**employee, "salary_period_end": report["end_date"]}
+            for report in salary_reports
+            for employee in report["employees"]
+        ]
         linked_grv_ids = list({
             buying.get("transferred_to_grv_id")
             for buying in buyings
@@ -24546,7 +24579,7 @@ async def get_financial_report(
             grvs=grvs, linked_buying_grvs=linked_buying_grvs,
             invoice_movements=invoice_movements,
             payment_invoices=payment_invoices,
-            salary_rows=salary_data["employees"],
+            salary_rows=salary_rows,
             vehicles_by_id=vehicles_by_id,
             all_outstanding_invoices=all_outstanding_invoices,
             all_outstanding_payments=all_outstanding_payments,
@@ -26580,6 +26613,52 @@ class AssistantStockRebuildIn(BaseModel):
     session_id: Optional[str] = None
 
 
+def parse_assistant_stock_zero_intent(message):
+    text = str(message or "").casefold()
+    has_stock = re.search(r"\b(stock|stocks|inventory|giacenz\w*|magazzin\w*)\b", text)
+    has_zero = re.search(
+        r"\b(zero|azzer\w*)\b|(?<!\w)0+(?:[,.]0+)?(?!\w)",
+        text,
+    )
+    has_all = re.search(r"\b(tutto|tutti|tutte|all|everything|entire|each|every)\b", text)
+    has_action = re.search(
+        r"\b(fai|fare|fate|metti|mettere|porta|portare|azzera|azzerare|imposta|impostare|set|setta|make|put|clear|reset|zero)\b",
+        text,
+    )
+    direct_stock_zero = re.search(
+        r"\b(?:azzera(?:re)?|zero(?:\s+out)?|set|setta|metti|porta|imposta|clear)\s+"
+        r"(?:(?:all|everything|only|solo|tutto|tutta|tutti|tutte)\s+)?"
+        r"(?:(?:lo|la|le|the)\s+)?"
+        r"(?:current\s+)?(?:stock|inventory|giacenz\w*|magazzin\w*)\b",
+        text,
+    )
+    has_negation = re.search(r"\b(non|not|never|don't|do not)\b", text)
+    return bool(
+        has_stock
+        and has_zero
+        and (has_all or direct_stock_zero)
+        and (has_action or direct_stock_zero)
+        and not has_negation
+    )
+
+
+def parse_assistant_stock_zero_confirmation(message):
+    text = re.sub(r"[^\w\s]", " ", str(message or "").casefold())
+    text = " ".join(text.split())
+    return text in {
+        "conferma azzeramento stock",
+        "confermo azzeramento stock",
+        "confirm stock zero",
+        "confirm zero stock",
+    }
+
+
+def parse_assistant_stock_zero_cancellation(message):
+    text = re.sub(r"[^\w\s]", " ", str(message or "").casefold())
+    text = " ".join(text.split())
+    return text in {"annulla", "annulla azzeramento stock", "cancel", "cancel stock zero"}
+
+
 class StockRebuildPreviewActionIn(BaseModel):
     preview_id: str = Field(min_length=1, max_length=100)
     message: str = Field(default="Applica lo stock calcolato da te", max_length=4000)
@@ -26587,6 +26666,10 @@ class StockRebuildPreviewActionIn(BaseModel):
 
 class StockRebuildProposalActionIn(BaseModel):
     proposal_id: str = Field(min_length=1, max_length=100)
+
+
+class AssistantStockRebuildSubmitIn(BaseModel):
+    preview_id: str = Field(min_length=1, max_length=100)
 
 
 class AssistantOrderDraftItem(BaseModel):
@@ -26666,12 +26749,869 @@ ASSISTANT_CHAT_SYSTEM_MESSAGE = (
 )
 
 
+async def _assistant_stock_zero_state(session=None):
+    stock_rows = await listall("stock", limit=None, session=session)
+    stock_ids = [str(stock["id"]) for stock in stock_rows if stock.get("id")]
+    movements = await listall(
+        "stock_movements",
+        {"stock_id": {"$in": stock_ids}},
+        limit=None,
+        session=session,
+    ) if stock_ids else []
+    movements_by_stock = {}
+    for movement in movements:
+        movements_by_stock.setdefault(movement.get("stock_id"), []).append(movement)
+
+    stocks = []
+    for stock in stock_rows:
+        current = apply_stock_movements(
+            dict(stock), movements_by_stock.get(stock.get("id"), []),
+        )
+        stocks.append({**stock, "current": current["current"]})
+
+    fingerprint_stock = [
+        {
+            key: stock.get(key)
+            for key in ("id", "product", "product_id", "size", "opening")
+        }
+        for stock in stock_rows
+    ]
+    fingerprint_stock.sort(key=lambda stock: str(stock.get("id") or ""))
+    movements.sort(key=lambda movement: str(movement.get("id") or ""))
+    return {
+        "stocks": stocks,
+        "fingerprint": stock_rebuild_fingerprint(fingerprint_stock, movements, []),
+    }
+
+
+async def _assistant_stock_zero_pending(session_id, user_id):
+    if not session_id:
+        return None
+    operations = await listall(
+        "assistant_stock_zero_operations",
+        {"session_id": session_id, "user_id": user_id, "status": "preview"},
+        sort=("created_at", -1),
+        limit=1,
+    )
+    return operations[0] if operations else None
+
+
+def _assistant_stock_rebuild_start_intent(message):
+    text = str(message or "").casefold()
+    return (
+        parse_stock_rebuild_intent(text)
+        and not re.search(r"\b(non|not|never|don't|do not)\b", text)
+    )
+
+
+def _assistant_stock_rebuild_finish_intent(message):
+    text = re.sub(r"[^\w\s]", " ", str(message or "").casefold())
+    return " ".join(text.split()) in {
+        "fine produzione",
+        "fine ricostruzione",
+        "calcola stock",
+        "genera anteprima stock",
+        "finish production",
+        "finish stock reconstruction",
+    }
+
+
+def _assistant_stock_rebuild_expected_rows():
+    return [
+        (right_stock_canonical_product(product), size)
+        for product, size in DAILY_STOCK_ENTRY_ITEMS
+    ]
+
+
+def _assistant_stock_rebuild_parse_counts(message):
+    counts = {}
+    errors = []
+    date_matches = re.findall(r"\b\d{4}-\d{2}-\d{2}\b", str(message or ""))
+    content = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", " ", str(message or ""))
+    expected = {
+        daily_stock_identity_key(product, size): (product, size)
+        for product, size in _assistant_stock_rebuild_expected_rows()
+    }
+    row_pattern = re.compile(
+        r"^\s*(.+?)\s+(\d{3,4}\s*[x×]\s*\d{2,3})\s*(?:=|:|,|\t)\s*(\d+)\s*$",
+        re.IGNORECASE,
+    )
+    ignored_line = re.compile(
+        r"^\s*(conto fisico|physical count|stock count|produzione|production|"
+        r"data|date|prodotto|product|quantit[aà]|quantity|qty|fine produzione)\b",
+        re.IGNORECASE,
+    )
+    for line_number, line in enumerate(re.split(r"[\n;]+", content), 1):
+        if not line.strip() or ignored_line.match(line):
+            continue
+        match = row_pattern.match(line)
+        if not match:
+            if re.search(r"\d{3,4}\s*[x×]\s*\d{2,3}", line):
+                errors.append(f"Riga {line_number}: formato non valido ({line.strip()[:100]}).")
+            continue
+        product = right_stock_canonical_product(match.group(1))
+        size = right_stock_size_key(match.group(2))
+        key = daily_stock_identity_key(product, size)
+        if key not in expected:
+            errors.append(f"Riga {line_number}: prodotto/misura non presenti nel modulo ({match.group(1).strip()} {match.group(2)}).")
+            continue
+        if key in counts:
+            errors.append(f"Riga {line_number}: {product} {size} è ripetuto.")
+            continue
+        counts[key] = int(match.group(3))
+    return {
+        "date": date_matches[0] if date_matches else None,
+        "multiple_dates": len(set(date_matches)) > 1,
+        "counts": counts,
+        "errors": errors,
+    }
+
+
+async def _assistant_stock_rebuild_inventory_state(session=None):
+    stock_rows = await listall("stock", limit=None, session=session)
+    expected_keys = {
+        daily_stock_identity_key(product, size)
+        for product, size in _assistant_stock_rebuild_expected_rows()
+    }
+    matching_stock = [
+        stock for stock in stock_rows
+        if daily_stock_identity_key(
+            right_stock_canonical_product(stock.get("product")),
+            stock.get("size"),
+        ) in expected_keys
+    ]
+    stock_ids = sorted(str(stock["id"]) for stock in matching_stock if stock.get("id"))
+    movements = await listall(
+        "stock_movements",
+        {"stock_id": {"$in": stock_ids}},
+        limit=None,
+        session=session,
+    ) if stock_ids else []
+    movements_by_stock = {}
+    for movement in movements:
+        movements_by_stock.setdefault(str(movement.get("stock_id")), []).append(movement)
+
+    stocks_by_identity = {}
+    for stock in matching_stock:
+        identity = daily_stock_identity_key(
+            right_stock_canonical_product(stock.get("product")),
+            stock.get("size"),
+        )
+        current = apply_stock_movements(
+            dict(stock), movements_by_stock.get(str(stock.get("id")), []),
+        )["current"]
+        stocks_by_identity.setdefault(identity, []).append({
+            **stock,
+            "current": current,
+        })
+
+    fingerprint_stock = [
+        {
+            key: stock.get(key)
+            for key in ("id", "product", "size", "opening")
+        }
+        for stock in matching_stock
+    ]
+    fingerprint_stock.sort(key=lambda stock: str(stock.get("id") or ""))
+    movements.sort(key=lambda movement: str(movement.get("id") or ""))
+    return {
+        "stocks_by_identity": stocks_by_identity,
+        "stock_ids": stock_ids,
+        "movements": movements,
+        "fingerprint": stock_rebuild_fingerprint(fingerprint_stock, movements, []),
+    }
+
+
+def _assistant_stock_rebuild_net_outflows(state, baseline_date, end_date):
+    movement_stock = {}
+    for identity, stock_rows in state["stocks_by_identity"].items():
+        for stock in stock_rows:
+            movement_stock[str(stock.get("id"))] = identity
+    outflows = {}
+    for movement in state["movements"]:
+        if movement.get("type") not in {"invoice", "dispatch"}:
+            continue
+        movement_date = str(
+            movement.get("operation_date") or movement.get("date") or "",
+        )[:10]
+        if not baseline_date < movement_date <= end_date:
+            continue
+        identity = movement_stock.get(str(movement.get("stock_id")))
+        if not identity:
+            continue
+        outflows[identity] = (
+            outflows.get(identity, Decimal("0"))
+            - Decimal(str(movement.get("quantity") or 0)) * mov_sign(movement)
+        )
+    return outflows
+
+
+async def _assistant_stock_rebuild_create_preview(rebuild_session, user):
+    state = await _assistant_stock_rebuild_inventory_state()
+    baseline_date = rebuild_session["baseline_date"]
+    production_days = sorted(
+        rebuild_session.get("production_days") or [],
+        key=lambda item: item["date"],
+    )
+    end_date = production_days[-1]["date"] if production_days else baseline_date
+    production_totals = {}
+    for day in production_days:
+        for identity, quantity in day.get("counts", {}).items():
+            production_totals[identity] = (
+                production_totals.get(identity, Decimal("0")) + Decimal(str(quantity))
+            )
+    outflow_totals = _assistant_stock_rebuild_net_outflows(
+        state, baseline_date, end_date,
+    )
+    rows = []
+    blockers = []
+    for product, size in _assistant_stock_rebuild_expected_rows():
+        identity = daily_stock_identity_key(product, size)
+        physical_quantity = Decimal(str(
+            rebuild_session["physical_counts"].get(identity, 0),
+        ))
+        produced_quantity = production_totals.get(identity, Decimal("0"))
+        outflow_quantity = outflow_totals.get(identity, Decimal("0"))
+        target_quantity = physical_quantity + produced_quantity - outflow_quantity
+        target_quantity = target_quantity.quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP,
+        )
+        current_quantity = sum(
+            (Decimal(str(stock.get("current", 0)))
+             for stock in state["stocks_by_identity"].get(identity, [])),
+            Decimal("0"),
+        )
+        if target_quantity < 0:
+            blockers.append(f"{product} {size}: risultato negativo ({target_quantity}).")
+        rows.append({
+            "product": product,
+            "size": size,
+            "physical_quantity": float(physical_quantity),
+            "production_quantity": float(produced_quantity),
+            "outflow_quantity": float(outflow_quantity),
+            "target_quantity": float(target_quantity),
+            "current_quantity": float(current_quantity),
+        })
+
+    preview = await insert("assistant_stock_rebuild_previews", {
+        "user_id": user["id"],
+        "session_id": rebuild_session["session_id"],
+        "rebuild_session_id": rebuild_session["id"],
+        "status": "preview",
+        "baseline_date": baseline_date,
+        "end_date": end_date,
+        "fingerprint": state["fingerprint"],
+        "stock_ids": state["stock_ids"],
+        "rows": rows,
+        "blockers": blockers,
+        "created_by": user["id"],
+    })
+    return {
+        "id": preview["id"],
+        "baseline_date": baseline_date,
+        "end_date": end_date,
+        "rows": rows,
+        "blockers": blockers,
+        "status": "preview",
+    }
+
+
+async def _assistant_stock_rebuild_active_session(session_id, user_id):
+    if not session_id:
+        return None
+    for status in ("collecting", "preview"):
+        sessions = await listall(
+            "assistant_stock_rebuild_sessions",
+            {"session_id": session_id, "user_id": user_id, "status": status},
+            sort=("updated_at", -1),
+            limit=1,
+        )
+        if sessions:
+            return sessions[0]
+    return None
+
+
+async def _assistant_stock_rebuild_chat(body, user, text):
+    is_start = _assistant_stock_rebuild_start_intent(text)
+    is_finish = _assistant_stock_rebuild_finish_intent(text)
+    parsed = _assistant_stock_rebuild_parse_counts(text)
+    if (
+        not is_start and not is_finish and not parsed["counts"]
+        and not parsed["date"] and not parsed["errors"]
+    ):
+        return None
+
+    require_stock_rebuild_admin(user)
+    if body.session_id and not await db.assistant_sessions.find_one(
+        {"id": body.session_id, "user_id": user["id"]}, {"_id": 0, "id": 1},
+    ):
+        raise HTTPException(404, "Conversazione non trovata.")
+
+    company_context = active_company_id.set(DEFAULT_COMPANY_ID)
+    try:
+        rebuild_session = await _assistant_stock_rebuild_active_session(
+            body.session_id, user["id"],
+        )
+        if is_start:
+            if rebuild_session:
+                await db.assistant_stock_rebuild_sessions.update_one(
+                    {"id": rebuild_session["id"], "user_id": user["id"]},
+                    {"$set": {"status": "superseded", "updated_at": now_iso()}},
+                )
+                if rebuild_session.get("preview_id"):
+                    await db.assistant_stock_rebuild_previews.update_one(
+                        {
+                            "id": rebuild_session["preview_id"],
+                            "user_id": user["id"],
+                            "status": "preview",
+                        },
+                        {"$set": {"status": "superseded", "updated_at": now_iso()}},
+                    )
+            answer = (
+                "Avvio la ricostruzione dei prodotti finiti del modulo Stock Checking. "
+                "Per prima cosa inviami il CONTO FISICO a fine giornata, con la data "
+                "in formato YYYY-MM-DD e tutte le 63 righe del modulo, anche quelle a 0. "
+                "Formato: `CONTO FISICO 2026-12-30` seguito da righe come "
+                "`SIMPLE 760x50 = 12`. `RIBBON` indica Ribbon Pink; `BLACK` indica "
+                "Ribbon Black. Puoi inviare le righe mancanti in più messaggi."
+            )
+            session_id = await _persist_assistant_chat_turn(
+                body.session_id, user, text, answer,
+            )
+            await insert("assistant_stock_rebuild_sessions", {
+                "user_id": user["id"],
+                "session_id": session_id,
+                "status": "collecting",
+                "stage": "physical",
+                "physical_counts": {},
+                "production_days": [],
+                "created_by": user["id"],
+                "updated_at": now_iso(),
+            })
+            return {"session_id": session_id, "answer": answer}
+
+        if not rebuild_session:
+            if is_finish:
+                answer = "Non c'è una ricostruzione in corso. Scrivi «ricostruisci lo stock» per iniziare."
+                session_id = await _persist_assistant_chat_turn(
+                    body.session_id, user, text, answer,
+                )
+                return {"session_id": session_id, "answer": answer}
+            return None
+
+        if parsed["multiple_dates"]:
+            answer = "Invia una sola data per messaggio, in formato YYYY-MM-DD."
+            session_id = await _persist_assistant_chat_turn(
+                body.session_id, user, text, answer,
+            )
+            return {"session_id": session_id, "answer": answer}
+        if parsed["errors"]:
+            answer = "Non ho salvato questi dati:\n" + "\n".join(parsed["errors"])
+            answer += "\nUsa una riga per prodotto, per esempio `SIMPLE 760x50 = 12`."
+            session_id = await _persist_assistant_chat_turn(
+                body.session_id, user, text, answer,
+            )
+            return {"session_id": session_id, "answer": answer}
+
+        if rebuild_session.get("stage") == "physical":
+            baseline_date = parsed["date"] or rebuild_session.get("baseline_date")
+            if not baseline_date:
+                answer = "Indica la data del conto fisico in formato YYYY-MM-DD."
+            elif (
+                rebuild_session.get("baseline_date")
+                and parsed["date"]
+                and parsed["date"] != rebuild_session["baseline_date"]
+            ):
+                answer = (
+                    f"Questo conto fisico è già iniziato per il {rebuild_session['baseline_date']}. "
+                    "Continua con la stessa data oppure avvia una nuova ricostruzione."
+                )
+            else:
+                try:
+                    validate_iso_date(baseline_date)
+                except ValueError:
+                    answer = "La data del conto fisico non è valida. Usa il formato YYYY-MM-DD."
+                else:
+                    if baseline_date > today_str():
+                        answer = "La data del conto fisico non può essere futura."
+                    elif parsed["date"] and not parsed["counts"]:
+                        await db.assistant_stock_rebuild_sessions.update_one(
+                            {"id": rebuild_session["id"], "user_id": user["id"]},
+                            {"$set": {
+                                "baseline_date": baseline_date,
+                                "updated_at": now_iso(),
+                            }},
+                        )
+                        answer = (
+                            f"Data del conto fisico impostata al {baseline_date}. "
+                            "Ora invia le righe con quantità, per esempio `SIMPLE 760x50 = 12`."
+                        )
+                    elif parsed["counts"]:
+                        physical_counts = {
+                            **(rebuild_session.get("physical_counts") or {}),
+                            **parsed["counts"],
+                        }
+                        expected = {
+                            daily_stock_identity_key(product, size): (product, size)
+                            for product, size in _assistant_stock_rebuild_expected_rows()
+                        }
+                        missing = [
+                            expected[key] for key in expected.keys() - physical_counts.keys()
+                        ]
+                        updated_state = {
+                            "baseline_date": baseline_date,
+                            "physical_counts": physical_counts,
+                            "updated_at": now_iso(),
+                        }
+                        if missing:
+                            await db.assistant_stock_rebuild_sessions.update_one(
+                                {"id": rebuild_session["id"], "user_id": user["id"]},
+                                {"$set": updated_state},
+                            )
+                            missing_text = ", ".join(
+                                f"{product} {size}" for product, size in missing[:12]
+                            )
+                            answer = (
+                                f"Ho registrato {len(physical_counts)}/63 righe del conto fisico "
+                                f"del {baseline_date}. Invia le {len(missing)} righe mancanti"
+                                + (f": {missing_text}" if missing else "")
+                                + ("…" if len(missing) > 12 else "")
+                                + "."
+                            )
+                        else:
+                            updated_state.update({
+                                "stage": "production",
+                                "status": "collecting",
+                            })
+                            await db.assistant_stock_rebuild_sessions.update_one(
+                                {"id": rebuild_session["id"], "user_id": user["id"]},
+                                {"$set": updated_state},
+                            )
+                            answer = (
+                                f"Conto fisico del {baseline_date} completo (63/63 righe). "
+                                "Ora inviami la produzione di ogni giornata successiva con "
+                                "`PRODUZIONE 2026-12-31` e le righe `SIMPLE 760x50 = 4`. "
+                                "Le misure omesse in una giornata valgono 0; invia una data "
+                                "per messaggio. Quando hai finito, scrivi `FINE PRODUZIONE`. "
+                                "Nel calcolo sottrarrò le fatture e le consegne registrate "
+                                "dopo il conto fisico."
+                            )
+                    else:
+                        answer = (
+                            "Non ho trovato righe prodotto. Invia le quantità del conto "
+                            "fisico come `SIMPLE 760x50 = 12`, con una riga per misura."
+                        )
+            session_id = await _persist_assistant_chat_turn(
+                body.session_id, user, text, answer,
+            )
+            return {"session_id": session_id, "answer": answer}
+
+        if is_finish:
+            if rebuild_session.get("stage") != "production":
+                answer = "Completa prima tutte le 63 righe del conto fisico."
+                session_id = await _persist_assistant_chat_turn(
+                    body.session_id, user, text, answer,
+                )
+                return {"session_id": session_id, "answer": answer}
+            if rebuild_session.get("preview_id"):
+                await db.assistant_stock_rebuild_previews.update_one(
+                    {
+                        "id": rebuild_session["preview_id"],
+                        "user_id": user["id"],
+                        "status": "preview",
+                    },
+                    {"$set": {"status": "superseded", "updated_at": now_iso()}},
+                )
+            preview = await _assistant_stock_rebuild_create_preview(rebuild_session, user)
+            await db.assistant_stock_rebuild_sessions.update_one(
+                {"id": rebuild_session["id"], "user_id": user["id"]},
+                {"$set": {
+                    "status": "preview",
+                    "stage": "preview",
+                    "preview_id": preview["id"],
+                    "updated_at": now_iso(),
+                }},
+            )
+            answer = (
+                f"Ricostruzione pronta: conto fisico {preview['baseline_date']}, "
+                f"dati di produzione fino al {preview['end_date']}, "
+                f"{len(preview['rows'])} righe nel PDF Stock Checking. "
+                + (
+                    f"Ci sono {len(preview['blockers'])} righe con stock negativo: "
+                    "correggi i dati prima di inviare."
+                    if preview["blockers"]
+                    else "Scarica il PDF per controllare i numeri; poi clicca "
+                    "`Submit this stock` per sostituire le quantità correnti."
+                )
+            )
+            session_id = await _persist_assistant_chat_turn(
+                body.session_id, user, text, answer,
+            )
+            return {
+                "session_id": session_id,
+                "answer": answer,
+                "stock_rebuild_preview": preview,
+            }
+
+        if rebuild_session.get("stage") == "preview":
+            if not parsed["date"] and not parsed["counts"]:
+                return None
+            await db.assistant_stock_rebuild_previews.update_one(
+                {"id": rebuild_session.get("preview_id"), "status": "preview"},
+                {"$set": {"status": "superseded", "updated_at": now_iso()}},
+            )
+            await db.assistant_stock_rebuild_sessions.update_one(
+                {"id": rebuild_session["id"], "user_id": user["id"]},
+                {"$set": {"status": "collecting", "stage": "production"}},
+            )
+            rebuild_session["status"] = "collecting"
+            rebuild_session["stage"] = "production"
+
+        if rebuild_session.get("stage") == "production":
+            production_date = (
+                parsed["date"] or rebuild_session.get("pending_production_date")
+            )
+            if not production_date:
+                answer = "Indica la data della produzione in formato YYYY-MM-DD."
+            elif parsed["date"] and not parsed["counts"] and not re.search(
+                r"\b(nessuna produzione|zero produzione|no production)\b",
+                text,
+                re.IGNORECASE,
+            ):
+                try:
+                    validate_iso_date(production_date)
+                except ValueError:
+                    answer = "La data di produzione non è valida. Usa il formato YYYY-MM-DD."
+                else:
+                    await db.assistant_stock_rebuild_sessions.update_one(
+                        {"id": rebuild_session["id"], "user_id": user["id"]},
+                        {"$set": {
+                            "pending_production_date": production_date,
+                            "updated_at": now_iso(),
+                        }},
+                    )
+                    answer = (
+                        f"Data produzione impostata al {production_date}. "
+                        "Ora invia le righe prodotte o indica `nessuna produzione`."
+                    )
+            else:
+                try:
+                    validate_iso_date(production_date)
+                except ValueError:
+                    answer = "La data di produzione non è valida. Usa il formato YYYY-MM-DD."
+                else:
+                    if production_date <= rebuild_session["baseline_date"]:
+                        answer = "La produzione deve essere successiva alla data del conto fisico."
+                    elif production_date > today_str():
+                        answer = "La data di produzione non può essere futura."
+                    elif not parsed["counts"] and not re.search(
+                        r"\b(nessuna produzione|zero produzione|no production)\b",
+                        text,
+                        re.IGNORECASE,
+                    ):
+                        answer = (
+                            "Non ho trovato quantità prodotte. Scrivi le righe prodotte "
+                            "oppure indica `nessuna produzione` per registrare una giornata a 0."
+                        )
+                    else:
+                        production_days = list(rebuild_session.get("production_days") or [])
+                        previous_day = next(
+                            (day for day in production_days if day["date"] == production_date),
+                            None,
+                        )
+                        last_date = max(
+                            (day["date"] for day in production_days),
+                            default=rebuild_session["baseline_date"],
+                        )
+                        if production_date < last_date and previous_day is None:
+                            answer = "Inserisci le giornate in ordine cronologico; questa data precede l'ultima già registrata."
+                        else:
+                            counts = {
+                                **((previous_day or {}).get("counts") or {}),
+                                **parsed["counts"],
+                            }
+                            production_days = [
+                                day for day in production_days
+                                if day["date"] != production_date
+                            ]
+                            production_days.append({
+                                "date": production_date,
+                                "counts": counts,
+                            })
+                            production_days.sort(key=lambda day: day["date"])
+                            await db.assistant_stock_rebuild_sessions.update_one(
+                                {"id": rebuild_session["id"], "user_id": user["id"]},
+                                {"$set": {
+                                    "production_days": production_days,
+                                    "pending_production_date": None,
+                                    "updated_at": now_iso(),
+                                    "status": "collecting",
+                                    "stage": "production",
+                                }},
+                            )
+                            daily_total = sum(counts.values())
+                            answer = (
+                                f"Produzione del {production_date} registrata: {daily_total} pezzi. "
+                                "Puoi inviarmi la giornata successiva oppure scrivere `FINE PRODUZIONE` "
+                                "per vedere il PDF e l'anteprima finale."
+                            )
+            session_id = await _persist_assistant_chat_turn(
+                body.session_id, user, text, answer,
+            )
+            return {"session_id": session_id, "answer": answer}
+
+        return None
+    finally:
+        active_company_id.reset(company_context)
+
+
+async def _assistant_stock_zero_chat(body, user, text):
+    is_intent = parse_assistant_stock_zero_intent(text)
+    is_confirmation = parse_assistant_stock_zero_confirmation(text)
+    is_cancellation = parse_assistant_stock_zero_cancellation(text)
+    if not (is_intent or is_confirmation or is_cancellation):
+        return None
+
+    require_stock_rebuild_admin(user)
+    if body.session_id and not await db.assistant_sessions.find_one(
+        {"id": body.session_id, "user_id": user["id"]}, {"_id": 0, "id": 1},
+    ):
+        raise HTTPException(404, "Conversazione non trovata.")
+
+    company_context = active_company_id.set(DEFAULT_COMPANY_ID)
+    try:
+        pending = await _assistant_stock_zero_pending(body.session_id, user["id"])
+        if pending and is_intent:
+            answer = (
+                "Ho già preparato l'anteprima per tutti i prodotti nella sezione Stock. "
+                "Per azzerare tutte le quantità correnti, scrivi esattamente: "
+                "CONFERMA AZZERAMENTO STOCK. Per annullare, scrivi ANNULLA AZZERAMENTO STOCK."
+            )
+            session_id = await _persist_assistant_chat_turn(
+                body.session_id, user, text, answer,
+            )
+            return {"session_id": session_id, "answer": answer}
+
+        if is_intent:
+            state = await _assistant_stock_zero_state()
+            if any(not stock.get("id") for stock in state["stocks"]):
+                raise HTTPException(
+                    409,
+                    "Un prodotto nella sezione Stock non ha un ID valido; nessuna giacenza è stata modificata.",
+                )
+            changed_stocks = [
+                stock for stock in state["stocks"]
+                if Decimal(str(stock.get("current", 0))) != STOCK_REBUILD_ZERO
+            ]
+            if not changed_stocks:
+                answer = "Tutte le giacenze dei prodotti nella sezione Stock sono già a zero; non ho modificato nulla."
+                session_id = await _persist_assistant_chat_turn(
+                    body.session_id, user, text, answer,
+                )
+                return {"session_id": session_id, "answer": answer}
+
+            expires_at = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
+            answer = (
+                f"Anteprima: porterò a 0 la quantità corrente di tutti i {len(state['stocks'])} "
+                f"prodotti presenti nella sezione Stock ({len(changed_stocks)} richiedono una "
+                "rettifica; gli altri sono già a 0). Prodotti, prezzi e cronologia dei movimenti "
+                "resteranno invariati. Current Stock e Stock Value risulteranno a 0. Nessuna "
+                "modifica è ancora applicata. Per procedere, scrivi esattamente: "
+                "CONFERMA AZZERAMENTO STOCK. L'anteprima scade tra 10 minuti."
+            )
+            session_id = await _persist_assistant_chat_turn(
+                body.session_id, user, text, answer,
+            )
+            if pending:
+                await db.assistant_stock_zero_operations.update_one(
+                    {"id": pending["id"], "user_id": user["id"], "status": "preview"},
+                    {"$set": {"status": "superseded", "updated_at": now_iso()}},
+                )
+            await insert("assistant_stock_zero_operations", {
+                "user_id": user["id"],
+                "session_id": session_id,
+                "status": "preview",
+                "fingerprint": state["fingerprint"],
+                "stock_ids": [str(stock["id"]) for stock in state["stocks"] if stock.get("id")],
+                "expires_at": expires_at,
+                "created_by": user["id"],
+            })
+            return {"session_id": session_id, "answer": answer}
+
+        if not pending:
+            if not is_confirmation:
+                return None
+            answer = "Non c'è un'anteprima di azzeramento aperta. Chiedimi prima di azzerare tutto lo stock."
+            session_id = await _persist_assistant_chat_turn(
+                body.session_id, user, text, answer,
+            )
+            return {"session_id": session_id, "answer": answer}
+
+        if is_cancellation:
+            await db.assistant_stock_zero_operations.update_one(
+                {"id": pending["id"], "user_id": user["id"], "status": "preview"},
+                {"$set": {"status": "cancelled", "updated_at": now_iso()}},
+            )
+            answer = "Anteprima annullata. Le giacenze non sono state modificate."
+            session_id = await _persist_assistant_chat_turn(
+                body.session_id, user, text, answer,
+            )
+            return {"session_id": session_id, "answer": answer}
+
+        if parse_dt(pending.get("expires_at")) <= datetime.now(timezone.utc):
+            await db.assistant_stock_zero_operations.update_one(
+                {"id": pending["id"], "user_id": user["id"], "status": "preview"},
+                {"$set": {"status": "expired", "updated_at": now_iso()}},
+            )
+            answer = "L'anteprima è scaduta; nessuna modifica applicata. Chiedimi di nuovo di azzerare tutto lo stock per crearne una aggiornata."
+            session_id = await _persist_assistant_chat_turn(
+                body.session_id, user, text, answer,
+            )
+            return {"session_id": session_id, "answer": answer}
+
+        if not is_confirmation:
+            answer = (
+                "Nessuna modifica applicata. Per azzerare solo le giacenze e mantenere prodotti "
+                "e cronologia, scrivi esattamente: CONFERMA AZZERAMENTO STOCK. "
+                "Per annullare, scrivi ANNULLA AZZERAMENTO STOCK."
+            )
+            session_id = await _persist_assistant_chat_turn(
+                body.session_id, user, text, answer,
+            )
+            return {"session_id": session_id, "answer": answer}
+
+        await _require_stock_rebuild_transactions()
+        stock_ids = pending.get("stock_ids") or []
+        movement_ids = []
+        async with StockLock(stock_ids):
+            session = await client.start_session()
+            async with session:
+                async with session.start_transaction():
+                    session_token = active_mongo_session.set(session)
+                    try:
+                        live_pending = await db.assistant_stock_zero_operations.find_one(
+                            {
+                                "id": pending["id"],
+                                "user_id": user["id"],
+                                "status": "preview",
+                            },
+                            {"_id": 0},
+                            session=session,
+                        )
+                        if not live_pending:
+                            raise HTTPException(409, "L'anteprima è già stata usata o annullata.")
+                        if parse_dt(live_pending.get("expires_at")) <= datetime.now(timezone.utc):
+                            raise HTTPException(409, "L'anteprima è scaduta. Nessuna giacenza modificata; creane una nuova.")
+
+                        state = await _assistant_stock_zero_state(session=session)
+                        if state["fingerprint"] != live_pending.get("fingerprint"):
+                            raise HTTPException(
+                                409,
+                                "Le giacenze sono cambiate dopo l'anteprima. Nessuna modifica applicata; chiedimi di nuovo di azzerare lo stock.",
+                            )
+                        stocks_by_id = {str(stock["id"]): stock for stock in state["stocks"]}
+                        before = []
+                        for stock_id in stock_ids:
+                            stock = stocks_by_id.get(str(stock_id))
+                            if not stock:
+                                raise HTTPException(409, "Un articolo Stock dell'anteprima non esiste più.")
+                            quantity = Decimal(str(stock.get("current", 0)))
+                            if quantity == STOCK_REBUILD_ZERO:
+                                continue
+                            direction = -1 if quantity > STOCK_REBUILD_ZERO else 1
+                            movement = await post_movement(
+                                stock,
+                                "adjustment_out" if direction < 0 else "adjustment_in",
+                                float(abs(quantity)),
+                                user,
+                                reason="AI Chat confirmed zeroing of all products in the Stock section",
+                                reference=live_pending["id"],
+                                notes="Stock quantity set to zero through the confirmed AI Chat operation.",
+                                dedupe_key=f"assistant-stock-zero:{live_pending['id']}:{stock_id}",
+                                direction=direction,
+                                allow_negative=True,
+                                extra={"assistant_stock_zero_id": live_pending["id"]},
+                                session=session,
+                            )
+                            movement_ids.append(movement["id"])
+                            before.append({
+                                "stock_id": stock_id,
+                                "product": stock.get("product"),
+                                "size": stock.get("size"),
+                                "quantity": float(quantity),
+                            })
+
+                        updated = await db.assistant_stock_zero_operations.update_one(
+                            {
+                                "id": live_pending["id"],
+                                "user_id": user["id"],
+                                "status": "preview",
+                            },
+                            {"$set": {
+                                "status": "confirmed",
+                                "movement_ids": movement_ids,
+                                "confirmed_at": now_iso(),
+                            }},
+                            session=session,
+                        )
+                        if updated.matched_count != 1:
+                            raise HTTPException(409, "L'anteprima è stata modificata durante la conferma.")
+                        audit = _stock_rebuild_audit_record(
+                            "zeroed",
+                            live_pending,
+                            user,
+                            {"items": before},
+                            {"movement_ids": movement_ids, "item_count": len(movement_ids)},
+                        )
+                        audit["reason"] = "Admin-confirmed AI Chat zeroing of the Stock section"
+                        await db.audit_log.insert_one(audit, session=session)
+                    finally:
+                        active_mongo_session.reset(session_token)
+
+        answer = (
+            f"Completato: ho azzerato le giacenze di {len(movement_ids)} articoli "
+            "nella sezione Stock con movimenti di rettifica. Prodotti e cronologia sono stati conservati."
+        )
+        session_id = await _persist_assistant_chat_turn(
+            body.session_id, user, text, answer,
+        )
+        return {"session_id": session_id, "answer": answer}
+    finally:
+        active_company_id.reset(company_context)
+
+
+def _assistant_chat_action_response(body, result):
+    if not body.stream:
+        return result
+
+    async def stream_response():
+        yield _assistant_sse_event({"type": "delta", "content": result["answer"]})
+        if "stock_rebuild_preview" in result:
+            yield _assistant_sse_event({
+                "type": "stock_rebuild_preview",
+                "preview": result["stock_rebuild_preview"],
+            })
+        yield _assistant_sse_event({"type": "done", "session_id": result["session_id"]})
+
+    return StreamingResponse(
+        stream_response(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
 @api.post("/assistant/chat")
 async def assistant_chat(body: AssistantIn, user=Depends(get_current_user)):
     require_assistant_access(user)
     text = body.message.strip()
     if not text:
         raise HTTPException(400, "Message is empty")
+    stock_zero_result = await _assistant_stock_zero_chat(body, user, text)
+    if stock_zero_result is not None:
+        return _assistant_chat_action_response(body, stock_zero_result)
+    stock_rebuild_result = await _assistant_stock_rebuild_chat(body, user, text)
+    if stock_rebuild_result is not None:
+        return _assistant_chat_action_response(body, stock_rebuild_result)
     try:
         _assistant_gateway_config()
     except AssistantGatewayError as error:
@@ -27136,6 +28076,242 @@ async def _require_stock_rebuild_transactions():
             503,
             "La sostituzione atomica richiede MongoDB configurato come replica set o mongos.",
         )
+
+
+def _assistant_stock_rebuild_public_preview(preview):
+    return {
+        "id": preview["id"],
+        "baseline_date": preview["baseline_date"],
+        "end_date": preview["end_date"],
+        "rows": preview.get("rows") or [],
+        "blockers": preview.get("blockers") or [],
+        "status": preview.get("status", "preview"),
+    }
+
+
+@api.get("/assistant/stock-rebuild/session/{session_id}")
+async def assistant_stock_rebuild_session_preview(
+    session_id: str,
+    user=Depends(get_current_user),
+):
+    require_stock_rebuild_admin(user)
+    if not await db.assistant_sessions.find_one(
+        {"id": session_id, "user_id": user["id"]}, {"_id": 0, "id": 1},
+    ):
+        raise HTTPException(404, "Conversazione non trovata.")
+    company_context = active_company_id.set(DEFAULT_COMPANY_ID)
+    try:
+        rebuild_session = await db.assistant_stock_rebuild_sessions.find_one(
+            {"session_id": session_id, "user_id": user["id"]},
+            {"_id": 0},
+            sort=[("updated_at", -1)],
+        )
+        if not rebuild_session or not rebuild_session.get("preview_id"):
+            return {"preview": None}
+        preview = await db.assistant_stock_rebuild_previews.find_one(
+            {"id": rebuild_session["preview_id"], "user_id": user["id"]},
+            {"_id": 0},
+        )
+        return {
+            "preview": _assistant_stock_rebuild_public_preview(preview)
+            if preview else None,
+        }
+    finally:
+        active_company_id.reset(company_context)
+
+
+@api.post("/assistant/stock-rebuild/submit")
+async def assistant_stock_rebuild_submit(
+    body: AssistantStockRebuildSubmitIn,
+    user=Depends(get_current_user),
+):
+    require_stock_rebuild_admin(user)
+    company_context = active_company_id.set(DEFAULT_COMPANY_ID)
+    try:
+        preview = await db.assistant_stock_rebuild_previews.find_one(
+            {"id": body.preview_id, "user_id": user["id"], "status": "preview"},
+            {"_id": 0},
+        )
+        if not preview:
+            raise HTTPException(404, "Anteprima stock non trovata o già inviata.")
+        if preview.get("blockers"):
+            raise HTTPException(409, {
+                "message": "Correggi le righe con quantità ricostruita negativa prima dell'invio.",
+                "blockers": preview["blockers"],
+            })
+        expected_keys = {
+            daily_stock_identity_key(product, size)
+            for product, size in _assistant_stock_rebuild_expected_rows()
+        }
+        target_by_identity = {
+            daily_stock_identity_key(row["product"], row["size"]): Decimal(
+                str(row["target_quantity"]),
+            )
+            for row in preview.get("rows") or []
+        }
+        if set(target_by_identity) != expected_keys:
+            raise HTTPException(409, "L'anteprima non contiene tutte le righe del modulo Stock Checking.")
+
+        initial_state = await _assistant_stock_rebuild_inventory_state()
+        if initial_state["fingerprint"] != preview.get("fingerprint"):
+            raise HTTPException(
+                409,
+                "Lo stock è cambiato dopo l'anteprima. Nessuna modifica applicata; ricrea il PDF.",
+            )
+        await _require_stock_rebuild_transactions()
+        movement_ids = []
+        async with StockLock(preview.get("stock_ids") or []):
+            session = await client.start_session()
+            async with session:
+                async with session.start_transaction():
+                    session_token = active_mongo_session.set(session)
+                    try:
+                        live_preview = await db.assistant_stock_rebuild_previews.find_one(
+                            {
+                                "id": preview["id"],
+                                "user_id": user["id"],
+                                "status": "preview",
+                            },
+                            {"_id": 0},
+                            session=session,
+                        )
+                        if not live_preview:
+                            raise HTTPException(409, "L'anteprima è già stata inviata o annullata.")
+                        state = await _assistant_stock_rebuild_inventory_state(session=session)
+                        if state["fingerprint"] != live_preview.get("fingerprint"):
+                            raise HTTPException(
+                                409,
+                                "Lo stock è cambiato dopo l'anteprima. Nessuna modifica applicata; ricrea il PDF.",
+                            )
+
+                        for row in live_preview["rows"]:
+                            identity = daily_stock_identity_key(row["product"], row["size"])
+                            target = target_by_identity[identity]
+                            records = sorted(
+                                state["stocks_by_identity"].get(identity, []),
+                                key=lambda stock: (
+                                    str(stock.get("created_at") or ""),
+                                    str(stock.get("id") or ""),
+                                ),
+                            )
+                            primary_id = str(records[-1]["id"]) if records else None
+                            if not records and target > 0:
+                                created = await insert("stock", {
+                                    "product": row["product"],
+                                    "size": row["size"],
+                                    "opening": 0,
+                                    "threshold": 0,
+                                }, session=session)
+                                records = [{**created, "current": 0}]
+                                primary_id = str(created["id"])
+                            for stock in records:
+                                desired = target if str(stock["id"]) == primary_id else Decimal("0")
+                                current = Decimal(str(stock.get("current", 0)))
+                                delta = (desired - current).quantize(
+                                    Decimal("0.01"), rounding=ROUND_HALF_UP,
+                                )
+                                if delta == 0:
+                                    continue
+                                direction = 1 if delta > 0 else -1
+                                movement = await post_movement(
+                                    stock,
+                                    "adjustment_in" if direction > 0 else "adjustment_out",
+                                    float(abs(delta)),
+                                    user,
+                                    reason="AI Chat confirmed stock reconstruction",
+                                    reference=live_preview["id"],
+                                    notes=(
+                                        f"Reconstructed from physical count on {live_preview['baseline_date']} "
+                                        f"and production through {live_preview['end_date']}."
+                                    ),
+                                    dedupe_key=f"assistant-stock-rebuild:{live_preview['id']}:{stock['id']}",
+                                    direction=direction,
+                                    allow_negative=True,
+                                    extra={"assistant_stock_rebuild_id": live_preview["id"]},
+                                    session=session,
+                                )
+                                movement_ids.append(movement["id"])
+
+                        final_state = await _assistant_stock_rebuild_inventory_state(session=session)
+                        for identity, target in target_by_identity.items():
+                            actual = sum(
+                                (
+                                    Decimal(str(stock.get("current", 0)))
+                                    for stock in final_state["stocks_by_identity"].get(identity, [])
+                                ),
+                                Decimal("0"),
+                            )
+                            if actual != target:
+                                raise HTTPException(
+                                    409,
+                                    "La verifica finale dello stock non coincide con l'anteprima. Transazione annullata.",
+                                )
+
+                        updated = await db.assistant_stock_rebuild_previews.update_one(
+                            {
+                                "id": live_preview["id"],
+                                "user_id": user["id"],
+                                "status": "preview",
+                            },
+                            {"$set": {
+                                "status": "submitted",
+                                "submitted_at": now_iso(),
+                                "movement_ids": movement_ids,
+                            }},
+                            session=session,
+                        )
+                        if updated.matched_count != 1:
+                            raise HTTPException(409, "L'anteprima è stata modificata durante l'invio.")
+                        await db.assistant_stock_rebuild_sessions.update_one(
+                            {
+                                "id": live_preview["rebuild_session_id"],
+                                "user_id": user["id"],
+                            },
+                            {"$set": {
+                                "status": "submitted",
+                                "stage": "submitted",
+                                "updated_at": now_iso(),
+                            }},
+                            session=session,
+                        )
+                        audit = _stock_rebuild_audit_record(
+                            "reconstructed_stock_submitted",
+                            live_preview,
+                            user,
+                            {
+                                "fingerprint": live_preview["fingerprint"],
+                                "baseline_date": live_preview["baseline_date"],
+                            },
+                            {
+                                "end_date": live_preview["end_date"],
+                                "item_count": len(target_by_identity),
+                                "rows": [
+                                    {
+                                        "product": row["product"],
+                                        "size": row["size"],
+                                        "target_quantity": row["target_quantity"],
+                                    }
+                                    for row in live_preview["rows"]
+                                ],
+                                "movement_ids": movement_ids,
+                            },
+                        )
+                        audit["reason"] = "Admin-submitted AI Chat stock reconstruction"
+                        await db.audit_log.insert_one(audit, session=session)
+                    finally:
+                        active_mongo_session.reset(session_token)
+
+        return {
+            "ok": True,
+            "status": "submitted",
+            "movement_count": len(movement_ids),
+            "message": (
+                f"Stock ricostruito e sostituito: {len(target_by_identity)} righe verificate; "
+                f"{len(movement_ids)} movimenti di rettifica registrati."
+            ),
+        }
+    finally:
+        active_company_id.reset(company_context)
 
 
 def _stock_rebuild_quantities_by_id(state, key):

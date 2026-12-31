@@ -179,6 +179,360 @@ def test_gateway_stream_sends_plain_chat_without_tools(monkeypatch):
     assert "tool_choice" not in request["body"]
 
 
+def test_assistant_stock_zero_requires_confirmation_and_can_be_cancelled(monkeypatch):
+    operations = Collection()
+    sessions = Collection()
+    sessions.rows.append({"id": "chat-1", "user_id": "owner-1"})
+
+    class FakeDB:
+        assistant_stock_zero_operations = operations
+        assistant_sessions = sessions
+
+        def __getitem__(self, name):
+            return getattr(self, name)
+
+    monkeypatch.setattr(server, "require_stock_rebuild_admin", lambda _user: None)
+    monkeypatch.setattr(server, "_assistant_stock_zero_state", lambda: asyncio.sleep(0, result={
+        "stocks": [
+            {"id": "stock-1", "product": "Simple", "size": "910x100", "current": 12},
+            {"id": "stock-2", "product": "Ribbon", "size": "910x100", "current": 0},
+        ],
+        "fingerprint": "stock-fingerprint",
+    }))
+    monkeypatch.setattr(server, "_persist_assistant_chat_turn", lambda session_id, *_args: asyncio.sleep(0, result=session_id or "chat-1"))
+    monkeypatch.setattr(server, "db", FakeDB())
+
+    async def run():
+        preview = await server.assistant_chat(
+            server.AssistantIn(message="azzera lo stock"),
+            {"id": "owner-1", "company_id": server.DEFAULT_COMPANY_ID, "role": "admin"},
+        )
+        cancel = await server.assistant_chat(
+            server.AssistantIn(
+                message="annulla azzeramento stock",
+                session_id=preview["session_id"],
+            ),
+            {"id": "owner-1", "company_id": server.DEFAULT_COMPANY_ID, "role": "admin"},
+        )
+        return preview, cancel
+
+    preview, cancel = asyncio.run(run())
+
+    assert preview["session_id"] == "chat-1"
+    assert "tutti i 2 prodotti" in preview["answer"]
+    assert "1 richiedono una rettifica" in preview["answer"]
+    assert "Nessuna modifica" in preview["answer"]
+    assert "CONFERMA AZZERAMENTO STOCK" in preview["answer"]
+    assert cancel["answer"] == "Anteprima annullata. Le giacenze non sono state modificate."
+    assert operations.rows[0]["status"] == "cancelled"
+    assert operations.rows[0]["stock_ids"] == ["stock-1", "stock-2"]
+    assert server.parse_assistant_stock_zero_intent("non azzerare tutto lo stock") is False
+    assert server.parse_assistant_stock_zero_intent("azzerare tutto lo stock")
+    assert server.parse_assistant_stock_zero_intent("azzera lo stock")
+    assert server.parse_assistant_stock_zero_intent("azzera solo le giacenze")
+    assert server.parse_assistant_stock_zero_intent("zero all stock")
+    assert server.parse_assistant_stock_zero_intent("metti tutti i prodotti current stock a 0")
+    assert server.parse_assistant_stock_zero_intent("azzera Simple 910x100 stock") is False
+
+
+def test_assistant_stock_zero_confirmation_posts_a_tracked_adjustment(monkeypatch):
+    operation = {
+        "id": "zero-op-1",
+        "user_id": "owner-1",
+        "session_id": "chat-1",
+        "status": "preview",
+        "fingerprint": "stock-fingerprint",
+        "stock_ids": ["stock-1", "stock-2"],
+        "expires_at": "2099-01-01T00:00:00+00:00",
+    }
+
+    class Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        def start_transaction(self):
+            return self
+
+    class AsyncCollection(Collection):
+        async def find_one(self, query, *_args, **_kwargs):
+            return await super().find_one(query)
+
+        async def update_one(self, query, update, **_kwargs):
+            return await super().update_one(query, update)
+
+        async def insert_one(self, row, **_kwargs):
+            await super().insert_one(row)
+
+    class FakeDB:
+        assistant_sessions = Collection()
+        assistant_stock_zero_operations = AsyncCollection()
+        audit_log = AsyncCollection()
+
+        def __getitem__(self, name):
+            return getattr(self, name)
+
+    fake_db = FakeDB()
+    fake_db.assistant_sessions.rows.append({"id": "chat-1", "user_id": "owner-1"})
+    fake_db.assistant_stock_zero_operations.rows.append(operation)
+    monkeypatch.setattr(server, "db", fake_db)
+    monkeypatch.setattr(server, "require_stock_rebuild_admin", lambda _user: None)
+    monkeypatch.setattr(server, "_require_stock_rebuild_transactions", lambda: asyncio.sleep(0))
+    locked_stock_ids = []
+
+    def stock_lock(stock_ids):
+        locked_stock_ids.extend(stock_ids)
+        return Session()
+
+    monkeypatch.setattr(server, "StockLock", stock_lock)
+    monkeypatch.setattr(server, "client", SimpleNamespace(start_session=lambda: asyncio.sleep(0, result=Session())))
+    monkeypatch.setattr(server, "_assistant_stock_zero_state", lambda **_kwargs: asyncio.sleep(0, result={
+        "stocks": [
+            {"id": "stock-1", "product": "Simple", "size": "910x100", "current": 12},
+            {"id": "stock-2", "product": "Other", "size": "A", "current": 0},
+        ],
+        "fingerprint": "stock-fingerprint",
+    }))
+    monkeypatch.setattr(server, "_persist_assistant_chat_turn", lambda session_id, *_args: asyncio.sleep(0, result=session_id))
+    posted = []
+
+    async def post_movement(stock, movement_type, quantity, user, **kwargs):
+        posted.append((stock["id"], movement_type, quantity, kwargs["direction"], kwargs["reason"]))
+        return {"id": "movement-1"}
+
+    monkeypatch.setattr(server, "post_movement", post_movement)
+
+    async def confirm():
+        not_confirmed = await server.assistant_chat(
+            server.AssistantIn(message="solo le giacenze", session_id="chat-1"),
+            {"id": "owner-1", "company_id": server.DEFAULT_COMPANY_ID, "role": "admin"},
+        )
+        posts_before_confirmation = len(posted)
+        confirmed = await server.assistant_chat(
+            server.AssistantIn(
+                message="CONFERMA AZZERAMENTO STOCK",
+                session_id="chat-1",
+            ),
+            {"id": "owner-1", "company_id": server.DEFAULT_COMPANY_ID, "role": "admin"},
+        )
+        return not_confirmed, posts_before_confirmation, confirmed
+
+    not_confirmed, posts_before_confirmation, result = asyncio.run(confirm())
+
+    assert "Nessuna modifica applicata" in not_confirmed["answer"]
+    assert posts_before_confirmation == 0
+    assert result["answer"].startswith("Completato:")
+    assert locked_stock_ids == ["stock-1", "stock-2"]
+    assert posted == [(
+        "stock-1",
+        "adjustment_out",
+        12.0,
+        -1,
+        "AI Chat confirmed zeroing of all products in the Stock section",
+    )]
+    assert fake_db.assistant_stock_zero_operations.rows[0]["status"] == "confirmed"
+    assert fake_db.assistant_stock_zero_operations.rows[0]["movement_ids"] == ["movement-1"]
+
+
+def test_stock_rebuild_parser_reads_card_rows_and_date():
+    parsed = server._assistant_stock_rebuild_parse_counts(
+        "CONTO FISICO 2026-12-29\nSIMPLE 760 X 50 = 12\nBLACK 910x100 = 3",
+    )
+
+    assert parsed["date"] == "2026-12-29"
+    assert parsed["errors"] == []
+    assert parsed["counts"] == {
+        server.daily_stock_identity_key("Simple", "760x50"): 12,
+        server.daily_stock_identity_key("Ribbon Black", "910x100"): 3,
+    }
+
+
+def test_stock_rebuild_preview_adds_production_and_subtracts_recorded_outflows(monkeypatch):
+    first_identity = server.daily_stock_identity_key("Simple", "760x50")
+    physical_counts = {
+        server.daily_stock_identity_key(product, size): 0
+        for product, size in server._assistant_stock_rebuild_expected_rows()
+    }
+    physical_counts[first_identity] = 5
+    rebuild_session = {
+        "id": "rebuild-1",
+        "session_id": "chat-1",
+        "baseline_date": "2026-12-28",
+        "physical_counts": physical_counts,
+        "production_days": [{
+            "date": "2026-12-30",
+            "counts": {first_identity: 4},
+        }],
+    }
+    inserted = {}
+    state = {
+        "stocks_by_identity": {
+            first_identity: [{"id": "stock-1", "current": 50}],
+        },
+        "stock_ids": ["stock-1"],
+        "fingerprint": "stable-stock",
+        "movements": [
+            {
+                "id": "invoice-out",
+                "stock_id": "stock-1",
+                "type": "invoice",
+                "date": "2026-12-29",
+                "quantity": 2,
+                "direction": -1,
+            },
+            {
+                "id": "dispatch-out",
+                "stock_id": "stock-1",
+                "type": "dispatch",
+                "date": "2026-12-30",
+                "quantity": 1,
+                "direction": -1,
+            },
+            {
+                "id": "before-count",
+                "stock_id": "stock-1",
+                "type": "invoice",
+                "date": "2026-12-28",
+                "quantity": 8,
+                "direction": -1,
+            },
+        ],
+    }
+    monkeypatch.setattr(
+        server,
+        "_assistant_stock_rebuild_inventory_state",
+        lambda: asyncio.sleep(0, result=state),
+    )
+
+    async def insert_preview(_collection, document):
+        inserted.update({"id": "preview-1", **document})
+        return inserted
+
+    monkeypatch.setattr(server, "insert", insert_preview)
+    preview = asyncio.run(server._assistant_stock_rebuild_create_preview(
+        rebuild_session,
+        {"id": "owner-1"},
+    ))
+
+    first_row = next(
+        row for row in preview["rows"]
+        if row["product"] == "Simple" and row["size"] == "760x50"
+    )
+    assert first_row["physical_quantity"] == 5
+    assert first_row["production_quantity"] == 4
+    assert first_row["outflow_quantity"] == 3
+    assert first_row["target_quantity"] == 6
+    assert preview["end_date"] == "2026-12-30"
+    assert not preview["blockers"]
+
+
+def test_submit_stock_rebuild_replaces_quantities_with_preview_targets(monkeypatch):
+    expected_rows = server._assistant_stock_rebuild_expected_rows()
+    first_product, first_size = expected_rows[0]
+    first_identity = server.daily_stock_identity_key(first_product, first_size)
+    target_rows = [{
+        "product": product,
+        "size": size,
+        "target_quantity": 5 if (product, size) == (first_product, first_size) else 0,
+    } for product, size in expected_rows]
+    preview = {
+        "id": "preview-1",
+        "user_id": "owner-1",
+        "rebuild_session_id": "rebuild-1",
+        "status": "preview",
+        "baseline_date": "2026-12-28",
+        "end_date": "2026-12-30",
+        "fingerprint": "stable-stock",
+        "stock_ids": ["stock-1"],
+        "rows": target_rows,
+        "blockers": [],
+    }
+
+    class AsyncCollection(Collection):
+        async def find_one(self, query, *_args, **_kwargs):
+            return await super().find_one(query)
+
+        async def update_one(self, query, update, **_kwargs):
+            return await super().update_one(query, update)
+
+        async def insert_one(self, row, **_kwargs):
+            await super().insert_one(row)
+
+    class Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        def start_transaction(self):
+            return self
+
+    class FakeDB:
+        assistant_stock_rebuild_previews = AsyncCollection()
+        assistant_stock_rebuild_sessions = AsyncCollection()
+        audit_log = AsyncCollection()
+
+        def __getitem__(self, name):
+            return getattr(self, name)
+
+    fake_db = FakeDB()
+    fake_db.assistant_stock_rebuild_previews.rows.append(preview)
+    fake_db.assistant_stock_rebuild_sessions.rows.append({
+        "id": "rebuild-1",
+        "user_id": "owner-1",
+        "session_id": "chat-1",
+        "status": "preview",
+    })
+    current_quantity = {"value": 2}
+    inventory_call_count = {"value": 0}
+
+    async def inventory_state(**_kwargs):
+        inventory_call_count["value"] += 1
+        quantity = 5 if inventory_call_count["value"] >= 3 else current_quantity["value"]
+        return {
+            "stocks_by_identity": {
+                first_identity: [{
+                    "id": "stock-1",
+                    "product": first_product,
+                    "size": first_size,
+                    "current": quantity,
+                }],
+            },
+            "stock_ids": ["stock-1"],
+            "fingerprint": "stable-stock",
+            "movements": [],
+        }
+
+    async def post_movement(_stock, movement_type, quantity, _user, **kwargs):
+        assert movement_type == "adjustment_in"
+        assert quantity == 3
+        assert kwargs["direction"] == 1
+        current_quantity["value"] += quantity
+        return {"id": "adjustment-1"}
+
+    monkeypatch.setattr(server, "db", fake_db)
+    monkeypatch.setattr(server, "require_stock_rebuild_admin", lambda _user: None)
+    monkeypatch.setattr(server, "_require_stock_rebuild_transactions", lambda: asyncio.sleep(0))
+    monkeypatch.setattr(server, "_assistant_stock_rebuild_inventory_state", inventory_state)
+    monkeypatch.setattr(server, "StockLock", lambda _ids: Session())
+    monkeypatch.setattr(server, "client", SimpleNamespace(start_session=lambda: asyncio.sleep(0, result=Session())))
+    monkeypatch.setattr(server, "post_movement", post_movement)
+
+    result = asyncio.run(server.assistant_stock_rebuild_submit(
+        server.AssistantStockRebuildSubmitIn(preview_id="preview-1"),
+        {"id": "owner-1", "company_id": server.DEFAULT_COMPANY_ID, "role": "admin"},
+    ))
+
+    assert result["status"] == "submitted"
+    assert result["movement_count"] == 1
+    assert fake_db.assistant_stock_rebuild_previews.rows[0]["status"] == "submitted"
+    assert fake_db.assistant_stock_rebuild_previews.rows[0]["movement_ids"] == ["adjustment-1"]
+    assert fake_db.assistant_stock_rebuild_sessions.rows[0]["status"] == "submitted"
+
+
 def test_chat_saves_responses_and_sends_only_conversation_history(monkeypatch):
     configure_gateway(monkeypatch)
     monkeypatch.setattr(server, "require_global_owner", lambda _user: None)

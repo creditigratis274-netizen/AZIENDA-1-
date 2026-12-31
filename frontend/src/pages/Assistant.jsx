@@ -13,6 +13,7 @@ import {
 import { api, apiError } from "@/lib/api";
 import { Btn, Card, PageHeader, Select, Textarea } from "@/components/common";
 import { downloadOrderDraftThenSubmit } from "@/lib/orderSubmission.mjs";
+import { drawStockRangeReportPdf } from "@/lib/stockRangeReportPdf.mjs";
 
 async function downloadAssistantOrderDraftPdf(draft) {
   const { jsPDF } = await import("jspdf");
@@ -97,6 +98,7 @@ export default function Assistant() {
   const [orderDraft, setOrderDraft] = useState(null);
   const [orderMissing, setOrderMissing] = useState([]);
   const [orderSubmittingAction, setOrderSubmittingAction] = useState(null);
+  const [stockRebuildPreview, setStockRebuildPreview] = useState(null);
   const messageInputRef = useRef(null);
   const endRef = useRef(null);
 
@@ -145,6 +147,7 @@ export default function Assistant() {
     setOrderDraft(null);
     setOrderMissing([]);
     setOrderSubmittingAction(null);
+    setStockRebuildPreview(null);
   };
 
   const startNewOrder = () => {
@@ -155,6 +158,7 @@ export default function Assistant() {
     setOrderDraft(null);
     setOrderMissing([]);
     setOrderSubmittingAction(null);
+    setStockRebuildPreview(null);
   };
 
   const openSession = async (id) => {
@@ -162,7 +166,9 @@ export default function Assistant() {
     setMessagesLoading(true);
     try {
       const session = await api.getUncached(`/assistant/sessions/${id}`);
+      const rebuild = await api.get(`/assistant/stock-rebuild/session/${id}`);
       setSessionId(id);
+      setStockRebuildPreview(rebuild?.preview || null);
       setMessages((Array.isArray(session.messages) ? session.messages : []).map((message) => ({
         ...message,
         content: assistantMessageText(message?.content, ""),
@@ -200,6 +206,12 @@ export default function Assistant() {
     event.preventDefault();
     const message = input.trim();
     if (!message || busy) return;
+    if (/ricostru\w*.*stock|rebuild.*stock/i.test(message)) {
+      setStockRebuildPreview(null);
+    }
+    if (stockRebuildPreview && /\b(?:\d{4}-\d{2}-\d{2}|fine produzione)\b/i.test(message)) {
+      setStockRebuildPreview(null);
+    }
     setMessages((current) => [...current, { role: "user", content: message }]);
     setInput("");
     setBusy(true);
@@ -231,6 +243,8 @@ export default function Assistant() {
             });
           } else if (event.type === "done" && typeof event.session_id === "string") {
             streamedSessionId = event.session_id;
+          } else if (event.type === "stock_rebuild_preview") {
+            setStockRebuildPreview(event.preview || null);
           }
         });
         result = { session_id: streamedSessionId, answer: streamedAnswer.trim() };
@@ -335,6 +349,68 @@ export default function Assistant() {
     toast("Bozza ordine annullata; nessun ordine creato");
   };
 
+  const downloadStockRebuildPdf = async () => {
+    if (!stockRebuildPreview) return;
+    try {
+      const { jsPDF } = await import("jspdf");
+      const format = [210, 210 * 823 / 768];
+      const pdf = new jsPDF({ orientation: "portrait", unit: "mm", format });
+      const productByDescription = {
+        SIMPLE: "Simple",
+        RIBBON: "Ribbon Pink",
+        "STRONG BOY": "Strong Boy",
+        UNCOVERED: "Uncovered",
+        CANDY: "Candy",
+        BLACK: "Ribbon Black",
+      };
+      const keyOf = (product, size) => (
+        `${String(product || "").toLowerCase().replace(/[^a-z0-9]/g, "")}|${String(size || "").toLowerCase().replace(/[^0-9x]/g, "")}`
+      );
+      const quantities = new Map(stockRebuildPreview.rows.map((row) => [
+        keyOf(row.product, row.size),
+        row.target_quantity,
+      ]));
+      drawStockRangeReportPdf(pdf, {
+        blank: false,
+        date: stockRebuildPreview.end_date,
+        getQuantity: (description, size) => {
+          const product = productByDescription[String(description || "").toUpperCase()];
+          if (!product) return "";
+          const quantity = quantities.get(keyOf(product, size));
+          return quantity == null
+            ? ""
+            : Number(quantity).toLocaleString(undefined, { maximumFractionDigits: 2 });
+        },
+      });
+      pdf.save(`stock-reconstruction-${stockRebuildPreview.end_date}.pdf`);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Impossibile creare il PDF dello stock ricostruito.");
+    }
+  };
+
+  const submitStockRebuild = async () => {
+    if (!stockRebuildPreview || busy || stockRebuildPreview.blockers?.length) return;
+    setBusy(true);
+    try {
+      const result = await api.post("/assistant/stock-rebuild/submit", {
+        preview_id: stockRebuildPreview.id,
+      });
+      setStockRebuildPreview((current) => current
+        ? { ...current, status: "submitted" }
+        : current);
+      setMessages((current) => [...current, {
+        role: "assistant",
+        content: assistantMessageText(result.message),
+      }]);
+      toast.success("Stock ricostruito e sostituito");
+      await loadSessions();
+    } catch (error) {
+      toast.error(apiError(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const orderCanSubmit = Boolean(
     typeof orderDraft?.customer_name === "string"
     && orderDraft.customer_name.trim()
@@ -350,11 +426,13 @@ export default function Assistant() {
   );
   const showOrderPreview = orderMode && Boolean(orderDraft);
   const showDraftPreview = showOrderPreview;
+  const showStockRebuildPreview = Boolean(stockRebuildPreview);
+  const showSidePreview = showDraftPreview || showStockRebuildPreview;
 
   return (
     <div>
       <PageHeader title="AI Chat" subtitle="Chat testuale e ordini." />
-      <div className={`grid min-h-[65vh] gap-4 ${showDraftPreview
+      <div className={`grid min-h-[65vh] gap-4 ${showSidePreview
         ? "lg:grid-cols-[220px_minmax(0,1.5fr)_minmax(280px,0.85fr)]"
         : orderMode
           ? "lg:grid-cols-[220px_minmax(0,1fr)]"
@@ -523,7 +601,62 @@ export default function Assistant() {
           </Card>
         )}
 
-        <Card className={`flex h-[65vh] min-h-[28rem] min-w-0 flex-col overflow-hidden ${orderMode ? "order-2 lg:col-start-2" : ""}`}>
+        {showStockRebuildPreview && (
+          <Card className="order-3 flex max-h-[65vh] min-h-48 min-w-0 flex-col p-4 lg:col-start-3" data-testid="assistant-stock-rebuild-preview">
+            <h2 className="font-semibold text-slate-800">Anteprima stock ricostruito</h2>
+            <p className="mt-1 text-xs text-slate-500">
+              Conto fisico {stockRebuildPreview.baseline_date}; produzione fino al {stockRebuildPreview.end_date}.
+            </p>
+            <p className="mt-2 text-xs text-slate-500">
+              Giacenza finale = conto fisico + pezzi prodotti − fatture e consegne registrate.
+            </p>
+            {stockRebuildPreview.blockers?.length > 0 && (
+              <div className="mt-3 rounded-lg bg-red-50 p-3 text-xs text-red-700" role="alert">
+                {stockRebuildPreview.blockers.slice(0, 5).join(" ")}
+                {stockRebuildPreview.blockers.length > 5 ? ` e altre ${stockRebuildPreview.blockers.length - 5} righe.` : ""}
+              </div>
+            )}
+            <div className="mt-3 min-h-0 flex-1 overflow-auto rounded-lg border border-border">
+              <table className="w-full text-left text-xs" data-testid="assistant-stock-rebuild-rows">
+                <thead className="sticky top-0 bg-slate-50 text-slate-500">
+                  <tr>
+                    <th className="px-2 py-2">Prodotto / misura</th>
+                    <th className="px-2 py-2 text-right">Conto</th>
+                    <th className="px-2 py-2 text-right">Prodotti</th>
+                    <th className="px-2 py-2 text-right">Uscite</th>
+                    <th className="px-2 py-2 text-right">Finale</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {stockRebuildPreview.rows.map((row) => (
+                    <tr key={`${row.product}-${row.size}`} className="border-t border-border/60">
+                      <td className="px-2 py-1.5 font-medium">{row.product} {row.size}</td>
+                      <td className="px-2 py-1.5 text-right">{row.physical_quantity}</td>
+                      <td className="px-2 py-1.5 text-right">{row.production_quantity}</td>
+                      <td className="px-2 py-1.5 text-right">{row.outflow_quantity}</td>
+                      <td className="px-2 py-1.5 text-right font-semibold">{row.target_quantity}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <div className="mt-3 grid gap-2">
+              <Btn type="button" variant="outline" onClick={() => void downloadStockRebuildPdf()} data-testid="assistant-download-stock-rebuild-pdf">
+                <Download size={15} /> Scarica PDF Stock Checking
+              </Btn>
+              <Btn
+                type="button"
+                onClick={() => void submitStockRebuild()}
+                disabled={busy || stockRebuildPreview.status === "submitted" || Boolean(stockRebuildPreview.blockers?.length)}
+                data-testid="assistant-submit-stock-rebuild"
+              >
+                <Send size={15} /> {stockRebuildPreview.status === "submitted" ? "Stock submitted" : "Submit this stock"}
+              </Btn>
+            </div>
+          </Card>
+        )}
+
+        <Card className={`flex h-[65vh] min-h-[28rem] min-w-0 flex-col overflow-hidden ${orderMode || showStockRebuildPreview ? "order-2 lg:col-start-2" : ""}`}>
           <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4 sm:p-6" role="log" aria-live="polite">
             {messagesLoading && <p className="text-sm text-slate-500">Caricamento conversazione…</p>}
             {!messagesLoading && messages.length === 0 && (
