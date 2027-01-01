@@ -16,6 +16,62 @@ import { Modal } from "@/components/common";
 import { today, TZ } from "@/lib/format";
 import { isNexusGlobalOwner } from "@/lib/nexusPermissions.mjs";
 
+function SidebarNavLink({ item, onNav, reduceMotion }) {
+  const [ripple, setRipple] = useState(null);
+
+  return (
+    <NavLink
+      to={item.to}
+      end={item.end}
+      onClick={(event) => {
+        if (!reduceMotion) {
+          const bounds = event.currentTarget.getBoundingClientRect();
+          const x = event.detail === 0 ? bounds.width / 2 : event.clientX - bounds.left;
+          const y = event.detail === 0 ? bounds.height / 2 : event.clientY - bounds.top;
+          setRipple({
+            x: Math.max(0, Math.min(x, bounds.width)),
+            y: Math.max(0, Math.min(y, bounds.height)),
+            size: Math.max(bounds.width, bounds.height) * 0.65,
+            id: Date.now(),
+          });
+        }
+        onNav?.();
+      }}
+      onPointerMove={(event) => {
+        if (reduceMotion || event.pointerType === "touch") return;
+        const bounds = event.currentTarget.getBoundingClientRect();
+        event.currentTarget.style.setProperty("--mx", `${((event.clientX - bounds.left) / bounds.width) * 100}%`);
+        event.currentTarget.style.setProperty("--my", `${((event.clientY - bounds.top) / bounds.height) * 100}%`);
+      }}
+      onMouseEnter={() => preloadPage(item.to)}
+      onFocus={() => preloadPage(item.to)}
+      onPointerDown={() => preloadPage(item.to)}
+      data-testid={`nav-${item.label.toLowerCase()}`}
+      className={({ isActive }) => `erp-sidebar-link relative isolate flex min-h-10 items-center gap-3 rounded-[10px] border border-transparent px-3 py-2 text-[13px] leading-tight font-medium transition-[color,background-color,border-color,transform,box-shadow] duration-200 ${isActive ? "text-white" : "text-emerald-50/65"}`}
+    >
+      {({ isActive }) => <>
+        {isActive && (
+          <motion.span
+            layoutId={`active-nav-${onNav ? "mobile" : "desktop"}`}
+            className="erp-sidebar-active pointer-events-none absolute inset-0 z-0 rounded-[10px]"
+            transition={reduceMotion ? { duration: 0 } : { type: "spring", stiffness: 480, damping: 38, mass: 0.5 }}
+          />
+        )}
+        {ripple && (
+          <span
+            key={ripple.id}
+            className="erp-sidebar-ripple"
+            style={{ left: ripple.x, top: ripple.y, width: ripple.size, height: ripple.size }}
+            onAnimationEnd={() => setRipple(null)}
+          />
+        )}
+        <item.icon className="relative z-10" size={18} />
+        <span className="relative z-10">{item.label}</span>
+      </>}
+    </NavLink>
+  );
+}
+
 function SidebarContent({ onNav, companyName, companyId, user, interfaceConfig }) {
   const reduceMotion = useReducedMotion();
   const [openGroups, setOpenGroups] = useState({});
@@ -79,7 +135,7 @@ function SidebarContent({ onNav, companyName, companyId, user, interfaceConfig }
         </div>
       </div>
       <nav className="erp-sidebar-nav relative z-10 flex-1 px-2 py-2 space-y-0.5 overflow-y-auto">
-        {navGroups.map((group) => {
+        {navGroups.map((group, groupIndex) => {
           const expanded = !!openGroups[group.id];
           const groupNavId = navigationId(group.id);
           const headingColor = group.id === "sales" && companyId === "imraan-plastics"
@@ -89,7 +145,7 @@ function SidebarContent({ onNav, companyName, companyId, user, interfaceConfig }
               : group.id === "purchasing" && companyId === "imraan-plastics"
                 ? "text-[#ff4d4d] drop-shadow-[0_0_6px_rgba(255,77,77,0.75)]"
               : group.collapsible
-                ? "text-[#ffff00] drop-shadow-[0_0_6px_rgba(255,255,0,0.65)]"
+                ? "text-[#e4eacc]"
                 : "text-emerald-100/45";
           const items = group.items.map((n) => (
             user?.is_worker
@@ -100,17 +156,10 @@ function SidebarContent({ onNav, companyName, companyId, user, interfaceConfig }
                 <span className="flex-1">{n.label}</span>
                 <LockKeyhole size={13} />
               </div>
-              : <NavLink key={n.section} to={n.to} end={n.end} onClick={onNav} onMouseEnter={() => preloadPage(n.to)} onFocus={() => preloadPage(n.to)} onPointerDown={() => preloadPage(n.to)} data-testid={`nav-${n.label.toLowerCase()}`}
-                className={({ isActive }) => `relative isolate flex min-h-10 items-center gap-3 px-3 py-2 rounded-lg text-[13px] leading-tight font-medium transition-[color,background-color] duration-150 ${isActive ? "text-white" : "text-emerald-50/65 hover:bg-white/5 hover:text-white"}`}>
-                {({ isActive }) => <>
-                  {isActive && <motion.span layoutId={`active-nav-${onNav ? "mobile" : "desktop"}`} className="pointer-events-none absolute inset-0 z-0 rounded-md bg-white/10 shadow-[inset_2px_0_0_hsl(72_42%_65%)]" transition={reduceMotion ? { duration: 0 } : { type: "spring", stiffness: 480, damping: 38, mass: 0.5 }} />}
-                  <n.icon className="relative z-10" size={18} />
-                  <span className="relative z-10">{n.label}</span>
-                </>}
-              </NavLink>
+              : <SidebarNavLink key={n.section} item={n} onNav={onNav} reduceMotion={reduceMotion} />
           ));
           return (
-          <div key={group.id} className="mb-2">
+          <div key={group.id} className="erp-sidebar-group mb-2" style={{ "--g-delay": `${Math.min(groupIndex, 10) * 50}ms` }}>
             {group.collapsible ? (
               <button
                 type="button"
@@ -118,13 +167,13 @@ function SidebarContent({ onNav, companyName, companyId, user, interfaceConfig }
                 aria-expanded={expanded}
                 aria-controls={groupNavId}
                 data-testid={`${groupNavId}-toggle`}
-                className={`flex w-full items-center justify-between px-3 pt-3 pb-1 text-left text-[9px] font-bold uppercase tracking-[0.14em] ${headingColor} hover:brightness-110`}
+                className={`erp-sidebar-heading flex w-full items-center justify-between rounded-lg px-3 pt-3 pb-1 text-left text-[9px] font-bold uppercase tracking-[0.18em] ${headingColor} hover:brightness-110`}
               >
                 <span>{group.label}</span>
                 <ChevronDown size={13} className={`shrink-0 transition-transform ${expanded ? "rotate-180" : ""}`} />
               </button>
             ) : (
-              <p className={`px-3 pt-3 pb-1 text-[10px] font-bold uppercase tracking-[0.14em] ${headingColor}`}>{group.label}</p>
+              <p className={`erp-sidebar-heading px-3 pt-3 pb-1 text-[10px] font-bold uppercase tracking-[0.18em] ${headingColor}`}>{group.label}</p>
             )}
             {group.collapsible ? (
               <AnimatePresence initial={false}>
@@ -134,7 +183,7 @@ function SidebarContent({ onNav, companyName, companyId, user, interfaceConfig }
                     initial={reduceMotion ? false : { height: 0, opacity: 0 }}
                     animate={{ height: "auto", opacity: 1 }}
                     exit={{ height: 0, opacity: 0 }}
-                    transition={reduceMotion ? { duration: 0 } : { duration: 0.22, ease: "easeInOut" }}
+                    transition={reduceMotion ? { duration: 0 } : { duration: 0.3, ease: [0.16, 1, 0.3, 1] }}
                     style={{ overflow: "hidden" }}
                   >
                     {items}
@@ -500,7 +549,7 @@ export default function Layout() {
   return (
     <div className={`app-shell flex h-dvh flex-col overflow-hidden bg-background print:h-auto print:overflow-visible${canTogglePhoneView && phoneOptimized ? " phone-optimized" : ""}`}>
       {/* Desktop sidebar */}
-      <aside className="erp-sidebar desktop-sidebar no-print hidden lg:flex fixed inset-y-0 left-0 w-64 flex-col border-r border-white/10 bg-[hsl(222_47%_11%)] shadow-[4px_0_18px_rgba(15,23,42,0.08)] z-30">
+      <aside className="erp-sidebar desktop-sidebar no-print hidden lg:flex fixed inset-y-0 left-0 w-[272px] flex-col border-r border-white/10 bg-[hsl(222_47%_11%)] shadow-[4px_0_18px_rgba(15,23,42,0.08)] z-30">
         <svg className="erp-sidebar-decoration pointer-events-none absolute inset-x-0 bottom-0 h-56 w-full" viewBox="0 0 280 224" preserveAspectRatio="none" aria-hidden="true">
           <path d="M-25 225c56-68 113-142 188-172 35-14 70-18 126-8-70 27-111 58-154 114-20 27-39 49-64 66Z" fill="#c6d2c8" fillOpacity=".035" />
           <path d="M-24 220c73-77 132-144 197-169 39-15 76-16 116-9M-14 224c76-66 136-117 204-146 36-15 67-20 99-21M-16 211c76-56 136-99 205-123 33-12 62-17 91-18" fill="none" stroke="#c6d2c8" strokeOpacity=".24" strokeWidth="1" />
@@ -513,8 +562,8 @@ export default function Layout() {
       <AnimatePresence initial={false}>
         {open && (
         <motion.div key="mobile-navigation" className="lg:hidden fixed inset-0 z-50 flex" initial={reduceMotion ? false : { opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={reduceMotion ? { duration: 0 } : { duration: 0.16 }}>
-          <motion.div className="fixed inset-0 bg-slate-900/60" onClick={() => setOpen(false)} />
-          <motion.aside className="erp-sidebar mobile-nav-panel liquid-glass-dark relative flex w-[min(18rem,calc(100vw-2.5rem))] flex-col bg-[hsl(222_47%_11%)]" style={{ paddingTop: "env(safe-area-inset-top)", paddingBottom: "env(safe-area-inset-bottom)" }} initial={reduceMotion ? false : { x: -36, opacity: 0.85 }} animate={{ x: 0, opacity: 1 }} exit={{ x: -24, opacity: 0 }} transition={reduceMotion ? { duration: 0 } : { type: "spring", stiffness: 360, damping: 34, mass: 0.7 }}>
+          <motion.div className="mobile-nav-backdrop fixed inset-0 bg-slate-900/60" onClick={() => setOpen(false)} />
+          <motion.aside className="erp-sidebar mobile-nav-panel liquid-glass-dark relative flex w-[min(296px,calc(100vw-36px))] flex-col bg-[hsl(222_47%_11%)]" style={{ paddingTop: "env(safe-area-inset-top)", paddingBottom: "env(safe-area-inset-bottom)" }} initial={reduceMotion ? false : { x: -36, opacity: 0.85 }} animate={{ x: 0, opacity: 1 }} exit={{ x: -24, opacity: 0 }} transition={reduceMotion ? { duration: 0 } : { type: "spring", stiffness: 360, damping: 34, mass: 0.7 }}>
             <button className="absolute right-3 top-3 rounded-full p-2 text-slate-300 hover:bg-white/10" onClick={() => setOpen(false)} aria-label="Close navigation">
               <X size={22} />
             </button>
@@ -524,7 +573,7 @@ export default function Layout() {
         )}
       </AnimatePresence>
 
-      <div className="app-content flex min-h-0 min-w-0 flex-1 flex-col lg:pl-64 print:overflow-visible print:pl-0">
+      <div className="app-content flex min-h-0 min-w-0 flex-1 flex-col lg:pl-[272px] print:overflow-visible print:pl-0">
         {/* Topbar */}
         <header className="mobile-topbar no-print liquid-glass-surface sticky top-0 z-20 flex h-16 min-w-0 shrink-0 items-center gap-1 border-b border-white/70 px-3 sm:gap-4 sm:px-6">
           <motion.button whileHover={reduceMotion ? undefined : { scale: 1.04, rotate: 0.5 }} whileTap={reduceMotion ? undefined : { scale: 0.96 }} transition={{ type: "spring", stiffness: 440, damping: 24 }} className="phone-menu-button lg:hidden rounded-full p-2 text-slate-600 hover:bg-white/40" onClick={() => setOpen(true)} aria-label="Open navigation" data-testid="menu-toggle">
