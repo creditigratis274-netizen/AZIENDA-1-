@@ -43,6 +43,12 @@ const CHECKED_STOCK_CARD_PRODUCTS = {
   BLACK: "Ribbon Black",
 };
 const normalizeCardSize = (value) => String(value || "").replace(/[^0-9x]/gi, "").toLowerCase();
+const STOCK_SIZE_COST_DEFAULTS = [
+  { size: "910 × 100", fabric: 16, otherMaterials: 2, total: 18 },
+  { size: "760 × 100", fabric: 16, otherMaterials: 2, total: 18 },
+  { size: "1070 × 100", fabric: 20, otherMaterials: 2, total: 22 },
+  { size: "1370 × 100", fabric: 24, otherMaterials: 2, total: 26 },
+];
 
 function DailyStockJobOrderArtwork() {
   return (
@@ -137,7 +143,7 @@ export default function Stock() {
   const { user } = useAuth();
   const selectedCompanyId = user?._active_company_id || user?.company_id;
   const canViewStockCosts = user?.is_owner || user?.is_company_owner || user?.role === "owner";
-  const canEditSellingPrices = user?.is_primary_owner && user?.is_owner && !user?.is_worker;
+  const canEditSellingPrices = (user?.is_primary_owner || user?.is_global_worker) && user?.is_owner && !user?.is_worker;
   const isSuperIqFoam = selectedCompanyId === "superiqfoam";
   const isImraanPlastics = selectedCompanyId === "imraan-plastics";
   const unifiedPriceList = usesUnifiedPriceList(selectedCompanyId);
@@ -181,7 +187,7 @@ export default function Stock() {
   const [checkedStockDeleting, setCheckedStockDeleting] = useState(false);
   const [checkedStockAdmins, setCheckedStockAdmins] = useState([]);
   const [checkedStockAccessLoading, setCheckedStockAccessLoading] = useState(false);
-  const canManagePcsOut = user?.is_primary_owner && user?.is_owner;
+  const canManagePcsOut = (user?.is_primary_owner || user?.is_global_worker) && user?.is_owner;
 
   const loadMovements = () => loadListRequest({
     request: () => api.get("/stock/movements"),
@@ -195,6 +201,24 @@ export default function Stock() {
     if (showHist) void loadMovements();
   };
   useEffect(() => { load(); }, []);
+  useEffect(() => {
+    if (!canViewStockCosts || !selectedCompanyId) return undefined;
+    let active = true;
+    api.post("/stock/apply-size-cost-defaults", {})
+      .then((result) => {
+        if (active && result.updated_count > 0) {
+          api.get("/stock")
+            .then((items) => { if (active) setList(items); })
+            .catch((error) => {
+              if (active) toast.error(`Could not reload stock costs: ${apiError(error)}`);
+            });
+        }
+      })
+      .catch((error) => {
+        if (active) toast.error(`Could not apply predefined stock costs: ${apiError(error)}`);
+      });
+    return () => { active = false; };
+  }, [canViewStockCosts, selectedCompanyId]);
   useEffect(() => {
     if (!reportsMenu) return undefined;
     const closeMenus = (event) => {
@@ -969,7 +993,7 @@ export default function Stock() {
                 <Download size={16} /> Reports <ChevronDown size={15} />
               </button>
             )}
-            {isSuperIqFoam && user?.is_primary_owner && user?.is_owner && (
+            {isSuperIqFoam && (user?.is_primary_owner || user?.is_global_worker) && user?.is_owner && (
               <button
                 type="button"
                 onClick={() => openDailyCountSheet()}
@@ -982,7 +1006,7 @@ export default function Stock() {
               </button>
             )}
             {isSuperIqFoam && (
-              user?.is_primary_owner && user?.is_owner
+              (user?.is_primary_owner || user?.is_global_worker) && user?.is_owner
               || (
                 user?.is_admin
                 && !user?.is_worker
@@ -1231,7 +1255,7 @@ export default function Stock() {
             {[
               ["update", "Checked update"],
               ["history", "STOCK UPDATE HISTORY"],
-              ...(user?.is_primary_owner && user?.is_owner ? [["access", "Administrator access"]] : []),
+              ...((user?.is_primary_owner || user?.is_global_worker) && user?.is_owner ? [["access", "Administrator access"]] : []),
             ].map(([tab, label]) => (
               <button
                 key={tab}
@@ -1464,7 +1488,7 @@ export default function Stock() {
             </div>
           )}
 
-          {checkedStockTab === "access" && user?.is_primary_owner && user?.is_owner && (
+          {checkedStockTab === "access" && (user?.is_primary_owner || user?.is_global_worker) && user?.is_owner && (
             <div className="space-y-3">
               <p className="text-sm text-slate-600">
                 Only the Global Owner can grant or revoke administrator access to Yassine Uncle checked stock updates.
@@ -1552,6 +1576,31 @@ export default function Stock() {
           </div>
         </div>
       </Modal>
+
+      {canViewStockCosts && <Card className="overflow-hidden" data-testid="stock-size-cost-defaults">
+        <div className="border-b border-border p-4">
+          <h2 className="font-semibold text-slate-800">Predefined product costs</h2>
+          <p className="mt-1 text-xs text-slate-500">Applied to every stock product with the matching size; the Total is used as its unit cost.</p>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead><tr className="border-b border-border bg-slate-50 text-left text-xs text-slate-500">
+              <th className="px-4 py-3">Size</th>
+              <th className="px-4 py-3 text-right">Fabric (R)</th>
+              <th className="px-4 py-3 text-right">Other materials (R)</th>
+              <th className="px-4 py-3 text-right">Total (R)</th>
+            </tr></thead>
+            <tbody>{STOCK_SIZE_COST_DEFAULTS.map((item) => (
+              <tr key={item.size} className="border-b border-border/60 last:border-0" data-testid={`stock-size-cost-${item.size.replace(/\D/g, "")}`}>
+                <td className="px-4 py-3 font-medium">{item.size}</td>
+                <td className="px-4 py-3 text-right font-mono">{item.fabric.toFixed(2)}</td>
+                <td className="px-4 py-3 text-right font-mono">{item.otherMaterials.toFixed(2)}</td>
+                <td className="px-4 py-3 text-right font-mono font-semibold">{item.total.toFixed(2)}</td>
+              </tr>
+            ))}</tbody>
+          </table>
+        </div>
+      </Card>}
 
       <section className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-4 py-4 sm:px-5">

@@ -10205,6 +10205,7 @@ def redact_stock_costs(value):
 
 
 def stock_for_user(stock, user):
+    stock.pop("_size_cost_default_version", None)
     if not can_view_stock_costs(user):
         return redact_stock_costs(stock)
     return stock
@@ -10679,6 +10680,35 @@ async def get_stock(user=Depends(get_current_user)):
         )
         s["low_stock"] = stock_warning_is_active(s)
     return [stock_for_user(item, user) for item in items]
+
+
+@api.post("/stock/apply-size-cost-defaults")
+async def apply_stock_size_cost_defaults(user=Depends(get_current_user)):
+    if not can_view_stock_costs(user):
+        raise HTTPException(403, "Only owners can apply stock cost defaults")
+
+    updated = 0
+    for stock in await listall("stock", limit=None):
+        defaults = stock_size_cost_default(stock.get("size"))
+        if (
+            defaults is None
+            or stock.get("_size_cost_default_version") in (
+                STOCK_SIZE_COST_DEFAULT_VERSION,
+                "manual",
+            )
+        ):
+            continue
+        before = dict(stock)
+        stock = await update_doc("stock", stock["id"], {
+            "unit_cost": defaults["total"],
+            "_size_cost_default_version": STOCK_SIZE_COST_DEFAULT_VERSION,
+        })
+        await log_audit(
+            "stock", stock["id"], "size_cost_default_applied", user,
+            before=before, after=stock,
+        )
+        updated += 1
+    return {"updated_count": updated}
 
 
 def require_yassine_uncle_stock_access(user):
@@ -11401,49 +11431,120 @@ def outgoing_deduction_identity(company_id, report_date, line):
     return f"{company_id}:{report_date}:{digest}"
 
 
+def outgoing_deduction_operation_id(identity, cumulative_quantity):
+    normalized_quantity = format(D(cumulative_quantity).normalize(), "f")
+    digest = hashlib.sha256(
+        f"{identity}:{normalized_quantity}".encode("utf-8"),
+    ).hexdigest()[:24]
+    return digest
+
+
+def outgoing_stock_product_key(value, size):
+    normalized = invoice_stock_description_key(value)
+    normalized_size = invoice_stock_size_key(size)
+    if normalized_size and normalized_size != "—":
+        normalized = normalized.replace(normalized_size, " ")
+    return re.sub(r"[^a-z0-9]+", " ", normalized).strip()
+
+
 async def match_outgoing_stock(line, stock_items):
     sku = str(line.get("sku") or "").strip()
     product_id = str(line.get("product_id") or "").strip()
     selected_id = str(line.get("stock_id") or "").strip()
+    size_key = invoice_stock_size_key(line.get("size"))
+    has_size = bool(size_key and size_key not in ("—", "-"))
+
     if selected_id:
         matches = [stock for stock in stock_items if stock.get("id") == selected_id]
         if len(matches) == 1:
+            if has_size and invoice_stock_size_key(matches[0].get("size")) != size_key:
+                return matches, "conflicting_product_data"
             return matches, "manual"
+        return [], "conflicting_product_data"
 
-    identifiers = [value for value in (sku, product_id) if value]
-    if identifiers:
-        matches = []
-        seen = set()
-        for identifier in identifiers:
-            normalized = invoice_stock_text_key(identifier)
-            for stock in stock_items:
-                stock_values = (
-                    stock.get("product_id"),
-                    stock.get("sku"),
-                    stock.get("id"),
-                )
-                if any(invoice_stock_text_key(value) == normalized for value in stock_values):
-                    if stock["id"] not in seen:
-                        matches.append(stock)
-                        seen.add(stock["id"])
-        if matches:
-            return matches, "sku_or_id"
+    product_key = outgoing_stock_product_key(line.get("product"), line.get("size"))
+    category = str(line.get("category") or "").strip()
+    category_key = invoice_stock_text_key(category)
+    if category_key in ("—", "-"):
+        category = ""
+    category_alias_keys = {
+        invoice_stock_text_key(alias)
+        for alias in invoice_stock_product_aliases({"category": category})
+    } if category else set()
 
-    size_key = invoice_stock_size_key(line.get("size"))
-    product_key = invoice_stock_text_key(line.get("product"))
-    category_key = invoice_stock_text_key(line.get("category"))
-    matches = []
-    for stock in stock_items:
-        if invoice_stock_size_key(stock.get("size")) != size_key:
-            continue
-        stock_product = invoice_stock_text_key(stock.get("product"))
-        stock_category = invoice_stock_text_key(stock.get("category") or stock.get("description"))
-        if product_key and product_key not in (stock_product, stock_category):
-            continue
-        if category_key and category_key not in (stock_category, stock_product):
-            continue
-        matches.append(stock)
-    return matches, "text"
+    size_candidates = [
+        stock for stock in stock_items
+        if not has_size or invoice_stock_size_key(stock.get("size")) == size_key
+    ]
+    size_candidate_ids = {stock["id"] for stock in size_candidates}
+    product_matches = []
+    category_matches = []
+    for stock in size_candidates:
+        stock_product = outgoing_stock_product_key(stock.get("product"), stock.get("size"))
+        stock_category_value = stock.get("category") or stock.get("description")
+        stock_category = outgoing_stock_product_key(stock_category_value, stock.get("size"))
+        if product_key and product_key in (stock_product, stock_category):
+            product_matches.append(stock)
+        if category_alias_keys.intersection((
+            invoice_stock_text_key(stock.get("product")),
+            invoice_stock_text_key(stock_category_value),
+        )):
+            category_matches.append(stock)
+
+    identifier_matches = {}
+    if sku:
+        normalized_sku = invoice_stock_text_key(sku)
+        for stock in size_candidates:
+            if invoice_stock_text_key(stock.get("sku")) == normalized_sku:
+                identifier_matches[stock["id"]] = stock
+    if product_id:
+        normalized_product_id = invoice_stock_text_key(product_id)
+        for stock in size_candidates:
+            if normalized_product_id in {
+                invoice_stock_text_key(stock.get("product_id")),
+                invoice_stock_text_key(stock.get("id")),
+            }:
+                identifier_matches[stock["id"]] = stock
+
+    evidence_sets = [
+        {stock["id"] for stock in matches}
+        for matches in (identifier_matches.values(), product_matches, category_matches)
+        if matches
+    ]
+    if evidence_sets:
+        corroborated_ids = set.intersection(*evidence_sets)
+        if len(evidence_sets) > 1 and not corroborated_ids:
+            return size_candidates, "conflicting_product_data"
+        selected_ids = corroborated_ids if corroborated_ids else evidence_sets[0]
+        selected_matches = [
+            stock for stock in size_candidates if stock["id"] in selected_ids
+        ]
+
+        category_conflicts = (
+            bool(category_alias_keys)
+            and bool(identifier_matches or product_matches)
+            and not any(
+                category_alias_keys.intersection((
+                    invoice_stock_text_key(stock.get("product")),
+                    invoice_stock_text_key(stock.get("category") or stock.get("description")),
+                ))
+                for stock in selected_matches
+            )
+        )
+        if category_conflicts:
+            return size_candidates, "conflicting_product_data"
+
+        if not has_size:
+            return selected_matches, "missing_size_candidates"
+        if identifier_matches:
+            return selected_matches, "sku_or_id"
+        if product_matches:
+            return selected_matches, "text"
+        return selected_matches, "category"
+
+    if not has_size:
+        return [], "missing_size_candidates"
+    return size_candidates, "size_candidates"
 
 
 class StockOutgoingDeductionPreview:
@@ -11473,7 +11574,15 @@ async def preview_outgoing_deduction(body: StockOutgoingDeductionIn, user=Depend
             if quantity < previous_quantity:
                 lower_cumulative = True
 
-            stock = matches[0] if len(matches) == 1 else None
+            auto_matched = (
+                len(matches) == 1
+                and match_type not in (
+                    "size_candidates",
+                    "missing_size_candidates",
+                    "conflicting_product_data",
+                )
+            )
+            stock = matches[0] if auto_matched else None
             current_stock = Decimal("0")
             if stock:
                 await stock_current(stock)
@@ -11490,10 +11599,10 @@ async def preview_outgoing_deduction(body: StockOutgoingDeductionIn, user=Depend
                 "previous_deducted": float(previous_quantity),
                 "requested_pcs": float(additional),
                 "additional_deduction": float(additional),
-                "current_stock": float(current_stock),
-                "pcs_to_deduct": float(min(additional, current_stock)),
-                "shortage": float(shortage),
-                "resulting_stock": float(max(Decimal("0"), current_stock - additional)),
+                "current_stock": float(current_stock) if stock else None,
+                "pcs_to_deduct": float(min(additional, current_stock)) if stock else None,
+                "shortage": float(shortage) if stock else None,
+                "resulting_stock": float(max(Decimal("0"), current_stock - additional)) if stock else None,
                 "stock_id": stock.get("id") if stock else None,
                 "match_status": "matched" if stock else ("ambiguous" if len(matches) > 1 else "not_found"),
                 "matches": [
@@ -11512,7 +11621,10 @@ async def preview_outgoing_deduction(body: StockOutgoingDeductionIn, user=Depend
             "company_id": company_id,
             "report_date": body.report_date,
             "requires_confirmation": bool(preview_rows),
-            "has_shortage": any(row["shortage"] > 0 for row in preview_rows),
+            "has_shortage": any(
+                row["shortage"] is not None and row["shortage"] > 0
+                for row in preview_rows
+            ),
             "has_lower_cumulative": lower_cumulative,
             "manual_resolution_required": any(
                 row["match_status"] != "matched" and row["additional_deduction"] > 0
@@ -11549,9 +11661,16 @@ async def confirm_outgoing_deduction(body: StockOutgoingDeductionIn, user=Depend
                     "identity": identity,
                 })
             additional = max(Decimal("0"), cumulative - previous_quantity)
-            matches, _ = await match_outgoing_stock(data, stock_items)
+            matches, match_type = await match_outgoing_stock(data, stock_items)
             if additional > 0:
-                if len(matches) != 1:
+                if (
+                    len(matches) != 1
+                    or match_type in (
+                        "size_candidates",
+                        "missing_size_candidates",
+                        "conflicting_product_data",
+                    )
+                ):
                     raise HTTPException(409, {
                         "code": "MANUAL_PRODUCT_RESOLUTION_REQUIRED",
                         "identity": identity,
@@ -11564,116 +11683,130 @@ async def confirm_outgoing_deduction(body: StockOutgoingDeductionIn, user=Depend
                     "data": data,
                     "identity": identity,
                     "cumulative": cumulative,
-                    "previous": previous_quantity,
-                    "additional": additional,
                     "stock": stock,
                 })
         async with StockLock(stock_ids):
-            session = await client.start_session()
-            async with session:
-                async with session.start_transaction():
-                    session_token = active_mongo_session.set(session)
-                    try:
-                        created_pcs_out = []
-                        movement_ids = []
-                        deduction_id = new_id()
-                        for row in prepared:
-                            stock = row["stock"]
-                            saved = await db.stock_outgoing_deductions.find_one(
-                                {"id": row["identity"]}, {"_id": 0},
-                            )
-                            saved_quantity = D((saved or {}).get("cumulative_quantity", 0))
-                            if D(row["cumulative"]) < saved_quantity:
-                                raise HTTPException(409, {
-                                    "code": "CUMULATIVE_QUANTITY_DECREASED",
-                                    "message": "The outgoing total decreased. No stock was added back.",
-                                })
-                            actual_additional = max(
-                                Decimal("0"),
-                                D(row["cumulative"]) - saved_quantity,
-                            )
-                            if actual_additional <= 0:
-                                continue
-                            await stock_current(stock)
-                            available = max(Decimal("0"), D(stock.get("current", 0)))
-                            deducted = min(actual_additional, available)
-                            shortage = actual_additional - deducted
-                            if deducted > 0:
-                                movement = await post_movement(
-                                    stock,
-                                    "outgoing_deduction",
-                                    deducted,
-                                    user,
-                                    reason="Explicit stock deduction from cumulative invoice outgoing pieces",
-                                    reference=f"{company_id}:{body.report_date}",
-                                    dedupe_key=f"outgoing-deduction:{row['identity']}:{deduction_id}",
-                                    direction=-1,
-                                    extra={
-                                        "operation_date": body.report_date,
-                                        "deduction_operation_id": deduction_id,
-                                        "outgoing_identity": row["identity"],
-                                        "requested_quantity": float(actual_additional),
-                                        "deducted_quantity": float(deducted),
-                                    },
-                                    session=session,
-                                )
-                                movement_ids.append(movement["id"])
-                            if shortage > 0:
-                                pcs_id = f"pcs-out-automatic:{deduction_id}:{stock['id']}"
-                                pcs_record = await insert("stock_pcs_out", {
-                                    "_id": pcs_id,
-                                    "id": pcs_id,
-                                    "company_id": company_id,
-                                    "date": body.report_date,
-                                    "production_date": body.report_date,
-                                    "record_type": "automatic_stock_shortage",
-                                    "automatic": True,
-                                    "quantity": float(shortage),
-                                    "product": row["data"]["product"] or stock.get("product"),
-                                    "size": row["data"]["size"] or stock.get("size"),
-                                    "category": row["data"]["category"] or stock.get("category") or "",
-                                    "stock_id": stock["id"],
-                                    "product_id": row["data"]["product_id"] or stock.get("product_id"),
-                                    "sku": row["data"]["sku"] or stock.get("sku"),
-                                    "deduction_operation_id": deduction_id,
-                                    "deduction_identity": row["identity"],
-                                }, session=session)
-                                created_pcs_out.append(pcs_record)
-                            await db.stock_outgoing_deductions.find_one_and_update(
-                                {"id": row["identity"]},
-                                {"$set": {
-                                    "company_id": company_id,
-                                    "date": body.report_date,
-                                    "report_date": body.report_date,
-                                    "identity": row["identity"],
-                                    "cumulative_quantity": float(row["cumulative"]),
-                                    "previous_deducted_quantity": float(saved_quantity),
-                                    "last_additional_deducted": float(actual_additional),
-                                    "last_deducted_quantity": float(deducted),
-                                    "missing_quantity": float(shortage),
-                                    "stock_id": stock["id"],
-                                    "deduction_operation_id": deduction_id,
-                                    "product": row["data"]["product"],
-                                    "size": row["data"]["size"],
-                                    "category": row["data"]["category"],
-                                    "sku": row["data"]["sku"],
-                                    "product_id": row["data"]["product_id"],
-                                }, "$setOnInsert": {
-                                    "_id": row["identity"],
-                                    "id": row["identity"],
-                                }},
-                                upsert=True,
-                            )
-                        return {
-                            "ok": True,
+            created_pcs_out = []
+            movement_ids = []
+            operation_ids = []
+            for row in prepared:
+                stock = row["stock"]
+                saved = await db.stock_outgoing_deductions.find_one(
+                    {"id": row["identity"]}, {"_id": 0},
+                )
+                saved_quantity = D((saved or {}).get("cumulative_quantity", 0))
+                if D(row["cumulative"]) < saved_quantity:
+                    raise HTTPException(409, {
+                        "code": "CUMULATIVE_QUANTITY_DECREASED",
+                        "message": "The outgoing total decreased. No stock was added back.",
+                    })
+                actual_additional = max(
+                    Decimal("0"),
+                    D(row["cumulative"]) - saved_quantity,
+                )
+                if actual_additional <= 0:
+                    continue
+
+                deduction_id = outgoing_deduction_operation_id(
+                    row["identity"], row["cumulative"],
+                )
+                operation_ids.append(deduction_id)
+                dedupe_key = f"outgoing-deduction:{row['identity']}:{deduction_id}"
+                # Stable keys let a retry recover after a partial write on standalone MongoDB.
+                movement = await db.stock_movements.find_one(
+                    {"dedupe_key": dedupe_key}, {"_id": 0},
+                )
+                if movement:
+                    deducted = D(
+                        movement.get("deducted_quantity", movement.get("quantity", 0)),
+                    )
+                    shortage = max(Decimal("0"), actual_additional - deducted)
+                else:
+                    await stock_current(stock)
+                    available = max(Decimal("0"), D(stock.get("current", 0)))
+                    deducted = min(actual_additional, available)
+                    shortage = actual_additional - deducted
+                    if deducted > 0:
+                        movement = await post_movement(
+                            stock,
+                            "outgoing_deduction",
+                            deducted,
+                            user,
+                            reason="Explicit stock deduction from cumulative invoice outgoing pieces",
+                            reference=f"{company_id}:{body.report_date}",
+                            dedupe_key=dedupe_key,
+                            direction=-1,
+                            extra={
+                                "operation_date": body.report_date,
+                                "deduction_operation_id": deduction_id,
+                                "outgoing_identity": row["identity"],
+                                "requested_quantity": float(actual_additional),
+                                "deducted_quantity": float(deducted),
+                            },
+                        )
+                if movement:
+                    movement_ids.append(movement["id"])
+
+                if shortage > 0:
+                    pcs_id = f"pcs-out-automatic:{deduction_id}:{stock['id']}"
+                    pcs_record = await db.stock_pcs_out.find_one(
+                        {"id": pcs_id}, {"_id": 0},
+                    )
+                    if not pcs_record:
+                        pcs_record = await insert("stock_pcs_out", {
+                            "_id": pcs_id,
+                            "id": pcs_id,
                             "company_id": company_id,
-                            "report_date": body.report_date,
+                            "date": body.report_date,
+                            "production_date": body.report_date,
+                            "record_type": "automatic_stock_shortage",
+                            "automatic": True,
+                            "quantity": float(shortage),
+                            "product": row["data"]["product"] or stock.get("product"),
+                            "size": row["data"]["size"] or stock.get("size"),
+                            "category": row["data"]["category"] or stock.get("category") or "",
+                            "stock_id": stock["id"],
+                            "product_id": row["data"]["product_id"] or stock.get("product_id"),
+                            "sku": row["data"]["sku"] or stock.get("sku"),
                             "deduction_operation_id": deduction_id,
-                            "movement_ids": movement_ids,
-                            "pcs_out_records": created_pcs_out,
-                        }
-                    finally:
-                        active_mongo_session.reset(session_token)
+                            "deduction_identity": row["identity"],
+                        })
+                    created_pcs_out.append(pcs_record)
+
+                await db.stock_outgoing_deductions.find_one_and_update(
+                    {"id": row["identity"]},
+                    {"$set": {
+                        "company_id": company_id,
+                        "date": body.report_date,
+                        "report_date": body.report_date,
+                        "identity": row["identity"],
+                        "cumulative_quantity": float(row["cumulative"]),
+                        "previous_deducted_quantity": float(saved_quantity),
+                        "last_additional_deducted": float(actual_additional),
+                        "last_deducted_quantity": float(deducted),
+                        "missing_quantity": float(shortage),
+                        "stock_id": stock["id"],
+                        "deduction_operation_id": deduction_id,
+                        "product": row["data"]["product"],
+                        "size": row["data"]["size"],
+                        "category": row["data"]["category"],
+                        "sku": row["data"]["sku"],
+                        "product_id": row["data"]["product_id"],
+                    }, "$setOnInsert": {
+                        "_id": row["identity"],
+                        "id": row["identity"],
+                    }},
+                    upsert=True,
+                )
+            return {
+                "ok": True,
+                "company_id": company_id,
+                "report_date": body.report_date,
+                "deduction_operation_id": operation_ids[-1] if operation_ids else None,
+                "deduction_operation_ids": operation_ids,
+                "movement_ids": movement_ids,
+                "pcs_out_records": created_pcs_out,
+            }
     finally:
         active_company_id.reset(company_context)
 
@@ -12149,6 +12282,12 @@ async def add_stock(body: StockIn, user=Depends(get_current_user)):
         raise HTTPException(400, "Product and size are required")
     if not can_view_stock_costs(user):
         data.pop("unit_cost", None)
+    size_cost_defaults = stock_size_cost_default(data["size"])
+    if size_cost_defaults is not None and data.get("unit_cost") is None:
+        data["unit_cost"] = size_cost_defaults["total"]
+        data["_size_cost_default_version"] = STOCK_SIZE_COST_DEFAULT_VERSION
+    elif size_cost_defaults is not None:
+        data["_size_cost_default_version"] = "manual"
     company_id = user.get("_active_company_id") or DEFAULT_COMPANY_ID
     if await find_stock_by_identity(data["product"], data["size"], company_id):
         raise HTTPException(400, "This product and size already exist in stock")
@@ -12230,6 +12369,15 @@ async def edit_stock(sid: str, body: StockIn, user=Depends(get_current_user)):
         raise HTTPException(400, "This product and size already exist in stock")
     if not can_view_stock_costs(user):
         d.pop("unit_cost", None)
+    elif d.get("size") != before.get("size"):
+        size_cost_defaults = stock_size_cost_default(d["size"])
+        if size_cost_defaults is not None:
+            d["unit_cost"] = size_cost_defaults["total"]
+            d["_size_cost_default_version"] = STOCK_SIZE_COST_DEFAULT_VERSION
+        else:
+            d["_size_cost_default_version"] = "manual"
+    elif d.get("unit_cost") != before.get("unit_cost"):
+        d["_size_cost_default_version"] = "manual"
     if r2(d["opening"]) != r2(before.get("opening", 0)) and await db.stock_movements.count_documents({"stock_id": sid}):
         raise HTTPException(400, "Opening balance cannot change after movements exist. Use a manual adjustment instead")
     rec = await update_doc("stock", sid, d)

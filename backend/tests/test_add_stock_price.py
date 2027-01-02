@@ -82,6 +82,79 @@ def test_add_stock_assigns_size_to_selected_category(env):
     assert (price["category"], price["size"], price["price"]) == ("Ribbon Black", "910/100", 250)
 
 
+def test_add_stock_uses_predefined_unit_cost_for_supported_sizes(env):
+    asyncio.run(server.add_stock(
+        server.StockIn(product="Foam", size="1070 × 100"),
+        {"_active_role": "owner"},
+    ))
+
+    stock = env["stock"].docs[0]
+    assert stock["unit_cost"] == 22
+    assert stock["_size_cost_default_version"] == server.STOCK_SIZE_COST_DEFAULT_VERSION
+
+
+@pytest.mark.parametrize(
+    ("size", "fabric", "other_materials", "total"),
+    [
+        ("910 × 100", 16, 2, 18),
+        ("760x100", 16, 2, 18),
+        ("1070/100", 20, 2, 22),
+        ("1370x100", 24, 2, 26),
+    ],
+)
+def test_stock_size_cost_defaults(size, fabric, other_materials, total):
+    assert server.stock_size_cost_default(size) == {
+        "fabric": fabric,
+        "other_materials": other_materials,
+        "total": total,
+    }
+
+
+def test_stock_size_cost_default_requires_exactly_two_dimensions():
+    assert server.stock_size_cost_default("910x100x50") is None
+
+
+def test_apply_stock_size_cost_defaults_updates_existing_products_once(monkeypatch):
+    records = [
+        {"id": "foam-a", "product": "Foam A", "size": "910 x 100", "unit_cost": 7},
+        {"id": "foam-b", "product": "Foam B", "size": "1070x100"},
+        {"id": "foam-c", "product": "Foam C", "size": "910x100x50", "unit_cost": 8},
+    ]
+
+    async def list_stock(collection, **kwargs):
+        assert collection == "stock"
+        return records
+
+    async def update_stock(collection, record_id, values):
+        assert collection == "stock"
+        record = next(item for item in records if item["id"] == record_id)
+        record.update(values)
+        return dict(record)
+
+    async def noop(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(server, "listall", list_stock)
+    monkeypatch.setattr(server, "update_doc", update_stock)
+    monkeypatch.setattr(server, "log_audit", noop)
+
+    user = {"_active_role": "owner"}
+    first = asyncio.run(server.apply_stock_size_cost_defaults(user))
+    second = asyncio.run(server.apply_stock_size_cost_defaults(user))
+
+    assert first == {"updated_count": 2}
+    assert second == {"updated_count": 0}
+    assert [records[index]["unit_cost"] for index in (0, 1)] == [18, 22]
+    assert records[2]["unit_cost"] == 8
+
+
+def test_apply_stock_size_cost_defaults_requires_owner():
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(server.apply_stock_size_cost_defaults({"_active_role": "admin"}))
+
+    assert error.value.status_code == 403
+
+
 def test_add_stock_rejects_duplicates(env):
     body = server.StockIn(product="Simple", size="910x100", selling_price=10)
     asyncio.run(server.add_stock(body, {"is_worker": False}))

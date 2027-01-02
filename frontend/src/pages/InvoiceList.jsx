@@ -1079,7 +1079,17 @@ export default function InvoiceList({ express = false }) {
         return;
       }
       if (preview.manual_resolution_required) {
-        toast.error("Some outgoing pieces could not be matched to a single stock item.");
+        const tsvRows = [
+          ["Product", "Size", "Category", "SKU", "Product ID", "Quantity PCS"].join("\t"),
+          ...lines.map((line) => [
+            line.product, line.size, line.category, line.sku, line.product_id, line.quantity,
+          ].join("\t")),
+        ];
+        setDailyItemsDate(preview.report_date);
+        setStockFromText(tsvRows.join("\n"));
+        setStockPreview(preview);
+        setStockPreviewError("");
+        setStockFromOpen(true);
         return;
       }
       await api.post("/stock/outgoing-deduction/confirm", {
@@ -1553,7 +1563,7 @@ export default function InvoiceList({ express = false }) {
       >
         <div className="space-y-4">
           <p className="text-sm text-slate-600">
-            Paste the TSV copied from Today's Outgoing Pieces. The date is taken from the selected outgoing-date view.
+            Review the outgoing lines. Choose a stock item wherever the product could not be matched uniquely before confirming.
           </p>
           <textarea
             className="min-h-32 w-full rounded-md border border-border px-3 py-2 font-mono text-xs"
@@ -1602,21 +1612,33 @@ export default function InvoiceList({ express = false }) {
                     <tr key={`${row.identity}-${index}`} className="border-t border-border/60">
                       <td className="px-3 py-2">
                         {row.product}
-                        {row.match_status !== "matched" && row.additional_deduction > 0 && (
+                        {(row.match_status !== "matched"
+                          || ["size_candidates", "missing_size_candidates", "conflicting_product_data"].includes(row.match_type))
+                          && row.additional_deduction > 0 && (
                           <select
                             className="mt-1 block w-full rounded border border-border px-2 py-1 text-xs"
                             value={row.stock_id || ""}
                             onChange={(event) => {
-                              const stockId = event.target.value;
-                              setStockPreview((current) => ({
-                                ...current,
-                                manual_resolution_required: current.rows.map((item, itemIndex) =>
-                                  itemIndex === index ? { ...item, stock_id: stockId, match_status: "matched" } : item
-                                ).some((item) => item.match_status !== "matched" && item.additional_deduction > 0),
-                                rows: current.rows.map((item, itemIndex) =>
-                                  itemIndex === index ? { ...item, stock_id: stockId, match_status: "matched" } : item
-                                ),
-                              }));
+                              const selectedStockId = event.target.value;
+                              setStockPreview((current) => {
+                                const rows = current.rows.map((item, itemIndex) => {
+                                  if (itemIndex !== index) return item;
+                                  return {
+                                    ...item,
+                                    stock_id: selectedStockId || null,
+                                    match_status: selectedStockId
+                                      ? "matched"
+                                      : item.matches.length > 1 ? "ambiguous" : "not_found",
+                                  };
+                                });
+                                return {
+                                  ...current,
+                                  manual_resolution_required: rows.some((item) =>
+                                    item.match_status !== "matched" && item.additional_deduction > 0
+                                  ),
+                                  rows,
+                                };
+                              });
                             }}
                           >
                             <option value="">Choose a stock product</option>
@@ -1627,14 +1649,17 @@ export default function InvoiceList({ express = false }) {
                             ))}
                           </select>
                         )}
+                        {row.match_status !== "matched" && row.additional_deduction > 0 && !row.matches.length && (
+                          <span className="mt-1 block text-xs text-red-700">No matching stock item is available to select.</span>
+                        )}
                       </td>
                       <td className="px-3 py-2">{row.size}</td>
                       <td className="px-3 py-2">{row.category}</td>
                       <td className="px-3 py-2 text-right font-mono">{row.requested_pcs}</td>
-                      <td className="px-3 py-2 text-right font-mono">{row.current_stock}</td>
-                      <td className="px-3 py-2 text-right font-mono">{row.pcs_to_deduct}</td>
-                      <td className="px-3 py-2 text-right font-mono text-red-700">{row.shortage}</td>
-                      <td className="px-3 py-2 text-right font-mono">{row.resulting_stock}</td>
+                      <td className="px-3 py-2 text-right font-mono">{row.current_stock ?? "—"}</td>
+                      <td className="px-3 py-2 text-right font-mono">{row.pcs_to_deduct ?? "—"}</td>
+                      <td className="px-3 py-2 text-right font-mono text-red-700">{row.shortage ?? "—"}</td>
+                      <td className="px-3 py-2 text-right font-mono">{row.resulting_stock ?? "—"}</td>
                     </tr>
                   ))}
                 </tbody>

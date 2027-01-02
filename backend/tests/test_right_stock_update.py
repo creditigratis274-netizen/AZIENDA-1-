@@ -541,17 +541,172 @@ def test_daily_aggregate_replaces_legacy_pcs_out_without_double_counting():
     assert values == {"2026-12-28": 25}
 
 
+@pytest.mark.parametrize(
+    ("line", "expected_stock"),
+    [
+        (
+            {"product": "Simple 910 × 100", "category": "Standard", "size": "910 × 100"},
+            {"id": "simple-910", "product": "Simple", "size": "910x100"},
+        ),
+        (
+            {"product": "Unlisted product", "category": "Standard", "size": "760x100"},
+            {"id": "simple-760", "product": "Simple", "size": "760x100"},
+        ),
+    ],
+)
+def test_outgoing_stock_matching_uses_size_and_invoice_category_aliases(line, expected_stock):
+    matches, match_type = asyncio.run(server.match_outgoing_stock(line, [expected_stock]))
+
+    assert matches == [expected_stock]
+    assert match_type in ("text", "category")
+
+
+def test_outgoing_stock_matching_ignores_placeholder_category_when_product_matches():
+    stock = {"id": "simple-910", "product": "Simple", "size": "910x100"}
+    matches, _ = asyncio.run(server.match_outgoing_stock(
+        {"product": "Simple 910x100", "category": "—", "size": "910 × 100"},
+        [stock],
+    ))
+
+    assert matches == [stock]
+
+
+def test_outgoing_stock_matching_does_not_fallback_when_selected_stock_id_is_stale():
+    stock = {"id": "simple-910", "product": "Simple", "size": "910x100"}
+    matches, match_type = asyncio.run(server.match_outgoing_stock(
+        {
+            "stock_id": "deleted-stock-id",
+            "product": "Simple 910x100",
+            "category": "Standard",
+            "size": "910x100",
+        },
+        [stock],
+    ))
+
+    assert matches == []
+    assert match_type == "conflicting_product_data"
+
+
+def test_outgoing_stock_preview_matches_standard_invoice_line_to_simple_stock(monkeypatch):
+    stock = {
+        "id": "simple-910",
+        "product": "Simple",
+        "size": "910x100",
+        "opening": 10,
+    }
+
+    async def listall(collection, *_args, **_kwargs):
+        if collection == "stock":
+            return [stock]
+        if collection == "stock_movements":
+            return []
+        raise AssertionError(f"Unexpected collection: {collection}")
+
+    async def no_previous_deduction(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(server, "listall", listall)
+    monkeypatch.setattr(server, "db", SimpleNamespace(
+        stock_outgoing_deductions=SimpleNamespace(find_one=no_previous_deduction),
+    ))
+
+    preview = asyncio.run(server.preview_outgoing_deduction(
+        server.StockOutgoingDeductionIn(
+            report_date="2026-12-31",
+            lines=[server.StockOutgoingDeductionLine(
+                product="Unlisted invoice description",
+                size="910 × 100",
+                category="Standard",
+                quantity=2,
+            )],
+        ),
+        owner(),
+    ))
+
+    assert preview["manual_resolution_required"] is False
+    assert preview["rows"][0]["match_status"] == "matched"
+    assert preview["rows"][0]["stock_id"] == stock["id"]
+
+
+def test_outgoing_stock_preview_requires_selection_when_product_and_category_conflict(monkeypatch):
+    stocks = [
+        {"id": "simple-910", "product": "Simple", "size": "910x100", "opening": 10},
+        {"id": "candy-910", "product": "Candy", "size": "910x100", "opening": 10},
+    ]
+
+    async def listall(collection, *_args, **_kwargs):
+        if collection == "stock":
+            return stocks
+        if collection == "stock_movements":
+            return []
+        raise AssertionError(f"Unexpected collection: {collection}")
+
+    async def no_previous_deduction(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(server, "listall", listall)
+    monkeypatch.setattr(server, "db", SimpleNamespace(
+        stock_outgoing_deductions=SimpleNamespace(find_one=no_previous_deduction),
+    ))
+
+    preview = asyncio.run(server.preview_outgoing_deduction(
+        server.StockOutgoingDeductionIn(
+            report_date="2026-12-31",
+            lines=[server.StockOutgoingDeductionLine(
+                product="Candy 910x100",
+                size="910 × 100",
+                category="Standard",
+                quantity=2,
+            )],
+        ),
+        owner(),
+    ))
+
+    assert preview["manual_resolution_required"] is True
+    assert preview["rows"][0]["stock_id"] is None
+    assert {match["stock_id"] for match in preview["rows"][0]["matches"]} == {
+        "simple-910", "candy-910",
+    }
+
+
+def test_outgoing_stock_confirm_refuses_conflicting_product_and_category(monkeypatch):
+    stocks = [
+        {"id": "simple-910", "product": "Simple", "size": "910x100", "opening": 10},
+        {"id": "candy-910", "product": "Candy", "size": "910x100", "opening": 10},
+    ]
+
+    async def listall(collection, *_args, **_kwargs):
+        assert collection == "stock"
+        return stocks
+
+    async def no_previous_deduction(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(server, "listall", listall)
+    monkeypatch.setattr(server, "db", SimpleNamespace(
+        stock_outgoing_deductions=SimpleNamespace(find_one=no_previous_deduction),
+    ))
+
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(server.confirm_outgoing_deduction(
+            server.StockOutgoingDeductionIn(
+                report_date="2026-12-31",
+                confirm=True,
+                lines=[server.StockOutgoingDeductionLine(
+                    product="Candy 910x100",
+                    size="910 × 100",
+                    category="Standard",
+                    quantity=2,
+                )],
+            ),
+            owner(),
+        ))
+
+    assert error.value.status_code == 409
+    assert error.value.detail["code"] == "MANUAL_PRODUCT_RESOLUTION_REQUIRED"
+
+
 def test_outgoing_stock_shortage_saves_pcs_out_without_conflicting_upsert(monkeypatch):
-    class Session:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_args):
-            return None
-
-        def start_transaction(self):
-            return self
-
     class DeductionCollection:
         async def find_one(self, *_args, **_kwargs):
             return None
@@ -563,6 +718,10 @@ def test_outgoing_stock_shortage_saves_pcs_out_without_conflicting_upsert(monkey
             assert update["$set"]["company_id"] == server.DEFAULT_COMPANY_ID
             assert update["$setOnInsert"]["id"]
             return {"ok": True}
+
+    class EmptyCollection:
+        async def find_one(self, *_args, **_kwargs):
+            return None
 
     stock = {
         "id": "stock-1",
@@ -587,11 +746,10 @@ def test_outgoing_stock_shortage_saves_pcs_out_without_conflicting_upsert(monkey
 
     monkeypatch.setattr(server, "listall", listall)
     monkeypatch.setattr(server, "StockLock", NoopStockLock)
-    monkeypatch.setattr(server, "client", SimpleNamespace(
-        start_session=lambda: asyncio.sleep(0, result=Session()),
-    ))
     monkeypatch.setattr(server, "db", SimpleNamespace(
         stock_outgoing_deductions=DeductionCollection(),
+        stock_movements=EmptyCollection(),
+        stock_pcs_out=EmptyCollection(),
     ))
     monkeypatch.setattr(server, "insert", insert)
 
@@ -615,6 +773,97 @@ def test_outgoing_stock_shortage_saves_pcs_out_without_conflicting_upsert(monkey
     assert result["pcs_out_records"][0]["quantity"] == 5
     assert result["pcs_out_records"][0]["record_type"] == "automatic_stock_shortage"
     assert len(pcs_out_records) == 1
+
+
+def test_outgoing_stock_deduction_recovers_after_partial_write_without_transactions(monkeypatch):
+    class Collection:
+        def __init__(self, key):
+            self.key = key
+            self.documents = []
+            self.fail_first_upsert = key == "id"
+
+        async def find_one(self, query, *_args, **_kwargs):
+            return next(
+                (record for record in self.documents if all(
+                    record.get(key) == value for key, value in query.items()
+                )),
+                None,
+            )
+
+        async def find_one_and_update(self, query, update, **_kwargs):
+            if self.fail_first_upsert:
+                self.fail_first_upsert = False
+                raise RuntimeError("simulated failure after stock movement")
+            record = await self.find_one(query)
+            if record is None:
+                record = dict(update.get("$setOnInsert", {}))
+                self.documents.append(record)
+            record.update(update.get("$set", {}))
+            return dict(record)
+
+    deductions = Collection("id")
+    movements = Collection("dedupe_key")
+    pcs_out = Collection("id")
+    stock = {
+        "id": "stock-1",
+        "product": "Simple",
+        "size": "760x50",
+        "opening": 10,
+    }
+
+    async def listall(collection, *_args, **_kwargs):
+        if collection == "stock":
+            return [stock]
+        if collection == "stock_movements":
+            return movements.documents
+        raise AssertionError(f"Unexpected collection: {collection}")
+
+    async def insert(collection, data, **_kwargs):
+        target = movements if collection == "stock_movements" else pcs_out
+        record = {
+            **data,
+            "id": data.get("id") or f"{collection}-{len(target.documents) + 1}",
+            "created_at": "2026-12-31T12:00:00+00:00",
+        }
+        target.documents.append(record)
+        return record
+
+    monkeypatch.setattr(server, "listall", listall)
+    monkeypatch.setattr(server, "StockLock", NoopStockLock)
+    monkeypatch.setattr(server, "db", SimpleNamespace(
+        stock_outgoing_deductions=deductions,
+        stock_movements=movements,
+        stock_pcs_out=pcs_out,
+    ))
+    monkeypatch.setattr(server, "insert", insert)
+    monkeypatch.setattr(server, "emit_workflow_event", lambda *_args, **_kwargs: asyncio.sleep(0))
+    body = server.StockOutgoingDeductionIn(
+        report_date="2026-12-31",
+        confirm=True,
+        lines=[server.StockOutgoingDeductionLine(
+            product="Simple",
+            size="760x50",
+            category="Simple",
+            quantity=5,
+        )],
+    )
+
+    with pytest.raises(RuntimeError, match="simulated failure"):
+        asyncio.run(server.confirm_outgoing_deduction(
+            body,
+            owner(),
+        ))
+
+    result = asyncio.run(server.confirm_outgoing_deduction(body, owner()))
+    retry = asyncio.run(server.confirm_outgoing_deduction(body, owner()))
+
+    assert result["ok"] is True
+    assert result["movement_ids"] == ["stock_movements-1"]
+    assert retry["movement_ids"] == []
+    assert len(movements.documents) == 1
+    assert movements.documents[0]["quantity"] == 5
+    assert deductions.documents[0]["cumulative_quantity"] == 5
+    assert server.apply_stock_movements(stock, movements.documents)["current"] == 5
 
 
 def test_pcs_out_is_saved_to_the_selected_company_without_stock_movement(monkeypatch):
