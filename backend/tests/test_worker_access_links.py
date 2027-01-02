@@ -23,6 +23,10 @@ def matches(document, query, case_insensitive=False):
                 return False
             if "$in" in expected and actual not in expected["$in"]:
                 return False
+            if "$gt" in expected and not (actual is not None and actual > expected["$gt"]):
+                return False
+            if "$lt" in expected and not (actual is not None and actual < expected["$lt"]):
+                return False
             if "$regex" in expected and not re.search(expected["$regex"], str(actual or ""), re.I):
                 return False
         elif case_insensitive and isinstance(actual, str) and isinstance(expected, str):
@@ -62,7 +66,16 @@ class FakeCollection:
         document = next((item for item in self.documents if matches(item, query)), None)
         if document:
             document.update(deepcopy(update.get("$set", {})))
+            for key, amount in update.get("$inc", {}).items():
+                document[key] = document.get(key, 0) + amount
         return type("UpdateResult", (), {"matched_count": int(document is not None)})()
+
+    async def delete_one(self, query):
+        for index, document in enumerate(self.documents):
+            if matches(document, query):
+                del self.documents[index]
+                return type("DeleteResult", (), {"deleted_count": 1})()
+        return type("DeleteResult", (), {"deleted_count": 0})()
 
     async def delete_many(self, query):
         self.documents[:] = [item for item in self.documents if not matches(item, query)]
@@ -73,6 +86,7 @@ class FakeDatabase:
         self.collections = {
             "users": FakeCollection(documents),
             "user_sessions": FakeCollection(),
+            "worker_link_challenges": FakeCollection(),
             "companies": FakeCollection([
                 {"id": profile["id"], "active": True} for profile in server.COMPANY_PROFILES
             ]),
@@ -732,6 +746,138 @@ def test_company_owner_can_view_add_and_change_worker_roles(worker_accounts):
         with pytest.raises(HTTPException) as other_company:
             await server.get_workers("iqfoam-whole-sallers", admin)
         assert other_company.value.status_code == 403
+
+    asyncio.run(scenario())
+
+
+def test_primary_owner_can_create_junaid_global_worker_from_worker_flow(worker_accounts, monkeypatch):
+    _, database = worker_accounts
+    monkeypatch.setenv("ADMIN_EMAIL", "primary@example.com")
+    primary_owner = {
+        "id": "owner",
+        "email": "primary@example.com",
+        "role": "owner",
+    }
+
+    async def scenario():
+        created = await server.create_worker(server.CreateWorkerIn(
+            username="junaid",
+            name="Junaid",
+            worker_role="Junaid",
+            access_pin="123456",
+            company_id="superiqfoam",
+            allowed_sections=[],
+            worker_mode="junaid",
+        ), primary_owner)
+        stored = await database.users.find_one({"id": created["id"]})
+        all_company_ids = [profile["id"] for profile in server.COMPANY_PROFILES]
+
+        assert created["is_global_worker"] is True
+        assert created["company_ids"] == all_company_ids
+        assert stored["role"] == "owner"
+        assert stored["is_global_worker"] is True
+        assert "is_worker" not in stored
+        assert "password_hash" not in stored
+        assert server.verify_pw("123456", stored["worker_link_pin_hash"])
+        assert stored["company_ids"] == all_company_ids
+        assert set(stored["company_roles"].values()) == {"owner"}
+        assert server.public_user(stored)["is_global_worker"] is True
+        assert server.public_user(stored)["can_switch_company"] is True
+        with pytest.raises(HTTPException) as password_login_error:
+            await server.login(server.LoginIn(
+                username="junaid",
+                password="123456",
+                company_id="superiqfoam",
+            ), Response())
+        assert password_login_error.value.status_code == 401
+        with pytest.raises(HTTPException) as settings_error:
+            server.require_settings_owner(stored)
+        assert settings_error.value.status_code == 403
+        monkeypatch.setattr(server, "make_token", lambda *_args: "junaid-token")
+
+        async def authorize(user, company_id, _session_id):
+            return {**user, "_active_company_id": company_id, "_active_role": "owner"}
+
+        monkeypatch.setattr(server, "authorize_company", authorize)
+
+        async def save_session(*_args, **_kwargs):
+            return None
+
+        monkeypatch.setattr(database.user_sessions, "update_one", save_session)
+        switched = await server.switch_company(
+            server.SwitchCompanyIn(company_id=all_company_ids[-1]),
+            stored,
+        )
+        assert switched["token"] == "junaid-token"
+        assert switched["user"]["company_id"] == all_company_ids[-1]
+
+        visible_workers = await server.get_workers("superiqfoam", primary_owner)
+        junaid = next(worker for worker in visible_workers if worker["id"] == created["id"])
+        assert junaid["is_global_worker"] is True
+        assert junaid["worker_link_pin_enabled"] is True
+        assert junaid["allowed_sections"] == []
+
+        link = await server.issue_worker_personal_link(created["id"], "superiqfoam", primary_owner)
+        link_details = await server.worker_access_link_info(link["access_token"], Response())
+        assert link_details["is_global_worker"] is True
+        assert [profile["sku"] for profile in link_details["profiles"]] == ["SFO", "MFG", "WHL", "IMP"]
+        with pytest.raises(HTTPException) as bad_pin:
+            await server.verify_worker_link_pin(
+                link["access_token"],
+                server.WorkerLinkPinIn(pin="000000"),
+                Response(),
+            )
+        assert bad_pin.value.status_code == 401
+        pin_result = await server.verify_worker_link_pin(
+            link["access_token"],
+            server.WorkerLinkPinIn(pin="123456"),
+            Response(),
+        )
+        selected_profile = await server.select_worker_link_profile(
+            link["access_token"],
+            server.WorkerLinkProfileIn(
+                challenge=pin_result["challenge"],
+                company_id="imraan-plastics",
+            ),
+            Response(),
+        )
+        assert selected_profile["user"]["name"] == "Junaid"
+        assert selected_profile["user"]["company_id"] == "imraan-plastics"
+        assert selected_profile["user"]["is_global_worker"] is True
+        assert selected_profile["auth_method"] == "worker-link-pin"
+        assert selected_profile["session_id"]
+        for _attempt in range(5):
+            with pytest.raises(HTTPException) as locked_pin:
+                await server.verify_worker_link_pin(
+                    link["access_token"],
+                    server.WorkerLinkPinIn(pin="000000"),
+                    Response(),
+                )
+            assert locked_pin.value.status_code == 401
+        assert await server.find_worker_by_access_token(link["access_token"]) is None
+
+        with pytest.raises(HTTPException) as non_primary_error:
+            await server.create_worker(server.CreateWorkerIn(
+                username="junaid",
+                name="Junaid",
+                worker_role="Junaid",
+                access_pin="123456",
+                company_id="superiqfoam",
+                allowed_sections=[],
+                worker_mode="junaid",
+            ), {
+                "id": "company-owner",
+                "role": "user",
+                "company_roles": {"superiqfoam": "owner"},
+            })
+        assert non_primary_error.value.status_code == 403
+        with pytest.raises(HTTPException) as removal_error:
+            await server.remove_worker(created["id"], "superiqfoam", {
+                "id": "company-owner",
+                "role": "user",
+                "company_roles": {"superiqfoam": "owner"},
+            })
+        assert removal_error.value.status_code == 403
 
     asyncio.run(scenario())
 

@@ -1,0 +1,759 @@
+<!doctype html>
+<html lang="it">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SUPER IQ-FOAM — AI Chat Section</title>
+
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+
+  <style>
+    :root {
+      --forest: #27624c;
+      --forest-dark: #1d4b3a;
+      --canvas-bg: #f7f6f3;
+      --surface: #ffffff;
+      --beige: #edeae3;
+      --sage: #e4eacc;
+      --ink: #172621;
+      --muted: rgba(23, 38, 33, 0.58);
+      --hairline: #dedbd3;
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      height: 100%;
+      margin: 0;
+      background:
+        radial-gradient(circle at 86% 6%, rgba(39, 98, 76, 0.08), transparent 40%),
+        radial-gradient(circle at 54% 96%, rgba(228, 234, 204, 0.34), transparent 46%),
+        var(--canvas-bg);
+      color: var(--ink);
+      font-family: "Inter", -apple-system, BlinkMacSystemFont, sans-serif;
+      -webkit-font-smoothing: antialiased;
+      overflow-x: hidden;
+    }
+
+    .workspace {
+      min-height: 100vh;
+      height: 100vh;
+      width: 100%;
+      display: grid;
+      grid-template-rows: auto 1fr auto;
+      position: relative;
+    }
+
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 18px 28px;
+      border-bottom: 1px solid var(--hairline);
+      background: rgba(247, 246, 243, 0.86);
+      backdrop-filter: blur(12px);
+      position: relative;
+      z-index: 10;
+    }
+
+    .topbar-title-wrap {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-width: 0;
+    }
+
+    .ai-orb {
+      position: relative;
+      width: 38px;
+      height: 38px;
+      border-radius: 12px;
+      display: grid;
+      place-items: center;
+      background: linear-gradient(135deg, #27624c, #10281f);
+      color: var(--sage);
+      box-shadow: 0 10px 24px -8px rgba(39, 98, 76, 0.65);
+      flex-shrink: 0;
+      animation: orbFloat 3.6s ease-in-out infinite;
+    }
+
+    .ai-orb::before {
+      content: "";
+      position: absolute;
+      inset: -4px;
+      border-radius: 15px;
+      border: 1px solid rgba(39, 98, 76, 0.38);
+      animation: orbRing 2.6s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+      pointer-events: none;
+    }
+
+    @keyframes orbFloat {
+      0%, 100% { transform: translate3d(0, 0, 0); }
+      50% { transform: translate3d(0, -3px, 0); }
+    }
+
+    @keyframes orbRing {
+      0% { transform: scale(0.92); opacity: 0.75; }
+      100% { transform: scale(1.24); opacity: 0; }
+    }
+
+    .topbar-title {
+      margin: 0;
+      font-family: "Instrument Serif", Georgia, serif;
+      font-size: 26px;
+      font-weight: 400;
+      line-height: 1;
+      color: var(--ink);
+    }
+
+    .topbar-sub {
+      margin-top: 3px;
+      font-size: 11.5px;
+      color: var(--muted);
+      display: flex;
+      align-items: center;
+      gap: 7px;
+    }
+
+    .live-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 9999px;
+      background: #2f855a;
+      box-shadow: 0 0 0 4px rgba(47, 133, 90, 0.16);
+      animation: pulseDot 2.2s ease-in-out infinite;
+    }
+
+    @keyframes pulseDot {
+      0%, 100% { transform: scale(1); opacity: 1; }
+      50% { transform: scale(1.18); opacity: 0.7; }
+    }
+
+    .topbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .profile-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 7px 12px;
+      border-radius: 9999px;
+      border: 1px solid var(--hairline);
+      background: #fff;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--ink);
+      letter-spacing: 0.03em;
+    }
+
+    .profile-pill span {
+      padding: 2px 6px;
+      border-radius: 6px;
+      background: var(--sage);
+      color: var(--forest-dark);
+      font-size: 10px;
+      font-weight: 700;
+    }
+
+    .btn-ghost {
+      height: 36px;
+      padding: 0 13px;
+      border-radius: 10px;
+      border: 1px solid var(--hairline);
+      background: #fff;
+      color: var(--ink);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: border-color 180ms ease, background-color 180ms ease, transform 180ms ease;
+    }
+
+    .btn-ghost:hover {
+      border-color: var(--forest);
+      background: var(--beige);
+      transform: translateY(-1px);
+    }
+
+    .chat-scroll {
+      overflow-y: auto;
+      padding: 26px 28px 20px;
+      scroll-behavior: smooth;
+    }
+
+    .chat-container {
+      max-width: 820px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+
+    .welcome-card {
+      text-align: center;
+      padding: 36px 24px 12px;
+      animation: fadeUp 0.55s cubic-bezier(0.16, 1, 0.3, 1) both;
+    }
+
+    @keyframes fadeUp {
+      from { opacity: 0; transform: translate3d(0, 14px, 0); }
+      to { opacity: 1; transform: translate3d(0, 0, 0); }
+    }
+
+    .welcome-eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 5px 12px;
+      border-radius: 9999px;
+      background: var(--sage);
+      color: var(--forest-dark);
+      font-size: 10.5px;
+      font-weight: 700;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+    }
+
+    .welcome-heading {
+      margin: 16px 0 8px;
+      font-family: "Instrument Serif", Georgia, serif;
+      font-size: clamp(2rem, 4vw, 3rem);
+      font-weight: 400;
+      line-height: 1.08;
+      color: var(--ink);
+    }
+
+    .welcome-heading em {
+      font-style: italic;
+      color: var(--forest);
+    }
+
+    .welcome-sub {
+      margin: 0 auto;
+      max-width: 520px;
+      font-size: 13.5px;
+      line-height: 1.55;
+      color: var(--muted);
+    }
+
+    .suggestions {
+      margin-top: 26px;
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+      text-align: left;
+    }
+
+    .suggestion-btn {
+      position: relative;
+      overflow: hidden;
+      --mx: 50%;
+      --my: 50%;
+      padding: 14px 16px;
+      border-radius: 14px;
+      border: 1px solid var(--hairline);
+      background: #fff;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      opacity: 0;
+      animation: cardCascade 0.62s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+      transition: border-color 220ms ease, transform 320ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 280ms ease;
+    }
+
+    .suggestion-btn:nth-child(1) { animation-delay: 120ms; }
+    .suggestion-btn:nth-child(2) { animation-delay: 200ms; }
+    .suggestion-btn:nth-child(3) { animation-delay: 280ms; }
+    .suggestion-btn:nth-child(4) { animation-delay: 360ms; }
+
+    @keyframes cardCascade {
+      0% { opacity: 0; transform: translate3d(0, 18px, 0) scale(0.96); }
+      70% { opacity: 1; transform: translate3d(0, -2px, 0) scale(1.012); }
+      100% { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+    }
+
+    .suggestion-btn::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      opacity: 0;
+      background: radial-gradient(
+        220px circle at var(--mx) var(--my),
+        rgba(228, 234, 204, 0.55),
+        rgba(39, 98, 76, 0.06) 50%,
+        transparent 75%
+      );
+      transition: opacity 240ms ease;
+    }
+
+    .suggestion-btn:hover {
+      border-color: var(--forest);
+      transform: translate3d(0, -4px, 0) scale(1.015);
+      box-shadow: 0 18px 34px -18px rgba(23, 38, 33, 0.36);
+    }
+
+    .suggestion-btn:hover::before { opacity: 1; }
+    .suggestion-btn:active { transform: scale(0.975); }
+
+    .ripple-fx {
+      position: absolute;
+      border-radius: 9999px;
+      background: rgba(39, 98, 76, 0.22);
+      transform: translate(-50%, -50%) scale(0);
+      pointer-events: none;
+      animation: rippleOut 520ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+    }
+
+    @keyframes rippleOut {
+      0% { transform: translate(-50%, -50%) scale(0); opacity: 0.85; }
+      100% { transform: translate(-50%, -50%) scale(3.4); opacity: 0; }
+    }
+
+    .suggestion-tag {
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      color: var(--forest);
+    }
+
+    .suggestion-text {
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--ink);
+      line-height: 1.35;
+    }
+
+    .msg {
+      display: flex;
+      gap: 12px;
+      animation: fadeUp 0.38s cubic-bezier(0.16, 1, 0.3, 1) both;
+    }
+
+    .msg.user { justify-content: flex-end; }
+
+    .msg-avatar {
+      width: 32px;
+      height: 32px;
+      border-radius: 10px;
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+      font-size: 12px;
+      font-weight: 700;
+    }
+
+    .msg.ai .msg-avatar {
+      background: linear-gradient(135deg, #27624c, #10281f);
+      color: var(--sage);
+    }
+
+    .msg-bubble {
+      max-width: min(640px, 85%);
+      padding: 13px 16px;
+      border-radius: 16px;
+      font-size: 13.5px;
+      line-height: 1.55;
+    }
+
+    .msg.user .msg-bubble {
+      background: linear-gradient(135deg, var(--forest), var(--forest-dark));
+      color: #f7f6f3;
+      border-bottom-right-radius: 4px;
+      box-shadow: 0 10px 22px -12px rgba(39, 98, 76, 0.55);
+    }
+
+    .msg.ai .msg-bubble {
+      background: #fff;
+      border: 1px solid var(--hairline);
+      color: var(--ink);
+      border-bottom-left-radius: 4px;
+      box-shadow: 0 10px 24px -18px rgba(23, 38, 33, 0.16);
+    }
+
+    .msg-meta {
+      margin-top: 6px;
+      font-size: 10.5px;
+      color: var(--muted);
+    }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 8px;
+      margin-top: 12px;
+    }
+
+    .kpi-box {
+      padding: 10px 12px;
+      border-radius: 11px;
+      border: 1px solid var(--hairline);
+      background: #faf9f6;
+      opacity: 0;
+      animation: cardCascade 0.48s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+      transition: transform 220ms cubic-bezier(0.16, 1, 0.3, 1), border-color 180ms ease;
+    }
+
+    .kpi-box:nth-child(1) { animation-delay: 80ms; }
+    .kpi-box:nth-child(2) { animation-delay: 160ms; }
+    .kpi-box:nth-child(3) { animation-delay: 240ms; }
+
+    .kpi-box:hover {
+      border-color: var(--forest);
+      transform: translate3d(0, -2px, 0);
+    }
+
+    .kpi-label {
+      font-size: 10px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.1em;
+      color: var(--muted);
+    }
+
+    .kpi-val {
+      margin-top: 3px;
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--forest-dark);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .typing-dots {
+      display: inline-flex;
+      gap: 4px;
+      padding: 4px 2px;
+    }
+
+    .typing-dots span {
+      width: 6px;
+      height: 6px;
+      border-radius: 9999px;
+      background: var(--forest);
+      animation: typingBounce 1.1s infinite ease-in-out;
+    }
+
+    .typing-dots span:nth-child(2) { animation-delay: 0.16s; }
+    .typing-dots span:nth-child(3) { animation-delay: 0.32s; }
+
+    @keyframes typingBounce {
+      0%, 80%, 100% { transform: scale(0.7); opacity: 0.4; }
+      40% { transform: scale(1.1); opacity: 1; }
+    }
+
+    .composer-wrap {
+      padding: 14px 28px 20px;
+      border-top: 1px solid var(--hairline);
+      background: rgba(247, 246, 243, 0.92);
+      backdrop-filter: blur(12px);
+    }
+
+    .composer {
+      max-width: 820px;
+      margin: 0 auto;
+      display: flex;
+      align-items: flex-end;
+      gap: 10px;
+      padding: 10px 12px 10px 16px;
+      border-radius: 16px;
+      border: 1px solid var(--hairline);
+      background: #fff;
+      box-shadow: 0 12px 30px -20px rgba(23, 38, 33, 0.25);
+      transition: border-color 180ms ease, box-shadow 200ms ease;
+    }
+
+    .composer:focus-within {
+      border-color: var(--forest);
+      box-shadow: 0 0 0 4px rgba(39, 98, 76, 0.12), 0 12px 30px -20px rgba(23, 38, 33, 0.28);
+    }
+
+    .composer textarea {
+      flex: 1;
+      border: 0;
+      outline: 0;
+      resize: none;
+      max-height: 130px;
+      min-height: 24px;
+      font: inherit;
+      font-size: 13.5px;
+      line-height: 1.5;
+      color: var(--ink);
+      background: transparent;
+    }
+
+    .composer textarea::placeholder { color: rgba(23, 38, 33, 0.42); }
+
+    .send-btn {
+      width: 38px;
+      height: 38px;
+      flex: 0 0 38px;
+      border: 0;
+      border-radius: 11px;
+      background: var(--forest);
+      color: #fff;
+      display: grid;
+      place-items: center;
+      cursor: pointer;
+      transition: background-color 180ms ease, transform 180ms ease;
+    }
+
+    .send-btn:hover { background: var(--forest-dark); transform: translateY(-1px); }
+    .send-btn:active { transform: scale(0.94); }
+
+    .composer-note {
+      max-width: 820px;
+      margin: 7px auto 0;
+      text-align: center;
+      font-size: 10.5px;
+      color: rgba(23, 38, 33, 0.45);
+    }
+
+    @media (max-width: 1023px) {
+      .topbar { padding: 14px 16px; }
+      .chat-scroll { padding: 18px 16px; }
+      .composer-wrap { padding: 12px 16px 16px; }
+      .suggestions { grid-template-columns: 1fr; }
+      .kpi-grid { grid-template-columns: 1fr; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+      }
+      .suggestion-btn, .kpi-box { opacity: 1 !important; transform: none !important; }
+    }
+  </style>
+</head>
+<body>
+  <div class="workspace">
+    <header class="topbar">
+      <div class="topbar-title-wrap">
+        <div class="ai-orb" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/>
+          </svg>
+        </div>
+        <div>
+          <h1 class="topbar-title">AI Chat</h1>
+          <div class="topbar-sub">
+            <span class="live-dot" aria-hidden="true"></span>
+            <span>AI assistant &middot; Access: Global Owner &amp; Junaid</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <div class="profile-pill" id="active-profile-pill">SUPERIQFOAM <span>SFO</span></div>
+        <button class="btn-ghost" id="btn-new-order" type="button">New Order</button>
+        <button class="btn-ghost" id="btn-history" type="button">Conversations</button>
+        <button class="btn-ghost" id="btn-new-chat" type="button">+ New Chat</button>
+      </div>
+    </header>
+
+    <main class="chat-scroll" id="chat-scroll">
+      <div class="chat-container" id="chat-container">
+        <section class="welcome-card" id="welcome-card">
+          <div class="welcome-eyebrow">SUPER IQ-FOAM Assistant</div>
+          <h2 class="welcome-heading">How can I help <em>today?</em></h2>
+          <p class="welcome-sub">
+            Ask about invoices, client balances, stock levels, GRV deliveries or daily production metrics for your active company profile.
+          </p>
+
+          <div class="suggestions">
+            <button class="suggestion-btn" type="button" data-prompt="Show me today's sales summary and open invoices">
+              <span class="suggestion-tag">Sales &amp; Invoices</span>
+              <span class="suggestion-text">Show me today's sales summary and open invoices</span>
+            </button>
+            <button class="suggestion-btn" type="button" data-prompt="Which stock items are below minimum threshold?">
+              <span class="suggestion-tag">Stock &amp; Warehouses</span>
+              <span class="suggestion-text">Which stock items are below minimum threshold?</span>
+            </button>
+            <button class="suggestion-btn" type="button" data-prompt="List clients with overdue balances">
+              <span class="suggestion-tag">Client Balances</span>
+              <span class="suggestion-text">List clients with overdue balances</span>
+            </button>
+            <button class="suggestion-btn" type="button" data-prompt="Summarize today's production and chemical balance">
+              <span class="suggestion-tag">Production</span>
+              <span class="suggestion-text">Summarize today's production and chemical balance</span>
+            </button>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <footer class="composer-wrap">
+      <form class="composer" id="chat-form">
+        <textarea id="chat-input" rows="1" placeholder="Ask SUPER IQ-FOAM AI anything about your ERP…"></textarea>
+        <button class="send-btn" type="submit" aria-label="Invia messaggio">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="22" y1="2" x2="11" y2="13"/>
+            <polygon points="22 2 15 22 11 13 2 9 22 2"/>
+          </svg>
+        </button>
+      </form>
+      <div class="composer-note" id="composer-note">Responses are scoped strictly to the active company profile (SUPERIQFOAM &middot; SFO).</div>
+    </footer>
+  </div>
+
+  <script>
+    (function () {
+      const chatScroll = document.querySelector("#chat-scroll");
+      const chatContainer = document.querySelector("#chat-container");
+      const welcomeCard = document.querySelector("#welcome-card");
+      const form = document.querySelector("#chat-form");
+      const input = document.querySelector("#chat-input");
+      const newChatBtn = document.querySelector("#btn-new-chat");
+      let lastComposerFocusRequest = 0;
+      const post = (type, detail = {}) => window.parent.postMessage(
+        { channel: "erp-ai-chat", type, ...detail },
+        "*",
+      );
+      const toText = (value) => String(value ?? "");
+
+      function scrollToBottom() {
+        chatScroll.scrollTop = chatScroll.scrollHeight;
+      }
+
+      function createMessage(message, index) {
+        const isUser = message.role === "user";
+        const row = document.createElement("div");
+        row.className = `msg ${isUser ? "user" : "ai"}`;
+        if (!isUser) {
+          const avatar = document.createElement("div");
+          avatar.className = "msg-avatar";
+          avatar.textContent = "AI";
+          row.appendChild(avatar);
+        }
+
+        const content = document.createElement("div");
+        const bubble = document.createElement("div");
+        bubble.className = "msg-bubble";
+        bubble.style.whiteSpace = "pre-wrap";
+        bubble.textContent = toText(message.content);
+        content.appendChild(bubble);
+        if (!isUser) {
+          const meta = document.createElement("div");
+          meta.className = "msg-meta";
+          meta.textContent = `SUPER IQ-FOAM AI · ${message.created_at || "Just now"}`;
+          content.appendChild(meta);
+          if (message.content) {
+            const exportButton = document.createElement("button");
+            exportButton.className = "btn-ghost";
+            exportButton.type = "button";
+            exportButton.textContent = "Create PDF";
+            exportButton.setAttribute("aria-label", "Create a PDF from this answer");
+            exportButton.addEventListener("click", () => post("export", { messageIndex: index }));
+            content.appendChild(exportButton);
+          }
+        }
+        row.appendChild(content);
+        return row;
+      }
+
+      function render(state) {
+        const pill = document.querySelector("#active-profile-pill");
+        const company = toText(state.companyName || "SUPERIQFOAM");
+        const sku = toText(state.sku || "SFO");
+        const orderMode = Boolean(state.orderMode);
+        pill.replaceChildren(document.createTextNode(`${company} `));
+        const badge = document.createElement("span");
+        badge.textContent = sku;
+        pill.appendChild(badge);
+        document.querySelector("#composer-note").textContent =
+          `Responses are scoped strictly to the active company profile (${company} · ${sku}).`;
+        document.querySelector(".welcome-eyebrow").textContent = `${company} Assistant`;
+        document.querySelector(".welcome-heading").innerHTML = orderMode
+          ? "Create an <em>order.</em>"
+          : "How can I help <em>today?</em>";
+        document.querySelector(".welcome-sub").textContent = orderMode
+          ? "Describe the customer, products, quantities and destination. Review the details before confirming."
+          : "Ask about your ERP, describe an anomaly, or request a document. Answers are scoped to your active company profile.";
+        input.disabled = Boolean(state.busy);
+        const focusRequest = Number(state.composerFocusRequest) || 0;
+        if (focusRequest > lastComposerFocusRequest && !state.busy) {
+          input.focus({ preventScroll: true });
+          lastComposerFocusRequest = focusRequest;
+        }
+        form.querySelector(".send-btn").disabled = Boolean(state.busy);
+        welcomeCard.style.display = state.messages.length ? "none" : "";
+        chatContainer.querySelectorAll(".msg").forEach((message) => message.remove());
+        state.messages.forEach((message, index) => {
+          chatContainer.appendChild(createMessage(message, index));
+        });
+        if (state.busy) {
+          const row = document.createElement("div");
+          row.className = "msg ai";
+          row.innerHTML = '<div class="msg-avatar">AI</div><div class="msg-bubble"><div class="typing-dots"><span></span><span></span><span></span></div></div>';
+          chatContainer.appendChild(row);
+        }
+        scrollToBottom();
+      }
+
+      function submitMessage(text) {
+        const message = toText(text).trim();
+        if (!message || input.disabled) return;
+        input.value = "";
+        input.style.height = "auto";
+        post("submit", { message });
+      }
+
+      form.addEventListener("submit", (event) => {
+        event.preventDefault();
+        submitMessage(input.value);
+      });
+
+      input.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" && !event.shiftKey) {
+          event.preventDefault();
+          submitMessage(input.value);
+        }
+      });
+      input.addEventListener("input", () => {
+        input.style.height = "auto";
+        input.style.height = `${Math.min(input.scrollHeight, 130)}px`;
+      });
+
+      document.querySelectorAll(".suggestion-btn").forEach((button) => {
+        button.addEventListener("pointermove", (event) => {
+          const rect = button.getBoundingClientRect();
+          button.style.setProperty("--mx", `${(((event.clientX - rect.left) / rect.width) * 100).toFixed(1)}%`);
+          button.style.setProperty("--my", `${(((event.clientY - rect.top) / rect.height) * 100).toFixed(1)}%`);
+        });
+        button.addEventListener("click", (event) => {
+          const rect = button.getBoundingClientRect();
+          const ripple = document.createElement("span");
+          ripple.className = "ripple-fx";
+          ripple.style.width = ripple.style.height = `${Math.max(rect.width, rect.height) * 0.55}px`;
+          ripple.style.left = `${event.clientX - rect.left}px`;
+          ripple.style.top = `${event.clientY - rect.top}px`;
+          button.appendChild(ripple);
+          ripple.addEventListener("animationend", () => ripple.remove(), { once: true });
+          submitMessage(button.dataset.prompt || button.textContent);
+        });
+      });
+
+      newChatBtn.addEventListener("click", () => post("new-chat"));
+      document.querySelector("#btn-new-order").addEventListener("click", () => post("new-order"));
+      document.querySelector("#btn-history").addEventListener("click", () => post("history"));
+      window.addEventListener("message", (event) => {
+        if (event.source !== window.parent) return;
+        if (event.data?.channel !== "erp-ai-chat" || event.data.type !== "state") return;
+        render(event.data);
+      });
+    })();
+  </script>
+</body>
+</html>

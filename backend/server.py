@@ -175,6 +175,12 @@ COMPANY_PROFILES = [
     {"id": "iqfoam-whole-sallers", "name": "IQFOAM WHOLESALERS", "username": "IQFOAM WHOLESALERS"},
     {"id": "imraan-plastics", "name": "IMRAAN PLASTICS", "username": "IMRAAN PLASTICS"},
 ]
+ASSISTANT_PROFILE_SKUS = {
+    "superiqfoam": "SFO",
+    "iqfoam-manufactoring": "MFG",
+    "iqfoam-whole-sallers": "WHL",
+    "imraan-plastics": "IMP",
+}
 
 WHOLESALERS_COMPANY_ID = "iqfoam-whole-sallers"
 MANUFACTURING_COMPANY_ID = "iqfoam-manufactoring"
@@ -555,7 +561,7 @@ async def find_worker_by_access_token(token):
         return None
     token_hash = worker_access_token_hash(token)
     worker = await base_db.users.find_one({
-        "is_worker": True,
+        "$or": [{"is_worker": True}, {"is_global_worker": True}],
         "personal_access_token_hash": token_hash,
         "personal_access_revoked": {"$ne": True},
         "active": {"$ne": False},
@@ -586,15 +592,31 @@ def canonical_email(email):
 
 
 def is_global_owner_account(user):
+    admin_email = os.environ.get("ADMIN_EMAIL", "").strip()
+    if not admin_email:
+        return False
     return (
         user.get("role") == "owner"
         and not user.get("is_worker")
-        and canonical_email(user.get("email")) == canonical_email(os.environ["ADMIN_EMAIL"])
+        and canonical_email(user.get("email")) == canonical_email(admin_email)
     )
 
 
+def is_junaid_global_worker(user):
+    if not user.get("is_global_worker"):
+        return False
+    return any(
+        str(user.get(field) or "").strip().casefold() == "junaid"
+        for field in ("worker_role", "worker_name", "name", "username")
+    )
+
+
+def has_global_owner_access(user):
+    return bool(user.get("is_global_worker")) or is_global_owner_account(user)
+
+
 def require_global_owner(user):
-    if not is_global_owner_account(user):
+    if not has_global_owner_access(user):
         raise HTTPException(403, "Global Owner access required")
 
 
@@ -605,13 +627,27 @@ def require_assistant_access(user):
         or user.get("company_id")
         or DEFAULT_COMPANY_ID
     )
-    if company_id != DEFAULT_COMPANY_ID:
-        raise HTTPException(403, "AI Chat is only available in the SUPERIQFOAM profile.")
-    role = user.get("_active_role") or company_role(user, company_id) or user.get("role")
-    if user.get("is_worker") or user.get("is_worker_account") or (
-        not is_global_owner_account(user) and role not in ("admin", "owner")
-    ):
-        raise HTTPException(403, "AI Chat is available only to SUPERIQFOAM administrators.")
+    if company_id not in {profile["id"] for profile in COMPANY_PROFILES}:
+        raise HTTPException(403, "AI Chat is not available in this company profile.")
+    if not (is_global_owner_account(user) or is_junaid_global_worker(user)):
+        raise HTTPException(403, "AI Chat is available only to the Global Owner and Junaid.")
+
+
+def require_assistant_profile_scope(user, company_id=None, profile_sku=None):
+    active_id = (
+        user.get("_active_company_id")
+        or active_company_id.get()
+        or user.get("company_id")
+        or DEFAULT_COMPANY_ID
+    )
+    expected_sku = ASSISTANT_PROFILE_SKUS.get(active_id)
+    if expected_sku is None:
+        raise HTTPException(403, "AI Chat is not available in this company profile.")
+    if company_id is not None and company_id != active_id:
+        raise HTTPException(403, "AI Chat requests must match the active company profile.")
+    if profile_sku is not None and profile_sku != expected_sku:
+        raise HTTPException(403, "AI Chat requests must match the active company profile SKU.")
+    return active_id
 
 
 def require_stock_rebuild_admin(user):
@@ -632,21 +668,21 @@ def require_stock_rebuild_admin(user):
 
 
 def require_assistant_order_access(user):
-    require_global_owner(user)
+    require_assistant_access(user)
     company_id = (
         user.get("_active_company_id")
         or active_company_id.get()
         or user.get("company_id")
         or DEFAULT_COMPANY_ID
     )
-    if company_id != DEFAULT_COMPANY_ID:
-        raise HTTPException(403, "AI Chat orders are only available in the SUPERIQFOAM profile.")
+    if company_id not in {profile["id"] for profile in COMPANY_PROFILES}:
+        raise HTTPException(403, "AI Chat orders are not available in this company profile.")
 
 
 def enforce_superiqfoam_read_only(request, user):
     if (
         user.get("_active_company_id") == DEFAULT_COMPANY_ID
-        and not is_global_owner_account(user)
+        and not has_global_owner_access(user)
         and request.method.upper() in {"POST", "PUT", "PATCH", "DELETE"}
         and request.url.path not in {
             "/api/auth/switch-company",
@@ -1231,16 +1267,19 @@ class CreateAccessUserIn(BaseModel):
     username: str
     name: str
     password: str
-    company_ids: List[str]
+    company_ids: List[str] = Field(default_factory=list)
     email: Optional[str] = ""
+    global_worker: bool = False
 
 class CreateWorkerIn(BaseModel):
     username: str
     name: str
     worker_role: str
-    password: str
+    password: Optional[str] = None
+    access_pin: Optional[str] = None
     company_id: str
     allowed_sections: List[str]
+    worker_mode: Literal["standard", "junaid"] = "standard"
     stock_only: bool = False
     email: Optional[str] = ""
     is_supervisor: bool = False
@@ -1262,6 +1301,13 @@ class WorkerAccessUpdateIn(BaseModel):
     write_permissions: Dict[str, Dict[str, str]] = Field(default_factory=dict)
     can_edit_invoice_prices: Optional[bool] = None
     is_admin: Optional[bool] = None
+
+class WorkerLinkPinIn(BaseModel):
+    pin: str = Field(..., min_length=6, max_length=6)
+
+class WorkerLinkProfileIn(BaseModel):
+    challenge: str = Field(..., min_length=40, max_length=64)
+    company_id: str
 
 class UserStatusIn(BaseModel):
     active: bool
@@ -1355,6 +1401,7 @@ def public_user(u):
             "name": u.get("name") or u.get("username") or "User", "role": role,
             "is_owner": u.get("role") == "owner", "is_admin": role in ("owner", "admin"),
             "is_company_owner": role == "owner",
+            "is_global_worker": bool(u.get("is_global_worker")),
             "can_switch_company": (
                 u.get("role") == "owner"
                 or is_company_owner
@@ -1525,9 +1572,14 @@ def require_profile_owner(user):
     if user.get("role") != "owner" and user.get("_active_role") != "owner":
         raise HTTPException(403, "Company owner access required")
 
+def require_financial_summary_access(user):
+    if (user.get("_active_role") or user.get("role")) == "admin":
+        raise HTTPException(403, "Financial summaries are not available to administrators")
+
 def require_settings_owner(user):
     if (
         user.get("is_worker")
+        or user.get("is_global_worker")
         or (
             not is_global_owner_account(user)
             and user.get("_active_role") != "owner"
@@ -2314,6 +2366,7 @@ async def switch_company(body: SwitchCompanyIn, user=Depends(get_current_user)):
         "expires_at": datetime.now(timezone.utc) + timedelta(days=7), "last_seen": now_iso(),
     }}, upsert=True)
     return {"token": make_token(user["id"], user.get("email", ""), body.company_id, session_id),
+            "session_id": session_id,
             "user": public_user(selected)}
 
 @api.post("/auth/device")
@@ -2367,7 +2420,10 @@ async def get_workers(company_id: str = "", user=Depends(get_current_user)):
     company_id = company_id or user["_active_company_id"]
     require_worker_management_owner(company_id, user)
     workers = await base_db.users.find(
-        {"is_worker": True, f"company_roles.{company_id}": {"$in": ["user", "admin", "owner"]}},
+        {"$or": [
+            {"is_worker": True, f"company_roles.{company_id}": {"$in": ["user", "admin", "owner"]}},
+            {"is_global_worker": True, f"company_roles.{company_id}": "owner"},
+        ]},
         {"_id": 0, "password_hash": 0},
     ).to_list(1000)
     return [{
@@ -2383,6 +2439,8 @@ async def get_workers(company_id: str = "", user=Depends(get_current_user)):
         "write_permissions": worker.get("worker_write_permissions", {}),
         "can_edit_invoice_prices": worker.get("worker_can_edit_invoice_prices", False),
         "is_admin": (worker.get("company_roles") or {}).get(company_id) == "admin",
+        "is_global_worker": bool(worker.get("is_global_worker")),
+        "worker_link_pin_enabled": bool(worker.get("worker_link_pin_hash")),
         "company_id": company_id,
         "active": worker.get("active", True),
     } for worker in workers]
@@ -2390,11 +2448,15 @@ async def get_workers(company_id: str = "", user=Depends(get_current_user)):
 async def worker_access_details(worker_id, company_id, user):
     require_worker_management_owner(company_id, user)
     worker = await base_db.users.find_one({
-        "id": worker_id, "is_worker": True,
+        "id": worker_id,
+        "$or": [{"is_worker": True}, {"is_global_worker": True}],
         f"company_roles.{company_id}": {"$in": ["user", "admin", "owner"]},
     }, {"_id": 0, "password_hash": 0})
     if not worker:
         raise HTTPException(404, "Worker not found in this company")
+    is_global_worker = bool(worker.get("is_global_worker"))
+    if is_global_worker:
+        require_primary_owner(user)
     profile = next((item for item in COMPANY_PROFILES if item["id"] == company_id), None)
     if not profile:
         raise HTTPException(404, "Company profile not found")
@@ -2412,8 +2474,12 @@ async def worker_access_details(worker_id, company_id, user):
         if role in ("owner", "admin", "user")
     ]
     token_company_id = worker.get("personal_access_company_id")
-    token_matches_company = token_company_id == company_id or (
-        not token_company_id and assigned_companies == [company_id]
+    token_matches_company = (
+        not token_company_id and company_id in assigned_companies
+        if is_global_worker
+        else token_company_id == company_id or (
+            not token_company_id and assigned_companies == [company_id]
+        )
     )
     link_active = bool(
         token and token_matches_company
@@ -2435,9 +2501,10 @@ async def worker_access_details(worker_id, company_id, user):
         "write_permissions": worker.get("worker_write_permissions", {}),
         "can_edit_invoice_prices": worker.get("worker_can_edit_invoice_prices", False),
         "is_admin": (worker.get("company_roles") or {}).get(company_id) == "admin",
+        "is_global_worker": is_global_worker,
         "active": worker.get("active", True),
         "can_regenerate": worker.get("active", True) is not False
-                          or worker.get("personal_access_revoked", False),
+                          or (worker.get("personal_access_revoked", False) and not is_global_worker),
         "link_active": link_active,
         "access_token": token if link_active else None,
     }
@@ -2451,9 +2518,17 @@ async def get_worker_personal_link(
 
 async def issue_worker_personal_link(worker_id, company_id, user, regenerate=False):
     details = await worker_access_details(worker_id, company_id, user)
-    worker = await base_db.users.find_one({"id": worker_id, "is_worker": True}, {"_id": 0})
+    worker = await base_db.users.find_one({
+        "id": worker_id,
+        "$or": [{"is_worker": True}, {"is_global_worker": True}],
+    }, {"_id": 0})
     if not worker:
         raise HTTPException(404, "Worker not found")
+    is_global_worker = bool(worker.get("is_global_worker"))
+    if is_global_worker and not worker.get("worker_link_pin_hash"):
+        raise HTTPException(400, "Junaid must have an access PIN configured before creating a link")
+    if is_global_worker and worker.get("active") is False:
+        raise HTTPException(403, "Junaid's account is disabled")
     if details["link_active"] and not regenerate:
         return details
     if worker.get("active") is False and not worker.get("personal_access_revoked", False):
@@ -2469,13 +2544,17 @@ async def issue_worker_personal_link(worker_id, company_id, user, regenerate=Fal
     updates = {
         "personal_access_token_hash": worker_access_token_hash(token),
         "personal_access_token_encrypted": encrypt_worker_access_token(token),
-        "personal_access_company_id": company_id,
+        "personal_access_company_id": None if is_global_worker else company_id,
         "personal_access_revoked": False,
+        "worker_link_pin_failed_attempts": 0,
     }
-    if worker.get("personal_access_revoked"):
+    if worker.get("personal_access_revoked") and not is_global_worker:
         updates["active"] = True
     try:
-        result = await base_db.users.update_one({"id": worker_id, "is_worker": True}, {"$set": updates})
+        result = await base_db.users.update_one({
+            "id": worker_id,
+            "$or": [{"is_worker": True}, {"is_global_worker": True}],
+        }, {"$set": updates})
     except Exception:
         if reactivating_admin:
             await release_company_admin(company_id)
@@ -2507,24 +2586,37 @@ async def revoke_worker_personal_link(
     worker_id: str, company_id: str, user=Depends(get_current_user),
 ):
     details = await worker_access_details(worker_id, company_id, user)
-    result = await base_db.users.update_one({"id": worker_id, "is_worker": True}, {"$set": {
-        "active": False,
+    updates = {
         "personal_access_revoked": True,
         "personal_access_token_hash": None,
         "personal_access_token_encrypted": None,
         "personal_access_company_id": None,
-    }})
+        "worker_link_pin_failed_attempts": 0,
+    }
+    if not details["is_global_worker"]:
+        updates["active"] = False
+    result = await base_db.users.update_one({
+        "id": worker_id,
+        "$or": [{"is_worker": True}, {"is_global_worker": True}],
+    }, {"$set": updates})
     if result.matched_count != 1:
         raise HTTPException(404, "Worker not found")
     if (
-        details["active"] is not False
+        not details["is_global_worker"]
+        and details["active"] is not False
         and details["is_admin"]
     ):
         await release_company_admin(company_id)
     await base_db.user_sessions.delete_many({"user_id": worker_id})
     await log_audit("user", worker_id, "worker_access_link_revoked", user,
-                    before={"company_id": company_id}, after={"active": False})
-    return {**details, "active": False, "can_regenerate": True, "link_active": False, "access_token": None}
+                    before={"company_id": company_id}, after={"active": details["is_global_worker"] is False})
+    return {
+        **details,
+        "active": details["active"] if details["is_global_worker"] else False,
+        "can_regenerate": details["active"] is not False,
+        "link_active": False,
+        "access_token": None,
+    }
 
 @api.put("/access/workers/{worker_id}/password")
 async def update_worker_password(
@@ -2555,6 +2647,29 @@ async def worker_access_link_info(token: str, response: Response):
     worker = await find_worker_by_access_token(token)
     if not worker:
         raise HTTPException(404, "This worker access link is invalid or revoked")
+    if worker.get("is_global_worker"):
+        profiles = [
+            {
+                "id": profile["id"],
+                "name": profile["name"],
+                "sku": {
+                    "superiqfoam": "SFO",
+                    "iqfoam-manufactoring": "MFG",
+                    "iqfoam-whole-sallers": "WHL",
+                    "imraan-plastics": "IMP",
+                }[profile["id"]],
+            }
+            for profile in COMPANY_PROFILES
+            if (worker.get("company_roles") or {}).get(profile["id"]) == "owner"
+            and await base_db.companies.find_one({"id": profile["id"], "active": True}, {"_id": 0})
+        ]
+        if len(profiles) != len(COMPANY_PROFILES):
+            raise HTTPException(403, "Junaid profile access is incomplete")
+        return {
+            "is_global_worker": True,
+            "worker_name": worker.get("name", "Junaid"),
+            "profiles": profiles,
+        }
     bound_company_id = worker.get("personal_access_company_id")
     company_ids = [
         company_id for company_id, role in (worker.get("company_roles") or {}).items()
@@ -2577,10 +2692,114 @@ async def worker_access_link_info(token: str, response: Response):
         "company_name": profile["name"],
     }
 
+@api.post("/worker-access/{token}/verify-pin")
+async def verify_worker_link_pin(token: str, body: WorkerLinkPinIn, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    worker = await find_worker_by_access_token(token)
+    if not worker or not worker.get("is_global_worker") or not worker.get("worker_link_pin_hash"):
+        raise HTTPException(401, "Worker link or PIN is invalid")
+    if not re.fullmatch(r"\d{6}", body.pin):
+        raise HTTPException(422, "Enter a 6-digit PIN")
+    failed_attempts = int(worker.get("worker_link_pin_failed_attempts", 0) or 0)
+    if failed_attempts >= 5:
+        await base_db.users.update_one({"id": worker["id"]}, {"$set": {
+            "personal_access_revoked": True,
+            "personal_access_token_hash": None,
+            "personal_access_token_encrypted": None,
+            "personal_access_company_id": None,
+        }})
+        raise HTTPException(401, "Too many incorrect PIN attempts. Ask the owner for a new worker link.")
+    valid_pin = await asyncio.to_thread(verify_pw, body.pin, worker["worker_link_pin_hash"])
+    if not valid_pin:
+        await base_db.users.update_one({
+            "id": worker["id"],
+            "personal_access_token_hash": worker.get("personal_access_token_hash"),
+            "personal_access_revoked": {"$ne": True},
+        }, {"$inc": {"worker_link_pin_failed_attempts": 1}})
+        updated_worker = await base_db.users.find_one({"id": worker["id"]}, {"_id": 0})
+        if int((updated_worker or {}).get("worker_link_pin_failed_attempts", 0) or 0) >= 5:
+            await base_db.users.update_one({"id": worker["id"]}, {"$set": {
+                "personal_access_revoked": True,
+                "personal_access_token_hash": None,
+                "personal_access_token_encrypted": None,
+                "personal_access_company_id": None,
+            }})
+        raise HTTPException(401, "Incorrect PIN")
+    await base_db.users.update_one({"id": worker["id"]}, {"$set": {
+        "worker_link_pin_failed_attempts": 0,
+    }})
+    challenge = secrets.token_urlsafe(32)
+    challenge_now = datetime.now(timezone.utc)
+    await base_db.worker_link_challenges.delete_many({"expires_at": {"$lt": challenge_now}})
+    await base_db.worker_link_challenges.insert_one({
+        "id": worker_access_token_hash(challenge),
+        "user_id": worker["id"],
+        "expires_at": challenge_now + timedelta(minutes=5),
+        "used": False,
+    })
+    return {"challenge": challenge}
+
+@api.post("/worker-access/{token}/select-profile")
+async def select_worker_link_profile(
+    token: str, body: WorkerLinkProfileIn, response: Response,
+):
+    response.headers["Cache-Control"] = "no-store"
+    worker = await find_worker_by_access_token(token)
+    if not worker or not worker.get("is_global_worker") or not worker.get("worker_link_pin_hash"):
+        raise HTTPException(401, "Worker link or PIN is invalid")
+    challenge_id = worker_access_token_hash(body.challenge)
+    challenge = await base_db.worker_link_challenges.find_one({
+        "id": challenge_id,
+        "user_id": worker["id"],
+        "used": {"$ne": True},
+        "expires_at": {"$gt": datetime.now(timezone.utc)},
+    }, {"_id": 0})
+    if not challenge:
+        raise HTTPException(401, "Worker profile selection has expired. Enter your PIN again.")
+    claimed = await base_db.worker_link_challenges.update_one({
+        "id": challenge_id,
+        "user_id": worker["id"],
+        "used": {"$ne": True},
+        "expires_at": {"$gt": datetime.now(timezone.utc)},
+    }, {"$set": {"used": True}})
+    if claimed.matched_count != 1:
+        raise HTTPException(401, "Worker profile selection has already been used")
+    company_id = body.company_id
+    if (
+        company_role(worker, company_id) != "owner"
+        or not await base_db.companies.find_one({"id": company_id, "active": True}, {"_id": 0})
+    ):
+        raise HTTPException(403, "This worker does not have access to the selected profile")
+    session_id = new_id()
+    now = now_iso()
+    await base_db.user_sessions.insert_one({
+        "id": session_id,
+        "user_id": worker["id"],
+        "company_id": company_id,
+        "expires_at": datetime.now(timezone.utc) + timedelta(days=7),
+        "created_at": now,
+        "last_seen": now,
+    })
+    worker["_active_company_id"] = company_id
+    worker["_active_role"] = "owner"
+    await log_audit("auth", worker["id"], "worker_link_pin_authenticated", worker, after={
+        "company_id": company_id,
+        "auth_method": "worker-link-pin",
+    })
+    return {
+        "token": make_token(worker["id"], worker.get("email") or worker.get("username", ""), company_id, session_id),
+        "user": public_user(worker),
+        "session_id": session_id,
+        "auth_method": "worker-link-pin",
+    }
+
 @api.post("/access/workers")
 async def create_worker(body: CreateWorkerIn, user=Depends(get_current_user)):
     company_id = body.company_id
     require_worker_management_owner(company_id, user)
+    is_junaid = body.worker_mode == "junaid"
+    if is_junaid:
+        require_primary_owner(user)
     if not await base_db.companies.find_one({"id": company_id, "active": True}, {"_id": 0}):
         raise HTTPException(400, "Selected company is unavailable")
     username = body.username.strip()
@@ -2588,21 +2807,47 @@ async def create_worker(body: CreateWorkerIn, user=Depends(get_current_user)):
     worker_role = body.worker_role.strip()
     if not username or not name or not worker_role:
         raise HTTPException(400, "Name, username and role are required")
-    if len(body.password) < 8:
-        raise HTTPException(400, "Password must contain at least 8 characters")
-    sections = worker_sections(body.allowed_sections, body.stock_only)
-    validate_worker_company_sections(company_id, sections)
-    requested_warehouses = body.warehouse_ids or ([body.warehouse_id] if body.warehouse_id else [])
-    warehouse_ids, protected_actions = worker_supervisor_settings(
-        company_id, body.is_supervisor, requested_warehouses, body.supervisor_password_actions, sections,
-    )
-    write_permissions = validate_worker_write_permissions(body.write_permissions, sections)
-    can_edit_invoice_prices = validate_worker_invoice_price_permission(
-        body.can_edit_invoice_prices, sections,
-    )
-    if body.stock_only and body.is_supervisor:
-        raise HTTPException(400, "Stock-only workers cannot be supervisors")
-    validate_worker_supervisor_sections(sections, protected_actions)
+    if is_junaid:
+        if (
+            username.casefold() != "junaid"
+            or name.casefold() != "junaid"
+            or worker_role.casefold() != "junaid"
+            or not re.fullmatch(r"\d{6}", body.access_pin or "")
+            or body.password
+            or body.allowed_sections
+            or body.stock_only
+            or body.is_supervisor
+            or body.is_admin
+            or body.warehouse_id
+            or body.warehouse_ids
+            or body.supervisor_password_actions
+            or body.write_permissions
+            or body.can_edit_invoice_prices
+        ):
+            raise HTTPException(400, "Junaid mode must use the fixed Junaid identity and global permissions")
+        sections = []
+        warehouse_ids = []
+        protected_actions = []
+        write_permissions = {}
+        can_edit_invoice_prices = False
+    else:
+        if not body.password or len(body.password) < 8:
+            raise HTTPException(400, "Password must contain at least 8 characters")
+        if body.access_pin:
+            raise HTTPException(400, "Access PINs are only supported in Junaid mode")
+        sections = worker_sections(body.allowed_sections, body.stock_only)
+        validate_worker_company_sections(company_id, sections)
+        requested_warehouses = body.warehouse_ids or ([body.warehouse_id] if body.warehouse_id else [])
+        warehouse_ids, protected_actions = worker_supervisor_settings(
+            company_id, body.is_supervisor, requested_warehouses, body.supervisor_password_actions, sections,
+        )
+        write_permissions = validate_worker_write_permissions(body.write_permissions, sections)
+        can_edit_invoice_prices = validate_worker_invoice_price_permission(
+            body.can_edit_invoice_prices, sections,
+        )
+        if body.stock_only and body.is_supervisor:
+            raise HTTPException(400, "Stock-only workers cannot be supervisors")
+        validate_worker_supervisor_sections(sections, protected_actions)
     email = (body.email or "").strip().lower()
     if email and not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
         raise HTTPException(400, "Enter a valid email address")
@@ -2611,43 +2856,55 @@ async def create_worker(body: CreateWorkerIn, user=Depends(get_current_user)):
         raise HTTPException(409, "Username already exists")
     if email and await base_db.users.find_one({"email": email}, {"_id": 0}):
         raise HTTPException(409, "An account with this email already exists")
-    if body.is_admin:
+    company_ids = [profile["id"] for profile in COMPANY_PROFILES] if is_junaid else [company_id]
+    company_roles = {assigned_company: "owner" for assigned_company in company_ids} if is_junaid else {
+        company_id: "admin" if body.is_admin else "user"
+    }
+    if body.is_admin and not is_junaid:
         await reserve_company_admin(company_id)
     account = {
         "id": new_id(),
         "username": username,
         "email": email,
         "name": name,
-        "password_hash": hash_pw(body.password),
-        "role": "user",
-        "company_roles": {company_id: "admin" if body.is_admin else "user"},
-        "company_ids": [company_id],
-        "is_worker": True,
+        "role": "owner" if is_junaid else "user",
+        "company_roles": company_roles,
+        "company_ids": company_ids,
         "worker_role": worker_role,
-        "worker_allowed_sections": sections,
-        "worker_stock_only": body.stock_only,
-        "worker_is_supervisor": body.is_supervisor,
-        "worker_warehouse_ids": warehouse_ids,
-        "worker_warehouse_id": warehouse_ids[0] if warehouse_ids else None,
-        "worker_supervisor_password_actions": protected_actions,
-        "worker_write_permissions": write_permissions,
-        "worker_can_edit_invoice_prices": can_edit_invoice_prices,
         "active": True,
-        "auth_provider": "password",
+        "auth_provider": "worker-link-pin" if is_junaid else "password",
         "created_at": now_iso(),
     }
+    if is_junaid:
+        account["is_global_worker"] = True
+        account["worker_link_pin_hash"] = hash_pw(body.access_pin)
+    else:
+        account["is_worker"] = True
+        account["password_hash"] = hash_pw(body.password)
+        account.update({
+            "worker_allowed_sections": sections,
+            "worker_stock_only": body.stock_only,
+            "worker_is_supervisor": body.is_supervisor,
+            "worker_warehouse_ids": warehouse_ids,
+            "worker_warehouse_id": warehouse_ids[0] if warehouse_ids else None,
+            "worker_supervisor_password_actions": protected_actions,
+            "worker_write_permissions": write_permissions,
+            "worker_can_edit_invoice_prices": can_edit_invoice_prices,
+        })
     try:
         await base_db.users.insert_one(dict(account))
     except Exception:
-        if body.is_admin:
+        if body.is_admin and not is_junaid:
             await release_company_admin(company_id)
         raise
     company_context = active_company_id.set(company_id)
     try:
-        await log_audit("user", account["id"], "worker_created", user, after={
+        await log_audit("user", account["id"], "global_worker_created" if is_junaid else "worker_created", user, after={
             "username": username,
             "worker_role": worker_role,
             "company_id": company_id,
+            "company_ids": company_ids,
+            "is_global_worker": is_junaid,
             "allowed_sections": sections,
             "stock_only": body.stock_only,
             "is_supervisor": body.is_supervisor,
@@ -2665,7 +2922,10 @@ async def create_worker(body: CreateWorkerIn, user=Depends(get_current_user)):
         "name": name,
         "worker_role": worker_role,
         "company_id": company_id,
+        "company_ids": company_ids,
         "allowed_sections": sections,
+        "is_global_worker": is_junaid,
+        "worker_link_pin_enabled": is_junaid,
         "stock_only": body.stock_only,
         "is_supervisor": body.is_supervisor,
         "warehouse_ids": warehouse_ids,
@@ -2780,13 +3040,20 @@ async def update_worker_access(
 async def remove_worker(worker_id: str, company_id: str, user=Depends(get_current_user)):
     require_worker_management_owner(company_id, user)
     worker = await base_db.users.find_one({
-        "id": worker_id, "is_worker": True, f"company_roles.{company_id}": {"$in": ["user", "admin"]},
+        "id": worker_id,
+        "$or": [
+            {"is_worker": True, f"company_roles.{company_id}": {"$in": ["user", "admin"]}},
+            {"is_global_worker": True, f"company_roles.{company_id}": "owner"},
+        ],
     }, {"_id": 0})
     if not worker:
         raise HTTPException(404, "Worker not found in this company")
+    is_global_worker = bool(worker.get("is_global_worker"))
+    if is_global_worker:
+        require_primary_owner(user)
     await log_audit("user", worker_id, "worker_permanently_deleted", user,
                     before={"username": worker.get("username"), "name": worker.get("name"),
-                            "company_id": company_id})
+                            "company_id": company_id, "is_global_worker": is_global_worker})
     if (
         worker.get("active", True) is not False
         and (worker.get("company_roles") or {}).get(company_id) == "admin"
@@ -2795,7 +3062,9 @@ async def remove_worker(worker_id: str, company_id: str, user=Depends(get_curren
     await base_db.user_sessions.delete_many({"user_id": worker_id})
     await base_db.user_devices.delete_many({"user_id": worker_id})
     await base_db.assistant_sessions.delete_many({"user_id": worker_id})
-    await base_db.users.delete_one({"id": worker_id, "is_worker": True})
+    await base_db.users.delete_one({"id": worker_id, "$or": [
+        {"is_worker": True}, {"is_global_worker": True},
+    ]})
     return {"ok": True, "deleted": True}
 
 @api.get("/access/users")
@@ -2920,6 +3189,7 @@ async def access_users(user=Depends(get_current_user)):
             "username": account.get("username", ""), "role": account.get("role", "user"),
             "is_owner": account.get("role") == "owner", "active": account.get("active", True),
             "is_worker": account.get("is_worker", False),
+            "is_global_worker": account.get("is_global_worker", False),
             "is_primary_owner": canonical_email(account.get("email")) == primary_owner_email,
             "company_roles": memberships, "company_ids": list(memberships), "online": bool(active_sessions),
             "current_company_id": current_session.get("company_id", ""),
@@ -2938,13 +3208,19 @@ async def access_users(user=Depends(get_current_user)):
 @api.post("/access/users")
 async def create_access_user(body: CreateAccessUserIn, user=Depends(get_current_user)):
     require_owner(user)
+    if body.global_worker:
+        require_primary_owner(user)
     username = body.username.strip()
     name = body.name.strip()
     if not username or not name:
         raise HTTPException(400, "Username and name are required")
     if len(body.password) < 8:
         raise HTTPException(400, "Password must contain at least 8 characters")
-    if not body.company_ids or any(cid not in {profile["id"] for profile in COMPANY_PROFILES} for cid in body.company_ids):
+    known_company_ids = {profile["id"] for profile in COMPANY_PROFILES}
+    if not body.global_worker and (
+        not body.company_ids
+        or any(cid not in known_company_ids for cid in body.company_ids)
+    ):
         raise HTTPException(400, "Assign the user to at least one valid company")
     existing_username = await base_db.users.find_one({
         "username": {"$regex": f"^{re.escape(username)}$", "$options": "i"},
@@ -2952,6 +3228,7 @@ async def create_access_user(body: CreateAccessUserIn, user=Depends(get_current_
     profile_login = False
     if existing_username:
         is_owner_profile_username = (
+            not body.global_worker and
             username.casefold() == COMPANY_PROFILES[0]["username"].casefold() and
             existing_username.get("role") == "owner" and
             len(body.company_ids) == 1 and body.company_ids[0] == COMPANY_PROFILES[0]["id"]
@@ -2968,15 +3245,29 @@ async def create_access_user(body: CreateAccessUserIn, user=Depends(get_current_
     email = (body.email or "").strip().lower()
     if email and not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
         raise HTTPException(400, "Enter a valid email address")
-    company_roles = {cid: "user" for cid in dict.fromkeys(body.company_ids)}
+    if body.global_worker and email and (
+        canonical_email(email) == canonical_email(os.environ["ADMIN_EMAIL"])
+    ):
+        raise HTTPException(400, "Global Worker email must differ from the primary owner's email")
+    company_ids = (
+        [profile["id"] for profile in COMPANY_PROFILES]
+        if body.global_worker
+        else list(dict.fromkeys(body.company_ids))
+    )
+    company_roles = {
+        cid: "owner" if body.global_worker else "user"
+        for cid in company_ids
+    }
     if profile_login:
         company_roles[COMPANY_PROFILES[0]["id"]] = "admin"
         await reserve_company_admin(COMPANY_PROFILES[0]["id"])
     account = {"id": new_id(), "username": username, "email": email, "name": name,
-        "password_hash": hash_pw(body.password), "role": "user",
+        "password_hash": hash_pw(body.password), "role": "owner" if body.global_worker else "user",
         "company_roles": company_roles,
-        "company_ids": list(dict.fromkeys(body.company_ids)), "active": True,
+        "company_ids": company_ids, "active": True,
         "auth_provider": "password", "created_at": now_iso()}
+    if body.global_worker:
+        account["is_global_worker"] = True
     if profile_login:
         account["profile_id"] = COMPANY_PROFILES[0]["id"]
         account["profile_login"] = "admin"
@@ -2984,8 +3275,9 @@ async def create_access_user(body: CreateAccessUserIn, user=Depends(get_current_
     await log_audit("user", account["id"], "account_created", user,
         after={"username": username, "company_roles": account["company_roles"]})
     return {"id": account["id"], "username": username, "email": email, "name": name,
-        "role": "admin" if profile_login else "user", "company_roles": account["company_roles"],
-        "company_ids": account["company_ids"], "active": True}
+        "role": "admin" if profile_login else account["role"], "company_roles": account["company_roles"],
+        "company_ids": account["company_ids"], "active": True,
+        "is_owner": body.global_worker, "is_global_worker": body.global_worker}
 
 async def reserve_company_admin(company_id):
     result = await base_db.company_admin_counts.update_one(
@@ -3117,7 +3409,7 @@ async def set_access_user_status(uid: str, body: UserStatusIn, user=Depends(get_
     target = await base_db.users.find_one({"id": uid}, {"_id": 0})
     if not target:
         raise HTTPException(404, "User not found")
-    if target.get("role") == "owner":
+    if target.get("role") == "owner" and not target.get("is_global_worker"):
         raise HTTPException(400, "The owner account cannot be disabled")
     was_active = target.get("active", True) is not False
     if was_active == body.active:
@@ -10395,7 +10687,7 @@ def require_yassine_uncle_stock_access(user):
     company_id = user.get("_active_company_id") or user.get("company_id")
     if company_id != DEFAULT_COMPANY_ID:
         raise HTTPException(403, "Yassine Uncle checked stock updates are only available in SuperIQFoam")
-    if is_global_owner_account(user):
+    if has_global_owner_access(user):
         return
     if user.get("_active_role") not in ("admin",) or not user.get("yassine_uncle_checked_stock_authorized", False):
         raise HTTPException(403, "Yassine Uncle checked stock updates are not authorized for this account")
@@ -18542,6 +18834,8 @@ async def get_google_sheets_history(
 
 @api.get("/settings")
 async def get_settings(user=Depends(get_current_user)):
+    if user.get("is_global_worker"):
+        raise HTTPException(403, "Settings access is not available to Global Workers")
     s = await db.settings.find_one({"id": "singleton"}, {"_id": 0})
     for key in ("supervisor_password_hash", "supervisor_password_updated_by", "supervisor_password_updated_at"):
         if s:
@@ -18795,12 +19089,13 @@ async def update_supervisor_password(body: SupervisorPasswordIn, user=Depends(ge
 async def update_global_owner_password(
     body: GlobalOwnerPasswordIn, user=Depends(get_current_user),
 ):
-    require_global_owner(user)
     if user.get("_active_company_id") != DEFAULT_COMPANY_ID:
         raise HTTPException(403, "Switch to SuperIQFoam to change the Global Owner password")
+    if user.get("role") != "owner" or user.get("is_worker"):
+        raise HTTPException(403, "Global Owner access required")
     account = await base_db.users.find_one(
-        {"id": user["id"], "role": "owner"},
-        {"_id": 0, "id": 1, "email": 1, "password_hash": 1},
+        {"id": user["id"]},
+        {"_id": 0, "id": 1, "email": 1, "role": 1, "is_worker": 1, "password_hash": 1},
     )
     if not account or not is_global_owner_account(account):
         raise HTTPException(403, "Global Owner access required")
@@ -22240,7 +22535,7 @@ def require_grv_delete_owner(user):
             or (user.get("company_roles") or {}).get(company_id) == "owner"
         )
     )
-    if not is_global_owner_account(user) and not is_company_owner:
+    if not has_global_owner_access(user) and not is_company_owner:
         raise HTTPException(403, "Global owner or active company owner access required")
 
 
@@ -23151,11 +23446,11 @@ async def get_daily_report(report_date: Optional[str] = None, user=Depends(get_c
         "can_exclude_payments": (
             company_id == DEFAULT_COMPANY_ID
             and selected_date == today_str()
-            and is_global_owner_account(user)
+            and has_global_owner_access(user)
         ),
         "can_void_bank_deposits": (
             company_id == DEFAULT_COMPANY_ID
-            and is_global_owner_account(user)
+            and has_global_owner_access(user)
         ),
         "day": date.fromisoformat(selected_date).strftime("%A"),
         "prepared_by": "Mr. Zuny",
@@ -26605,11 +26900,15 @@ class AssistantIn(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
     session_id: Optional[str] = None
     stream: bool = False
+    company_id: Optional[str] = None
+    profile_sku: Optional[str] = None
 
 
 class AssistantStockRebuildIn(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
     session_id: Optional[str] = None
+    company_id: Optional[str] = None
+    profile_sku: Optional[str] = None
 
 
 def parse_assistant_stock_zero_intent(message):
@@ -26696,6 +26995,8 @@ class StockRebuildProposalActionIn(BaseModel):
 
 class AssistantStockRebuildSubmitIn(BaseModel):
     preview_id: str = Field(min_length=1, max_length=100)
+    company_id: Optional[str] = None
+    profile_sku: Optional[str] = None
 
 
 class AssistantOrderDraftItem(BaseModel):
@@ -26716,6 +27017,8 @@ class AssistantOrderDraftIn(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
     current_draft: AssistantOrderDraftState = Field(default_factory=AssistantOrderDraftState)
     session_id: Optional[str] = None
+    company_id: Optional[str] = None
+    profile_sku: Optional[str] = None
 
 
 class AssistantOrderExtractionItem(BaseModel):
@@ -26742,6 +27045,8 @@ class AssistantOrderSubmitIn(BaseModel):
     destination: str = Field(min_length=1, max_length=200)
     items: List[AssistantOrderSubmitItem] = Field(min_length=1, max_length=30)
     session_id: Optional[str] = None
+    company_id: Optional[str] = None
+    profile_sku: Optional[str] = None
 
     @field_validator("customer_id")
     @classmethod
@@ -26769,9 +27074,12 @@ class AssistantOrderSubmitIn(BaseModel):
 
 
 ASSISTANT_CHAT_SYSTEM_MESSAGE = (
-    "You are a helpful conversational assistant. Always reply in English, regardless of the language used by the user. "
-    "Be clear, direct, and honest about uncertainty. You do not have access to this company's ERP, "
-    "cannot look up live business data, and cannot perform actions or modify records. Do not claim otherwise."
+    "You are the ERP assistant for the currently selected company profile. Reply in the language used by the user. "
+    "Explain ERP concepts clearly and help interpret figures, documents, and anomalies the user describes or shares. "
+    "Do not invent company figures or claim to have looked up live ERP records unless they are included in the "
+    "conversation or returned by a specific ERP action. Ask for missing details when needed. "
+    "Operations that change ERP data require the user to review and explicitly confirm the presented action; "
+    "never claim a change was completed before confirmation."
 )
 
 
@@ -27667,6 +27975,7 @@ def _assistant_chat_action_response(body, result):
 @api.post("/assistant/chat")
 async def assistant_chat(body: AssistantIn, user=Depends(get_current_user)):
     require_assistant_access(user)
+    require_assistant_profile_scope(user, body.company_id, body.profile_sku)
     text = body.message.strip()
     if not text:
         raise HTTPException(400, "Message is empty")
@@ -27896,6 +28205,7 @@ async def assistant_stock_rebuild_preview(
     user=Depends(get_current_user),
 ):
     require_stock_rebuild_admin(user)
+    require_assistant_profile_scope(user, body.company_id, body.profile_sku)
     if not parse_stock_rebuild_intent(body.message):
         raise HTTPException(400, "Descrivi la richiesta come ricostruzione dello stock finito.")
     if body.session_id and not await db.assistant_sessions.find_one(
@@ -28156,9 +28466,12 @@ def _assistant_stock_rebuild_public_preview(preview):
 @api.get("/assistant/stock-rebuild/session/{session_id}")
 async def assistant_stock_rebuild_session_preview(
     session_id: str,
+    company_id: Optional[str] = Query(default=None),
+    profile_sku: Optional[str] = Query(default=None),
     user=Depends(get_current_user),
 ):
     require_stock_rebuild_admin(user)
+    require_assistant_profile_scope(user, company_id, profile_sku)
     if not await db.assistant_sessions.find_one(
         {"id": session_id, "user_id": user["id"]}, {"_id": 0, "id": 1},
     ):
@@ -28190,6 +28503,7 @@ async def assistant_stock_rebuild_submit(
     user=Depends(get_current_user),
 ):
     require_stock_rebuild_admin(user)
+    require_assistant_profile_scope(user, body.company_id, body.profile_sku)
     company_context = active_company_id.set(DEFAULT_COMPANY_ID)
     try:
         preview = await db.assistant_stock_rebuild_previews.find_one(
@@ -28859,6 +29173,7 @@ def _assistant_order_resolve_customer(customer_name, customers):
 @api.post("/assistant/order-draft")
 async def assistant_order_draft(body: AssistantOrderDraftIn, user=Depends(get_current_user)):
     require_assistant_order_access(user)
+    require_assistant_profile_scope(user, body.company_id, body.profile_sku)
     text = body.message.strip()
     if not text:
         raise HTTPException(400, "Message is empty")
@@ -29038,16 +29353,27 @@ async def assistant_order_draft(body: AssistantOrderDraftIn, user=Depends(get_cu
 
 
 @api.get("/assistant/sessions")
-async def assistant_sessions(user=Depends(get_current_user)):
+async def assistant_sessions(
+    company_id: Optional[str] = Query(default=None),
+    profile_sku: Optional[str] = Query(default=None),
+    user=Depends(get_current_user),
+):
     require_assistant_access(user)
+    require_assistant_profile_scope(user, company_id, profile_sku)
     return await db.assistant_sessions.find(
         {"user_id": user["id"]}, {"_id": 0},
     ).sort("updated_at", -1).to_list(100)
 
 
 @api.get("/assistant/sessions/{sid}")
-async def assistant_session(sid: str, user=Depends(get_current_user)):
+async def assistant_session(
+    sid: str,
+    company_id: Optional[str] = Query(default=None),
+    profile_sku: Optional[str] = Query(default=None),
+    user=Depends(get_current_user),
+):
     require_assistant_access(user)
+    require_assistant_profile_scope(user, company_id, profile_sku)
     session = await db.assistant_sessions.find_one(
         {"id": sid, "user_id": user["id"]}, {"_id": 0},
     )
@@ -29060,8 +29386,14 @@ async def assistant_session(sid: str, user=Depends(get_current_user)):
 
 
 @api.delete("/assistant/sessions/{sid}")
-async def assistant_delete(sid: str, user=Depends(get_current_user)):
+async def assistant_delete(
+    sid: str,
+    company_id: Optional[str] = Query(default=None),
+    profile_sku: Optional[str] = Query(default=None),
+    user=Depends(get_current_user),
+):
     require_assistant_access(user)
+    require_assistant_profile_scope(user, company_id, profile_sku)
     await db.assistant_sessions.delete_one({"id": sid, "user_id": user["id"]})
     await db.assistant_messages.delete_many({"session_id": sid})
     return {"ok": True}
@@ -29285,6 +29617,7 @@ async def add_order(body: OrderIn, user=Depends(get_current_user)):
 @api.post("/assistant/orders")
 async def assistant_submit_order(body: AssistantOrderSubmitIn, user=Depends(get_current_user)):
     require_assistant_order_access(user)
+    require_assistant_profile_scope(user, body.company_id, body.profile_sku)
     customers, categories = await _assistant_order_catalog()
     customer = None
     if body.customer_id:
@@ -31107,6 +31440,25 @@ app.add_middleware(CORSMiddleware, allow_credentials=True,
 async def reset_company_scope(request: Request, call_next):
     token = active_company_id.set(None)
     try:
+        if (
+            (
+                request.url.path == "/api/settings"
+                or request.url.path.startswith(("/api/settings/", "/api/access/"))
+            )
+            and request.method != "OPTIONS"
+        ):
+            try:
+                authenticated_user = await get_current_user(request)
+                if authenticated_user.get("is_global_worker"):
+                    return JSONResponse(
+                        status_code=403,
+                        content={"detail": "Settings access is not available to Global Workers"},
+                    )
+            except HTTPException as error:
+                return JSONResponse(
+                    status_code=error.status_code,
+                    content={"detail": error.detail},
+                )
         if (
             request.url.path.startswith("/api/workflow-builder")
             and request.method != "OPTIONS"

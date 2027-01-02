@@ -4,6 +4,7 @@ import { Building2, Factory, Store, Package, Layers, ArrowLeft, LockKeyhole } fr
 import { Navigate, useLocation, useParams } from "react-router-dom";
 import { api } from "@/lib/api";
 import { companyProfileName, dedicatedCompanyDomain } from "@/lib/company";
+import WorkerLinkPortal from "@/pages/WorkerLinkPortal";
 
 const PROFILE_ICONS = [Building2, Factory, Store, Package];
 const PlasticRollIcon = ({ size, strokeWidth, className }) => (
@@ -44,6 +45,7 @@ export default function Login() {
   const { login, apiError, user } = useAuth();
   const location = useLocation();
   const { token: personalAccessToken } = useParams();
+  const isJunaidPortalLink = location.pathname.startsWith("/junaid-worker/");
   const dedicatedDomain = dedicatedCompanyDomain();
   const [profiles, setProfiles] = useState(FALLBACK_COMPANY_PROFILES);
   const [selected, setSelected] = useState(() => !personalAccessToken && dedicatedDomain
@@ -64,6 +66,15 @@ export default function Login() {
       api.getUncached(`/worker-access/${encodeURIComponent(personalAccessToken)}`)
         .then((details) => {
           if (!active) return;
+          if (isJunaidPortalLink) {
+            if (!details.is_global_worker) {
+              setErr("This is not a Junaid Worker Link.");
+              return;
+            }
+            setAccessLink(details);
+            setErr("");
+            return;
+          }
           setAccessLink(details);
           setSelected({ id: details.company_id, username: details.username });
           setUsername(details.username);
@@ -84,7 +95,7 @@ export default function Login() {
         setProfiles((current) => current.length ? current : FALLBACK_COMPANY_PROFILES);
       })
     return () => { active = false; };
-  }, [personalAccessToken, profileLoadAttempt]);
+  }, [personalAccessToken, profileLoadAttempt, isJunaidPortalLink]);
 
   const googleLogin = () => {
     // REMINDER: DO NOT HARDCODE THE URL, OR ADD ANY FALLBACKS OR REDIRECT URLS, THIS BREAKS THE AUTH
@@ -115,6 +126,15 @@ export default function Login() {
   };
 
   if (user) return <Navigate to="/" replace />;
+
+  if (isJunaidPortalLink) {
+    return <WorkerLinkPortal
+      token={personalAccessToken}
+      details={accessLink}
+      loading={linkLoading}
+      linkError={err}
+    />;
+  }
 
   if (personalAccessToken && linkLoading) {
     return <div className="min-h-screen flex items-center justify-center bg-[hsl(var(--navy))] text-sm text-emerald-50/70" role="status">Verifying worker access link...</div>;

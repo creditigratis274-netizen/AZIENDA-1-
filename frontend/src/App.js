@@ -11,6 +11,7 @@ import { api } from "@/lib/api";
 import { today, TZ } from "@/lib/format";
 import { createDailyReportPdf } from "@/lib/dailyReportPdf";
 import { isNexusGlobalOwner } from "@/lib/nexusPermissions.mjs";
+import { canAccessAssistant } from "@/lib/assistantAccess.mjs";
 
 const AuthCallback = lazy(() => import("@/pages/AuthCallback"));
 const Login = lazy(() => import("@/pages/Login"));
@@ -185,9 +186,12 @@ function Protected({ children }) {
   const location = useLocation();
   if (booting || user === null) return <RouteLoading />;
   if (!user) return <Navigate to="/login" replace />;
+  if (location.pathname.startsWith("/assistant") && !canAccessAssistant(user)) {
+    return <Navigate to="/" replace />;
+  }
   if (
     location.pathname.startsWith("/settings")
-    && (user.is_worker || user.role === "admin")
+    && (user.is_worker || user.is_global_worker || user.role === "admin")
   ) {
     return <Navigate to="/" replace />;
   }
@@ -268,12 +272,19 @@ function Protected({ children }) {
 function GlobalOwnerOnly({ children, companyId }) {
   const { user, booting } = useAuth();
   if (booting || user === null) return <RouteLoading />;
-  if (!user || !user.is_primary_owner || !user.is_owner || user.is_worker) {
+  if (!user || (!user.is_primary_owner && !user.is_global_worker) || !user.is_owner || user.is_worker) {
     return <Navigate to="/" replace />;
   }
   if (companyId && (user._active_company_id || user.company_id) !== companyId) {
     return <Navigate to="/" replace />;
   }
+  return children;
+}
+
+function AssistantAccessOnly({ children }) {
+  const { user, booting } = useAuth();
+  if (booting || user === null) return <RouteLoading />;
+  if (!canAccessAssistant(user)) return <Navigate to="/" replace />;
   return children;
 }
 
@@ -303,12 +314,13 @@ function AppRouter() {
         <Routes>
           <Route path="/login" element={<Suspense fallback={<RouteLoading />}><Login /></Suspense>} />
           <Route path="/worker-access/:token" element={<Suspense fallback={<RouteLoading />}><Login /></Suspense>} />
+          <Route path="/junaid-worker/:token" element={<Suspense fallback={<RouteLoading />}><Login /></Suspense>} />
           <Route path="/shared-invoice/:token" element={<SharedInvoiceErrorBoundary><Suspense fallback={<RouteLoading />}><SharedInvoice /></Suspense></SharedInvoiceErrorBoundary>} />
           <Route path="/shared-warehouse-report/:token" element={<Suspense fallback={<RouteLoading />}><SharedWarehouseReport /></Suspense>} />
           <Route path="/nexus/*" element={<Protected><NexusGlobalOwnerOnly><Suspense fallback={<RouteLoading />}><Nexus /></Suspense></NexusGlobalOwnerOnly></Protected>} />
           <Route element={<Protected><Layout /></Protected>}>
             <Route path="/" element={<Dashboard />} />
-            <Route path="/assistant" element={<GlobalOwnerOnly companyId="superiqfoam"><Assistant /></GlobalOwnerOnly>} />
+            <Route path="/assistant" element={<AssistantAccessOnly><Assistant /></AssistantAccessOnly>} />
             <Route path="/customers" element={<Customers />} />
             <Route path="/suppliers" element={<Suppliers />} />
             <Route path="/client-payments" element={<ClientPayments />} />

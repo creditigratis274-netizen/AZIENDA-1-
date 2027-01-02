@@ -1,14 +1,22 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { companyProfileName } from "./company.js";
-import { NAV_GROUPS, navigationLinksForCompany } from "./navigation.js";
+import { companyProfileName, companyProfileSku } from "./company.js";
+import { NAV_GROUPS, navigationGroupsForCompany, navigationLinksForCompany } from "./navigation.js";
 
 test("ERP keeps AI Chat in the main navigation without a Documents section", () => {
   const overviewItems = NAV_GROUPS.find((group) => group.id === "overview").items;
 
-  assert.ok(overviewItems.some((item) => item.to === "/assistant" && item.label === "AI Chat"));
+  assert.ok(overviewItems.some((item) =>
+    item.to === "/assistant"
+      && item.label === "AI Chat"
+      && item.globalOwnerOnly
+      && !item.companyId));
   assert.ok(!overviewItems.some((item) => item.to === "/documents" || item.section === "documents"));
+  for (const companyId of ["superiqfoam", "iqfoam-manufactoring", "iqfoam-whole-sallers", "imraan-plastics"]) {
+    assert.ok(navigationGroupsForCompany(companyId)
+      .some((group) => group.items.some((item) => item.to === "/assistant")));
+  }
 });
 
 test("IMRAAN PLASTICS uses the correct profile name and only requested sections", () => {
@@ -33,6 +41,14 @@ test("IMRAAN PLASTICS uses the correct profile name and only requested sections"
   assert.equal(
     links.find((link) => link.section === "client-payments")?.label,
     "Clients balances and payments",
+  );
+});
+
+test("company profile badges map to the active profile SKU", () => {
+  assert.deepEqual(
+    ["superiqfoam", "iqfoam-manufactoring", "iqfoam-whole-sallers", "imraan-plastics"]
+      .map(companyProfileSku),
+    ["SFO", "MFG", "WHL", "IMP"],
   );
 });
 

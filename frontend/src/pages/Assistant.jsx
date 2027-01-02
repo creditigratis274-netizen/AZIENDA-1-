@@ -4,16 +4,64 @@ import {
   ClipboardList,
   Download,
   MessageSquare,
-  Plus,
-  ArrowUp,
   Send,
   Trash2,
   X,
 } from "lucide-react";
 import { api, apiError } from "@/lib/api";
-import { Btn, Card, PageHeader, Select, Textarea } from "@/components/common";
+import { useAuth } from "@/context/AuthContext";
+import { Btn, Card } from "@/components/common";
 import { downloadOrderDraftThenSubmit } from "@/lib/orderSubmission.mjs";
 import { drawStockRangeReportPdf } from "@/lib/stockRangeReportPdf.mjs";
+import { companyProfileName, companyProfileSku } from "@/lib/company.js";
+import assistantChatExactHtml from "./assistant_chat_exact.html?raw";
+
+async function downloadAssistantDocument(question, answer, companyName) {
+  const { jsPDF } = await import("jspdf");
+  const pdf = new jsPDF({ unit: "mm", format: "a4" });
+  const margin = 18;
+  const maxWidth = 174;
+  const bottom = 280;
+  let cursorY = 20;
+
+  const addLine = (text, lineHeight = 6) => {
+    const lines = pdf.splitTextToSize(String(text), maxWidth);
+    for (const line of lines) {
+      if (cursorY + lineHeight > bottom) {
+        pdf.addPage();
+        cursorY = 20;
+      }
+      pdf.text(line, margin, cursorY);
+      cursorY += lineHeight;
+    }
+  };
+
+  pdf.setFont("helvetica", "bold");
+  pdf.setFontSize(18);
+  addLine("AI Assistant Document", 8);
+  pdf.setFont("helvetica", "normal");
+  pdf.setFontSize(10);
+  addLine(`${companyName} · ${new Date().toLocaleDateString()}`, 6);
+  cursorY += 5;
+  if (question) {
+    pdf.setFont("helvetica", "bold");
+    pdf.setFontSize(12);
+    addLine(question, 6);
+    cursorY += 3;
+  }
+  pdf.setFont("helvetica", "normal");
+  pdf.setFontSize(11);
+  answer.split(/\r?\n/).forEach((line) => {
+    addLine(line || " ");
+  });
+
+  const filename = String(question || "ai-document")
+    .trim()
+    .replace(/[^a-z0-9_-]+/gi, "-")
+    .replace(/^-+|-+$/g, "")
+    .toLowerCase() || "ai-document";
+  pdf.save(`${filename.slice(0, 60)}-${new Date().toISOString().slice(0, 10)}.pdf`);
+}
 
 async function downloadAssistantOrderDraftPdf(draft) {
   const { jsPDF } = await import("jspdf");
@@ -86,27 +134,35 @@ function normalizeAssistantOrderDraft(value) {
 }
 
 export default function Assistant() {
+  const { user } = useAuth();
+  const companyId = user?._active_company_id || user?.company_id || "superiqfoam";
+  const companyName = companyProfileName(companyId);
+  const profileSku = companyProfileSku(companyId);
   const [sessions, setSessions] = useState([]);
   const [sessionsLoading, setSessionsLoading] = useState(true);
   const [sessionsError, setSessionsError] = useState("");
   const [sessionId, setSessionId] = useState(null);
   const [messages, setMessages] = useState([]);
   const [messagesLoading, setMessagesLoading] = useState(false);
-  const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
   const [orderMode, setOrderMode] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [orderDraft, setOrderDraft] = useState(null);
   const [orderMissing, setOrderMissing] = useState([]);
   const [orderSubmittingAction, setOrderSubmittingAction] = useState(null);
   const [stockRebuildPreview, setStockRebuildPreview] = useState(null);
-  const messageInputRef = useRef(null);
-  const endRef = useRef(null);
+  const [composerFocusRequest, setComposerFocusRequest] = useState(0);
+  const chatFrameRef = useRef(null);
+  const [chatFrameReady, setChatFrameReady] = useState(false);
 
   const loadSessions = async () => {
     setSessionsLoading(true);
     setSessionsError("");
     try {
-      const response = await api.getUncached("/assistant/sessions");
+      const response = await api.getUncached("/assistant/sessions", {
+        company_id: companyId,
+        profile_sku: profileSku,
+      });
       if (!Array.isArray(response)) {
         throw new Error("Il server ha restituito un elenco conversazioni non valido.");
       }
@@ -128,21 +184,10 @@ export default function Assistant() {
     void loadSessions();
   }, []);
 
-  useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: busy ? "auto" : "smooth" });
-  }, [messages, busy]);
-
-  useEffect(() => {
-    const textarea = messageInputRef.current;
-    if (!textarea) return;
-    textarea.style.height = "auto";
-    textarea.style.height = `${Math.max(36, Math.min(textarea.scrollHeight, 160))}px`;
-  }, [input]);
-
   const startNewChat = () => {
+    setHistoryOpen(false);
     setSessionId(null);
     setMessages([]);
-    setInput("");
     setOrderMode(false);
     setOrderDraft(null);
     setOrderMissing([]);
@@ -151,22 +196,29 @@ export default function Assistant() {
   };
 
   const startNewOrder = () => {
+    setHistoryOpen(false);
     setSessionId(null);
-    setMessages([]);
-    setInput("");
+    setMessages([{
+      role: "assistant",
+      content: "Certo. Scrivi l’ordine come lo comunicheresti normalmente: cliente, prodotti e quantità, e destinazione. Controllerò i dati e ti mostrerò un’anteprima; l’ordine verrà registrato solo dopo la tua conferma.",
+    }]);
     setOrderMode(true);
     setOrderDraft(null);
     setOrderMissing([]);
     setOrderSubmittingAction(null);
     setStockRebuildPreview(null);
+    setComposerFocusRequest((current) => current + 1);
   };
 
   const openSession = async (id) => {
     if (busy || id === sessionId) return;
     setMessagesLoading(true);
     try {
-      const session = await api.getUncached(`/assistant/sessions/${id}`);
-      const rebuild = await api.get(`/assistant/stock-rebuild/session/${id}`);
+      const assistantScope = { company_id: companyId, profile_sku: profileSku };
+      const session = await api.getUncached(`/assistant/sessions/${id}`, assistantScope);
+      const rebuild = companyId === "superiqfoam"
+        ? await api.get(`/assistant/stock-rebuild/session/${id}`, assistantScope)
+        : null;
       setSessionId(id);
       setStockRebuildPreview(rebuild?.preview || null);
       setMessages((Array.isArray(session.messages) ? session.messages : []).map((message) => ({
@@ -176,9 +228,7 @@ export default function Assistant() {
       setOrderMode(false);
       setOrderDraft(null);
       setOrderMissing([]);
-      setReminderMode(false);
-      setReminderDraft(null);
-      setReminderDraftId(null);
+      setHistoryOpen(false);
     } catch (error) {
       const detail = apiError(error);
       setMessages((current) => [
@@ -194,7 +244,9 @@ export default function Assistant() {
   const deleteSession = async (event, id) => {
     event.stopPropagation();
     try {
-      await api.del(`/assistant/sessions/${id}`);
+      await api.del(`/assistant/sessions/${id}`, {
+        params: { company_id: companyId, profile_sku: profileSku },
+      });
       setSessions((current) => current.filter((session) => session.id !== id));
       if (sessionId === id) startNewChat();
     } catch (error) {
@@ -202,9 +254,8 @@ export default function Assistant() {
     }
   };
 
-  const sendMessage = async (event) => {
-    event.preventDefault();
-    const message = input.trim();
+  const sendMessage = async (submittedMessage) => {
+    const message = String(submittedMessage || "").trim();
     if (!message || busy) return;
     if (/ricostru\w*.*stock|rebuild.*stock/i.test(message)) {
       setStockRebuildPreview(null);
@@ -213,7 +264,6 @@ export default function Assistant() {
       setStockRebuildPreview(null);
     }
     setMessages((current) => [...current, { role: "user", content: message }]);
-    setInput("");
     setBusy(true);
     try {
       let result;
@@ -224,6 +274,8 @@ export default function Assistant() {
         await api.postStream("/assistant/chat", {
           message,
           session_id: sessionId,
+          company_id: companyId,
+          profile_sku: profileSku,
           stream: true,
         }, (event) => {
           if (event.type === "delta" && typeof event.content === "string") {
@@ -255,6 +307,8 @@ export default function Assistant() {
         result = await api.postUncached("/assistant/order-draft", {
             message,
             session_id: sessionId,
+            company_id: companyId,
+            profile_sku: profileSku,
             current_draft: orderDraft || {},
           });
       }
@@ -300,6 +354,8 @@ export default function Assistant() {
     let downloadError = null;
     try {
       const createOrderRequest = () => api.post("/assistant/orders", {
+        company_id: companyId,
+        profile_sku: profileSku,
         session_id: sessionId,
         customer_id: orderDraft.customer_id,
         customer_name: orderDraft.customer_name,
@@ -394,6 +450,8 @@ export default function Assistant() {
     try {
       const result = await api.post("/assistant/stock-rebuild/submit", {
         preview_id: stockRebuildPreview.id,
+        company_id: companyId,
+        profile_sku: profileSku,
       });
       setStockRebuildPreview((current) => current
         ? { ...current, status: "submitted" }
@@ -425,72 +483,84 @@ export default function Assistant() {
       && Number(item.qty) > 0),
   );
   const showOrderPreview = orderMode && Boolean(orderDraft);
-  const showDraftPreview = showOrderPreview;
   const showStockRebuildPreview = Boolean(stockRebuildPreview);
-  const showSidePreview = showDraftPreview || showStockRebuildPreview;
+  const orderRequestMessages = orderMode
+    ? messages.filter((message) => message.role === "user")
+    : [];
+
+  useEffect(() => {
+    const onMessage = (event) => {
+      if (event.source !== chatFrameRef.current?.contentWindow) return;
+      if (event.data?.channel !== "erp-ai-chat") return;
+      if (event.data.type === "submit" && typeof event.data.message === "string") {
+        void sendMessage(event.data.message);
+      } else if (event.data.type === "new-chat") {
+        startNewChat();
+      } else if (event.data.type === "new-order") {
+        startNewOrder();
+      } else if (event.data.type === "history") {
+        setHistoryOpen(true);
+        void loadSessions();
+      } else if (event.data.type === "export" && Number.isInteger(event.data.messageIndex)) {
+        const answer = messages[event.data.messageIndex];
+        if (!answer || answer.role !== "assistant") return;
+        const question = messages.slice(0, event.data.messageIndex).reverse()
+          .find((item) => item.role === "user")?.content || "";
+        void downloadAssistantDocument(
+          assistantMessageText(question, ""),
+          assistantMessageText(answer.content, ""),
+          companyName,
+        ).catch((error) => toast.error(error instanceof Error ? error.message : "Impossibile creare il PDF."));
+      }
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  });
+
+  useEffect(() => {
+    if (!chatFrameReady) return;
+    chatFrameRef.current?.contentWindow?.postMessage({
+      channel: "erp-ai-chat",
+      type: "state",
+      companyName,
+      sku: profileSku,
+      messages,
+      busy: busy || messagesLoading,
+      orderMode,
+      composerFocusRequest,
+    }, "*");
+  }, [busy, chatFrameReady, companyName, composerFocusRequest, messages, messagesLoading, orderMode, profileSku]);
 
   return (
-    <div>
-      <PageHeader title="AI Chat" subtitle="Chat testuale e ordini." />
-      <div className={`grid min-h-[65vh] gap-4 ${showSidePreview
-        ? "lg:grid-cols-[220px_minmax(0,1.5fr)_minmax(280px,0.85fr)]"
-        : orderMode
-          ? "lg:grid-cols-[220px_minmax(0,1fr)]"
-        : "lg:grid-cols-[260px_minmax(0,1fr)]"}`}>
-        <Card className="flex min-h-48 flex-col p-3">
-          <Btn type="button" className="mb-3 w-full" onClick={startNewChat} data-testid="new-chat-btn">
-            <Plus size={16} /> Nuova chat
-          </Btn>
-          <Btn type="button" variant="outline" className="mb-3 w-full" onClick={startNewOrder} data-testid="new-order-chat-btn">
-            <ClipboardList size={16} /> Nuovo ordine
-          </Btn>
-          <div className="flex-1 space-y-1 overflow-y-auto">
-            {sessionsLoading && <p className="px-2 py-3 text-xs text-slate-400">Caricamento conversazioni…</p>}
-            {sessionsError && (
-              <div className="space-y-2 px-2 py-3" role="alert">
-                <p className="text-xs text-red-700">Impossibile caricare le conversazioni: {sessionsError}</p>
-                <Btn type="button" variant="outline" className="px-3 py-1.5 text-xs" onClick={() => void loadSessions()}>
-                  Riprova
-                </Btn>
-              </div>
-            )}
-            {!sessionsLoading && !sessionsError && sessions.length === 0 && (
-              <p className="px-2 py-3 text-xs text-slate-400">Nessuna conversazione.</p>
-            )}
-            {sessions.map((session) => (
-              <div
-                key={session.id}
-                role="button"
-                tabIndex={0}
-                onClick={() => void openSession(session.id)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" || event.key === " ") void openSession(session.id);
-                }}
-                className={`group flex cursor-pointer items-center gap-2 rounded-lg px-2 py-2 text-sm ${
-                  sessionId === session.id ? "bg-blue-50 text-primary" : "text-slate-600 hover:bg-slate-50"
-                }`}
-              >
-                <MessageSquare size={14} className="shrink-0" />
-                <span className="min-w-0 flex-1 truncate">{assistantMessageText(session.title, "Conversazione")}</span>
-                <button
-                  type="button"
-                  aria-label="Elimina conversazione"
-                  className="text-slate-400 opacity-0 hover:text-red-600 group-hover:opacity-100"
-                  onClick={(event) => void deleteSession(event, session.id)}
-                >
-                  <Trash2 size={13} />
-                </button>
-              </div>
-            ))}
-          </div>
-        </Card>
+    <div className="relative flex h-[calc(100dvh-8rem)] min-h-[34rem] flex-col gap-2">
+      <div className={`relative flex min-h-0 flex-1 gap-3${showOrderPreview ? " max-lg:flex-col" : ""}`}>
+      <div className={`relative min-h-0 min-w-0 flex-1 overflow-hidden rounded-xl border border-[#dedbd3] bg-[#f7f6f3] shadow-sm${showOrderPreview ? " max-lg:h-[45%] max-lg:flex-none" : ""}`}>
+        <iframe
+          ref={chatFrameRef}
+          title="AI Chat"
+          srcDoc={assistantChatExactHtml}
+          onLoad={() => setChatFrameReady(true)}
+          className="h-full w-full border-0"
+          data-testid="assistant-exact-chat"
+        />
+      </div>
 
-        {showOrderPreview && (
-          <Card className="order-3 flex min-h-48 flex-col p-4 lg:col-start-3" data-testid="assistant-order-preview">
+      {showOrderPreview && (
+          <Card className="relative z-10 flex h-full max-h-full w-[min(360px,35vw)] shrink-0 flex-col overflow-y-auto p-4 max-lg:h-auto max-lg:max-h-full max-lg:min-h-0 max-lg:flex-1 max-lg:w-full" data-testid="assistant-order-preview">
             <div className="mb-4 flex items-center gap-2">
               <ClipboardList size={18} className="text-primary" />
               <h2 className="font-semibold text-slate-800">Anteprima ordine</h2>
             </div>
+            <section className="mb-4 rounded-lg border border-[#dedbd3] bg-[#f7f6f3] p-3 lg:hidden" aria-label="Messaggi scritti in chat">
+              <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">Testo scritto in chat</h3>
+              <div className="mt-2 max-h-28 space-y-2 overflow-y-auto text-sm text-slate-700">
+                {orderRequestMessages.length
+                  ? orderRequestMessages.map((message, index) => (
+                    <p key={`${index}-${message.content}`} className="whitespace-pre-wrap">{message.content}</p>
+                  ))
+                  : <p>Nessun messaggio inviato.</p>}
+              </div>
+            </section>
             <div className="space-y-3 text-sm">
               <div>
                 <p className="text-xs font-medium uppercase tracking-wide text-slate-400">Cliente</p>
@@ -599,10 +669,11 @@ export default function Assistant() {
               </Btn>
             </div>
           </Card>
-        )}
+      )}
+      </div>
 
         {showStockRebuildPreview && (
-          <Card className="order-3 flex max-h-[65vh] min-h-48 min-w-0 flex-col p-4 lg:col-start-3" data-testid="assistant-stock-rebuild-preview">
+          <Card className="absolute right-3 top-3 z-10 flex max-h-[calc(100%-1.5rem)] w-[min(420px,calc(100%-1.5rem))] min-w-0 flex-col p-4" data-testid="assistant-stock-rebuild-preview">
             <h2 className="font-semibold text-slate-800">Anteprima stock ricostruito</h2>
             <p className="mt-1 text-xs text-slate-500">
               Conto fisico {stockRebuildPreview.baseline_date}; produzione fino al {stockRebuildPreview.end_date}.
@@ -656,85 +727,43 @@ export default function Assistant() {
           </Card>
         )}
 
-        <Card className={`flex h-[65vh] min-h-[28rem] min-w-0 flex-col overflow-hidden ${orderMode || showStockRebuildPreview ? "order-2 lg:col-start-2" : ""}`}>
-          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4 sm:p-6" role="log" aria-live="polite">
-            {messagesLoading && <p className="text-sm text-slate-500">Caricamento conversazione…</p>}
-            {!messagesLoading && messages.length === 0 && (
-              <div className="flex h-full min-h-64 flex-col items-center justify-center text-center">
-                {orderMode
-                  ? <ClipboardList size={34} className="mb-3 text-slate-300" />
-                  : <MessageSquare size={34} className="mb-3 text-slate-300" />}
-                <h2 className="font-semibold text-slate-700">
-                  {orderMode
-                    ? "Crea un ordine"
-                    : "Come posso aiutarti?"}
-                </h2>
-                <p className="mt-1 text-sm text-slate-500">
-                  {orderMode
-                    ? "Descrivi l’ordine con parole tue: cliente, prodotti, quantità e destinazione. Puoi correggere i dettagli prima di confermare."
-                    : "Scrivi una domanda per iniziare una conversazione."}
-                </p>
-              </div>
-            )}
-            {messages.map((message, index) => (
-              <div key={`${message.created_at || "message"}-${index}`} className={`flex ${message.role === "user" ? "justify-end" : "justify-start"}`}>
-                <p className={`max-w-[85%] whitespace-pre-wrap rounded-2xl px-4 py-3 text-sm leading-relaxed ${
-                  message.role === "user"
-                    ? "rounded-br-sm bg-primary text-white"
-                    : "rounded-bl-sm border border-border bg-white text-slate-700"
-                }`}>
-                  {assistantMessageText(message.content, "")}
-                </p>
-              </div>
-            ))}
-            {busy && (
-              <div className="flex justify-start" role="status" aria-label="Preparing a response">
-                <div className="flex h-10 items-center gap-1 rounded-2xl rounded-bl-sm border border-border bg-white px-4 shadow-sm">
-                  <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-slate-400" />
-                  <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-slate-400 [animation-delay:120ms]" />
-                  <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-slate-400 [animation-delay:240ms]" />
-                </div>
-              </div>
-            )}
-            <div ref={endRef} />
-          </div>
-          <form onSubmit={sendMessage} className="relative shrink-0 p-3 sm:p-4">
-            <div className="flex w-full min-w-0 items-end gap-2 rounded-[1.75rem] border border-border bg-white px-2 py-1.5 shadow-sm transition-colors focus-within:border-slate-400 focus-within:shadow-md sm:px-3">
-              <div className="min-w-0 flex-1">
-                <Textarea
-                  ref={messageInputRef}
-                  aria-label="Messaggio"
-                  placeholder={orderMode
-                    ? "Es. Per Mario Rossi: tre Simple 910x100, consegna a Milano. Puoi anche correggere una riga già inserita."
-                    : "Scrivi un messaggio..."}
-                  rows={1}
-                  className="block min-h-9 max-h-[160px] resize-none overflow-y-auto border-0 bg-transparent px-1 py-1.5 text-[15px] leading-6 shadow-none focus:border-0 focus:ring-0"
-                  value={input}
-                  disabled={busy}
-                  onChange={(event) => setInput(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter" && !event.shiftKey) {
-                      event.preventDefault();
-                      event.currentTarget.form?.requestSubmit();
-                    }
-                  }}
-                  data-testid="assistant-message-input"
-                />
-              </div>
-              <button
-                type="submit"
-                aria-label="Invia messaggio"
-                title="Invia messaggio"
-                disabled={busy || !input.trim()}
-                className="mb-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-slate-900 text-white transition-colors hover:bg-slate-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-700 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-500"
-                data-testid="assistant-send-btn"
-              >
-                <ArrowUp size={19} strokeWidth={2.5} />
+      {historyOpen && (
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-[#0c1d17]/55 p-4" role="presentation" onMouseDown={(event) => {
+          if (event.target === event.currentTarget) setHistoryOpen(false);
+        }}>
+          <Card className="flex max-h-[80vh] w-full max-w-xl flex-col overflow-hidden p-0" role="dialog" aria-modal="true" aria-label="Conversations">
+            <div className="flex items-center justify-between border-b border-[#dedbd3] px-4 py-3">
+              <h2 className="font-semibold text-[#172621]">Conversations</h2>
+              <button type="button" onClick={() => setHistoryOpen(false)} aria-label="Close conversations" className="rounded-full p-2 text-slate-500 hover:bg-slate-100">
+                <X size={18} />
               </button>
             </div>
-          </form>
-        </Card>
-      </div>
+            <div className="min-h-0 flex-1 overflow-y-auto p-3">
+              {sessionsLoading && <p className="px-2 py-4 text-sm text-slate-500">Loading conversations…</p>}
+              {sessionsError && (
+                <div className="space-y-2 px-2 py-4" role="alert">
+                  <p className="text-sm text-red-700">{sessionsError}</p>
+                  <Btn type="button" variant="outline" onClick={() => void loadSessions()}>Retry</Btn>
+                </div>
+              )}
+              {!sessionsLoading && !sessionsError && sessions.length === 0 && (
+                <p className="px-2 py-4 text-sm text-slate-500">No conversations yet.</p>
+              )}
+              {sessions.map((session) => (
+                <div key={session.id} className="group flex items-center gap-2 rounded-lg px-2 py-2 hover:bg-slate-50">
+                  <button type="button" onClick={() => void openSession(session.id)} className="flex min-w-0 flex-1 items-center gap-2 text-left text-sm text-slate-700">
+                    <MessageSquare size={14} className="shrink-0" />
+                    <span className="truncate">{session.title}</span>
+                  </button>
+                  <button type="button" aria-label="Delete conversation" className="text-slate-400 hover:text-red-600" onClick={(event) => void deleteSession(event, session.id)}>
+                    <Trash2 size={14} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          </Card>
+        </div>
+      )}
     </div>
   );
 }

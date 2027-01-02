@@ -168,10 +168,9 @@ def test_imraan_plastics_profile_account_can_access_superiqfoam_read_only(monkey
             server.SwitchCompanyIn(company_id=server.DEFAULT_COMPANY_ID),
             {**profile_account, "_session_id": "imraan-session"},
         )
-        assert result == {
-            "token": "test-token",
-            "user": {"company_id": server.DEFAULT_COMPANY_ID},
-        }
+        assert result["token"] == "test-token"
+        assert result["session_id"]
+        assert result["user"] == {"company_id": server.DEFAULT_COMPANY_ID}
         with pytest.raises(HTTPException) as unavailable_company:
             await server.switch_company(
                 server.SwitchCompanyIn(company_id=server.MANUFACTURING_COMPANY_ID),
@@ -211,10 +210,9 @@ def test_global_owner_can_switch_to_and_modify_imraan_plastics(monkeypatch):
             server.SwitchCompanyIn(company_id=server.IMRAAN_PLASTICS_COMPANY_ID),
             global_owner,
         )
-        assert result == {
-            "token": "test-token",
-            "user": {"company_id": server.IMRAAN_PLASTICS_COMPANY_ID},
-        }
+        assert result["token"] == "test-token"
+        assert result["session_id"]
+        assert result["user"] == {"company_id": server.IMRAAN_PLASTICS_COMPANY_ID}
 
     asyncio.run(verify())
 
@@ -265,6 +263,52 @@ def test_global_owner_password_logs_in_via_superiqfoam_profile(monkeypatch):
             Response(),
         )
         assert result["user"]["id"] == "global-owner"
+
+    asyncio.run(verify())
+
+
+def test_global_owner_password_update_uses_authenticated_global_owner_account(monkeypatch):
+    monkeypatch.setenv("ADMIN_EMAIL", "owner@example.com")
+    owner_email_alias = next(iter(server.OWNER_EMAIL_ALIASES))
+    owner_hash = server.hash_pw("global-owner-password")
+    users = Collection([{
+        "id": "configured-global-owner",
+        "email": owner_email_alias,
+        "password_hash": owner_hash,
+        "role": "owner",
+    }])
+    sessions = Collection([
+        {"id": "current-session", "user_id": "configured-global-owner"},
+        {"id": "other-owner-session", "user_id": "configured-global-owner"},
+    ])
+    monkeypatch.setattr(server, "base_db", Database(users=users, user_sessions=sessions))
+
+    async def no_op_audit(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(server, "log_audit", no_op_audit)
+
+    async def verify():
+        result = await server.update_global_owner_password(
+            server.GlobalOwnerPasswordIn(
+                current_password="global-owner-password",
+                new_password="new-global-owner-password",
+            ),
+            {
+                "id": "configured-global-owner",
+                "email": owner_email_alias,
+                "role": "owner",
+                "_active_company_id": server.DEFAULT_COMPANY_ID,
+                "_session_id": "current-session",
+            },
+        )
+
+        assert result["updated"] is True
+        assert server.verify_pw(
+            "new-global-owner-password",
+            users.documents[0]["password_hash"],
+        )
+        assert [session["id"] for session in sessions.documents] == ["current-session"]
 
     asyncio.run(verify())
 
@@ -478,9 +522,13 @@ def test_company_owner_can_switch_only_to_an_assigned_company(monkeypatch):
 
     async def verify():
         result = await server.switch_company(server.SwitchCompanyIn(company_id="company-b"), user)
-        assert result == {"token": "new-token", "user": {"company_id": "company-b"}}
+        assert result["token"] == "new-token"
+        assert result["session_id"]
+        assert result["user"] == {"company_id": "company-b"}
         result = await server.switch_company(server.SwitchCompanyIn(company_id="company-c"), user)
-        assert result == {"token": "new-token", "user": {"company_id": "company-c"}}
+        assert result["token"] == "new-token"
+        assert result["session_id"]
+        assert result["user"] == {"company_id": "company-c"}
         assert server.company_role(user, "company-c") == "owner"
         regular_user = {
             "id": "regular-user",
@@ -491,8 +539,131 @@ def test_company_owner_can_switch_only_to_an_assigned_company(monkeypatch):
             await server.switch_company(server.SwitchCompanyIn(company_id="company-b"), regular_user)
         assert error.value.status_code == 403
         result = await server.switch_company(server.SwitchCompanyIn(company_id="iqfoam-manufactoring"), company_admin)
-        assert result == {"token": "new-token", "user": {"company_id": "iqfoam-manufactoring"}}
+        assert result["token"] == "new-token"
+        assert result["session_id"]
+        assert result["user"] == {"company_id": "iqfoam-manufactoring"}
         assert server.company_role(company_admin, "iqfoam-manufactoring") == "admin"
+
+    asyncio.run(verify())
+
+
+def test_global_worker_has_global_company_access_but_no_settings_access(monkeypatch):
+    monkeypatch.setenv("ADMIN_EMAIL", "primary-owner@example.com")
+    users = Collection()
+    monkeypatch.setattr(
+        server,
+        "base_db",
+        Database(users=users, user_sessions=Collection()),
+    )
+
+    async def no_op_audit(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(server, "log_audit", no_op_audit)
+    primary_owner = {
+        "id": "primary-owner",
+        "email": "primary-owner@example.com",
+        "role": "owner",
+    }
+
+    async def verify():
+        with pytest.raises(HTTPException) as error:
+            await server.create_access_user(
+                server.CreateAccessUserIn(
+                    username="primary-owner-alias",
+                    name="Primary Owner Alias",
+                    password="secure-test-password",
+                    email="primary-owner@example.com",
+                    global_worker=True,
+                ),
+                primary_owner,
+            )
+        assert error.value.status_code == 400
+        assert users.documents == []
+
+        created = await server.create_access_user(
+            server.CreateAccessUserIn(
+                username="global-worker",
+                name="Global Worker",
+                password="secure-test-password",
+                global_worker=True,
+            ),
+            primary_owner,
+        )
+        account = users.documents[0]
+        all_company_ids = [profile["id"] for profile in server.COMPANY_PROFILES]
+
+        assert created["is_global_worker"] is True
+        assert account["role"] == "owner"
+        assert account["is_global_worker"] is True
+        assert account["company_ids"] == all_company_ids
+        assert set(account["company_roles"].values()) == {"owner"}
+        public = server.public_user(account)
+        assert public["is_global_worker"] is True
+        assert public["can_switch_company"] is True
+        assert public["company_ids"] == all_company_ids
+        assert public["is_primary_owner"] is False
+        assert not server.is_global_owner_account(account)
+        server.require_global_owner(account)
+
+        monkeypatch.setattr(server, "make_token", lambda *_args: "worker-token")
+
+        async def authorize(user, company_id, _session_id):
+            return {**user, "_active_company_id": company_id, "_active_role": "owner"}
+
+        monkeypatch.setattr(server, "authorize_company", authorize)
+        result = await server.switch_company(
+            server.SwitchCompanyIn(company_id=all_company_ids[-1]),
+            account,
+        )
+        assert result["token"] == "worker-token"
+        assert result["user"]["company_id"] == all_company_ids[-1]
+
+        with pytest.raises(HTTPException) as error:
+            server.require_settings_owner(account)
+        assert error.value.status_code == 403
+
+        async def authenticated_worker(_request):
+            return account
+
+        monkeypatch.setattr(server, "get_current_user", authenticated_worker)
+
+        def make_request(path):
+            return Request({
+                "type": "http",
+                "http_version": "1.1",
+                "method": "GET",
+                "scheme": "https",
+                "path": path,
+                "raw_path": path.encode(),
+                "query_string": b"",
+                "headers": [],
+                "client": ("127.0.0.1", 1234),
+                "server": ("test", 443),
+            })
+
+        async def should_not_continue(_request):
+            pytest.fail("Global Worker request should be rejected before reaching the route")
+
+        for path in ("/api/settings", "/api/access/users"):
+            response = await server.reset_company_scope(
+                make_request(path),
+                should_not_continue,
+            )
+            assert response.status_code == 403
+
+        with pytest.raises(HTTPException) as error:
+            await server.create_access_user(
+                server.CreateAccessUserIn(
+                    username="unauthorized-global-worker",
+                    name="Unauthorized",
+                    password="secure-test-password",
+                    global_worker=True,
+                ),
+                {"id": "company-owner", "email": "company-owner@example.com", "role": "owner"},
+            )
+        assert error.value.status_code == 403
+        assert len(users.documents) == 1
 
     asyncio.run(verify())
 

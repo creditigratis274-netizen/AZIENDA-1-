@@ -8,7 +8,7 @@ import {
 export const NAV_GROUPS = [
   { id: "overview", label: "Overview", items: [
     { to: "/", label: "Dashboard", icon: LayoutDashboard, end: true, section: "dashboard" },
-    { to: "/assistant", label: "AI Chat", icon: MessageSquare, section: "assistant", companyId: "superiqfoam", globalOwnerOnly: true },
+    { to: "/assistant", label: "AI Chat", icon: MessageSquare, section: "assistant", globalOwnerOnly: true },
   ] },
   { id: "sales", label: "Sales", items: [
     { to: "/customers", label: "Customers", icon: ContactRound, section: "customers" },
@@ -54,6 +54,7 @@ export const NAV_GROUPS = [
 
 const IMRAAN_PLASTICS_SECTIONS = new Set([
   "dashboard",
+  "assistant",
   "invoices",
   "stock",
   "expenses",

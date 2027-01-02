@@ -102,13 +102,13 @@ def configure_gateway(monkeypatch):
     monkeypatch.setenv("AI_GATEWAY_SECRET", "test-gateway-secret")
 
 
-def test_assistant_api_rejects_global_owner_outside_superiqfoam(monkeypatch):
-    monkeypatch.setattr(server, "require_global_owner", lambda _user: None)
+def test_assistant_api_rejects_company_admin_outside_ai_allowlist(monkeypatch):
     monkeypatch.setitem(
         server.app.dependency_overrides,
         server.get_current_user,
         lambda: {
-            "id": "global-owner",
+            "id": "company-admin",
+            "role": "admin",
             "company_id": "iqfoam-manufactoring",
             "_active_company_id": "iqfoam-manufactoring",
         },
@@ -117,7 +117,93 @@ def test_assistant_api_rejects_global_owner_outside_superiqfoam(monkeypatch):
     response = TestClient(server.app).get("/api/assistant/sessions")
 
     assert response.status_code == 403
-    assert response.json()["detail"] == "AI Chat is only available in the SUPERIQFOAM profile."
+    assert response.json()["detail"] == "AI Chat is available only to the Global Owner and Junaid."
+
+
+def test_assistant_profile_scope_rejects_mismatched_company_or_sku():
+    user = {
+        "id": "junaid",
+        "is_global_worker": True,
+        "worker_role": "Junaid",
+        "company_id": "iqfoam-manufactoring",
+        "_active_company_id": "iqfoam-manufactoring",
+    }
+
+    with pytest.raises(HTTPException) as company_error:
+        server.require_assistant_profile_scope(user, "superiqfoam", "SFO")
+    assert company_error.value.status_code == 403
+    with pytest.raises(HTTPException) as sku_error:
+        server.require_assistant_profile_scope(user, "iqfoam-manufactoring", "WHL")
+    assert sku_error.value.status_code == 403
+
+
+def test_assistant_sessions_endpoint_rejects_a_different_profile_scope(monkeypatch):
+    monkeypatch.setitem(
+        server.app.dependency_overrides,
+        server.get_current_user,
+        lambda: {
+            "id": "junaid",
+            "is_global_worker": True,
+            "worker_role": "Junaid",
+            "company_id": "iqfoam-manufactoring",
+            "_active_company_id": "iqfoam-manufactoring",
+        },
+    )
+
+    response = TestClient(server.app).get(
+        "/api/assistant/sessions",
+        params={"company_id": "superiqfoam", "profile_sku": "SFO"},
+    )
+
+    assert response.status_code == 403
+    assert response.json()["detail"] == "AI Chat requests must match the active company profile."
+
+
+@pytest.mark.parametrize("company_id", [profile["id"] for profile in server.COMPANY_PROFILES])
+def test_assistant_access_allows_global_worker_in_each_profile(company_id):
+    server.require_assistant_access({
+        "id": "junaid",
+        "role": "owner",
+        "is_worker": True,
+        "is_global_worker": True,
+        "worker_role": "Junaid",
+        "_active_company_id": company_id,
+    })
+
+
+def test_assistant_access_rejects_company_admin():
+    with pytest.raises(HTTPException) as error:
+        server.require_assistant_access({
+            "id": "company-admin",
+            "role": "admin",
+            "_active_company_id": "iqfoam-manufactoring",
+        })
+
+    assert error.value.status_code == 403
+    assert error.value.detail == "AI Chat is available only to the Global Owner and Junaid."
+
+
+def test_assistant_access_rejects_non_junaid_global_worker():
+    with pytest.raises(HTTPException) as error:
+        server.require_assistant_access({
+            "id": "other-global-worker",
+            "is_global_worker": True,
+            "worker_role": "Other Worker",
+            "_active_company_id": "superiqfoam",
+        })
+
+    assert error.value.status_code == 403
+
+
+@pytest.mark.parametrize("company_id", [profile["id"] for profile in server.COMPANY_PROFILES])
+def test_assistant_orders_allow_global_worker_in_each_profile(company_id):
+    server.require_assistant_order_access({
+        "id": "junaid",
+        "role": "owner",
+        "is_global_worker": True,
+        "worker_role": "Junaid",
+        "_active_company_id": company_id,
+    })
 
 
 @pytest.mark.parametrize(
@@ -132,7 +218,7 @@ def test_assistant_api_rejects_global_owner_outside_superiqfoam(monkeypatch):
 def test_gateway_rejects_missing_or_placeholder_configuration(monkeypatch, url, secret):
     monkeypatch.setenv("AI_GATEWAY_URL", url)
     monkeypatch.setenv("AI_GATEWAY_SECRET", secret)
-    monkeypatch.setattr(server, "require_global_owner", lambda _user: None)
+    monkeypatch.setattr(server, "require_assistant_access", lambda _user: None)
 
     async def request():
         return await server.assistant_chat(server.AssistantIn(message="Ciao"), {"id": "owner-1"})
@@ -192,6 +278,7 @@ def test_assistant_stock_zero_requires_confirmation_and_can_be_cancelled(monkeyp
             return getattr(self, name)
 
     monkeypatch.setattr(server, "require_stock_rebuild_admin", lambda _user: None)
+    monkeypatch.setattr(server, "require_assistant_access", lambda _user: None)
     monkeypatch.setattr(server, "_assistant_stock_zero_state", lambda: asyncio.sleep(0, result={
         "stocks": [
             {"id": "stock-1", "product": "Simple", "size": "910x100", "current": 12},
@@ -302,6 +389,7 @@ def test_assistant_stock_zero_option_posts_scoped_adjustments(
     fake_db.assistant_stock_zero_operations.rows.append(operation)
     monkeypatch.setattr(server, "db", fake_db)
     monkeypatch.setattr(server, "require_stock_rebuild_admin", lambda _user: None)
+    monkeypatch.setattr(server, "require_assistant_access", lambda _user: None)
     monkeypatch.setattr(server, "_require_stock_rebuild_transactions", lambda: asyncio.sleep(0))
     locked_stock_ids = []
 
@@ -560,7 +648,12 @@ def test_submit_stock_rebuild_replaces_quantities_with_preview_targets(monkeypat
 
 def test_chat_saves_responses_and_sends_only_conversation_history(monkeypatch):
     configure_gateway(monkeypatch)
-    monkeypatch.setattr(server, "require_global_owner", lambda _user: None)
+    monkeypatch.setattr(server, "require_assistant_access", lambda _user: None)
+    monkeypatch.setattr(
+        server,
+        "_assistant_stock_zero_pending",
+        lambda *_args: asyncio.sleep(0, result=None),
+    )
     sessions = Collection()
     messages = Collection()
     monkeypatch.setattr(server, "db", SimpleNamespace(
@@ -597,7 +690,7 @@ def test_chat_saves_responses_and_sends_only_conversation_history(monkeypatch):
         {"role": "user", "content": "Aiutami"},
     ]
     assert all("tools" not in str(request_messages) for request_messages in captured)
-    assert "cannot look up live business data" in captured[0][0]["content"]
+    assert "Do not invent company figures" in captured[0][0]["content"]
 
 
 def test_chat_streams_deltas_and_persists_the_completed_turn(monkeypatch):
@@ -703,7 +796,7 @@ def test_assistant_order_customer_resolution_handles_typo_without_guessing():
 
 def test_chat_rejects_empty_messages_and_unknown_sessions(monkeypatch):
     configure_gateway(monkeypatch)
-    monkeypatch.setattr(server, "require_global_owner", lambda _user: None)
+    monkeypatch.setattr(server, "require_assistant_access", lambda _user: None)
     sessions = Collection()
     messages = Collection()
     monkeypatch.setattr(server, "db", SimpleNamespace(
@@ -759,7 +852,7 @@ def test_gateway_error_response_does_not_expose_secret(monkeypatch):
 
 def test_order_draft_previews_order_without_creating_it(monkeypatch):
     configure_gateway(monkeypatch)
-    monkeypatch.setattr(server, "require_global_owner", lambda _user: None)
+    monkeypatch.setattr(server, "require_assistant_access", lambda _user: None)
     sessions = Collection()
     messages = Collection()
     orders = Collection()
@@ -816,7 +909,7 @@ def test_order_draft_previews_order_without_creating_it(monkeypatch):
 
 def test_order_draft_edits_requested_item_and_preserves_other_rows(monkeypatch):
     configure_gateway(monkeypatch)
-    monkeypatch.setattr(server, "require_global_owner", lambda _user: None)
+    monkeypatch.setattr(server, "require_assistant_access", lambda _user: None)
     monkeypatch.setattr(server, "db", SimpleNamespace(
         assistant_sessions=Collection(),
         assistant_messages=Collection(),
@@ -878,7 +971,7 @@ def test_order_draft_edits_requested_item_and_preserves_other_rows(monkeypatch):
 
 def test_order_draft_can_remove_last_item_from_preview(monkeypatch):
     configure_gateway(monkeypatch)
-    monkeypatch.setattr(server, "require_global_owner", lambda _user: None)
+    monkeypatch.setattr(server, "require_assistant_access", lambda _user: None)
     monkeypatch.setattr(server, "db", SimpleNamespace(
         assistant_sessions=Collection(),
         assistant_messages=Collection(),
@@ -951,7 +1044,7 @@ def test_order_draft_infers_simple_and_ribbon_variants(
     expected_category,
 ):
     configure_gateway(monkeypatch)
-    monkeypatch.setattr(server, "require_global_owner", lambda _user: None)
+    monkeypatch.setattr(server, "require_assistant_access", lambda _user: None)
     sessions = Collection()
     messages = Collection()
     monkeypatch.setattr(server, "db", SimpleNamespace(
@@ -996,7 +1089,7 @@ def test_order_draft_infers_simple_and_ribbon_variants(
 
 def test_order_draft_normalizes_star_size_and_separate_black_row(monkeypatch):
     configure_gateway(monkeypatch)
-    monkeypatch.setattr(server, "require_global_owner", lambda _user: None)
+    monkeypatch.setattr(server, "require_assistant_access", lambda _user: None)
     monkeypatch.setattr(server, "db", SimpleNamespace(
         assistant_sessions=Collection(),
         assistant_messages=Collection(),
@@ -1042,7 +1135,7 @@ def test_order_draft_normalizes_star_size_and_separate_black_row(monkeypatch):
 
 def test_order_draft_accepts_unregistered_customer_name(monkeypatch):
     configure_gateway(monkeypatch)
-    monkeypatch.setattr(server, "require_global_owner", lambda _user: None)
+    monkeypatch.setattr(server, "require_assistant_access", lambda _user: None)
     monkeypatch.setattr(server, "db", SimpleNamespace(
         assistant_sessions=Collection(),
         assistant_messages=Collection(),
@@ -1076,7 +1169,7 @@ def test_order_draft_accepts_unregistered_customer_name(monkeypatch):
 
 def test_order_draft_resolves_unique_partial_customer_name(monkeypatch):
     configure_gateway(monkeypatch)
-    monkeypatch.setattr(server, "require_global_owner", lambda _user: None)
+    monkeypatch.setattr(server, "require_assistant_access", lambda _user: None)
     monkeypatch.setattr(server, "db", SimpleNamespace(
         assistant_sessions=Collection(),
         assistant_messages=Collection(),
@@ -1123,7 +1216,7 @@ def test_order_draft_does_not_guess_ambiguous_partial_customer_name():
 
 
 def test_assistant_order_submit_validates_before_creating(monkeypatch):
-    monkeypatch.setattr(server, "require_global_owner", lambda _user: None)
+    monkeypatch.setattr(server, "require_assistant_access", lambda _user: None)
     sessions = Collection()
     sessions.rows.append({"id": "session-1", "user_id": "owner-1"})
     messages = Collection()

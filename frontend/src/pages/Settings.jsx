@@ -93,13 +93,13 @@ function AccessTab({ users, companies, loading, currentUserId, isPrimaryOwner, o
             </tr></thead>
             <tbody>{visibleUsers.map((account) => (
               <tr key={account.id} className="border-b border-border/60 align-top" data-testid={`access-user-${account.id}`}>
-                <td className="py-3 pr-3"><p className="font-semibold text-slate-700">{account.name || account.username || "-"}</p><p className="text-xs text-slate-500">{account.username || account.email}</p>{account.is_owner && <Badge cls="mt-1 bg-amber-50 text-amber-800 border-amber-200">Global owner</Badge>}</td>
+                <td className="py-3 pr-3"><p className="font-semibold text-slate-700">{account.name || account.username || "-"}</p><p className="text-xs text-slate-500">{account.username || account.email}</p>{account.is_global_worker ? <Badge cls="mt-1 bg-violet-50 text-violet-800 border-violet-200">Global worker · no Settings</Badge> : account.is_owner && <Badge cls="mt-1 bg-amber-50 text-amber-800 border-amber-200">Global owner</Badge>}</td>
                 {companies.map((company) => {
                   const role = account.is_owner ? "owner" : account.company_roles?.[company.id] || "none";
                   const count = adminCounts[company.id] || 0;
                   const lastAccess = account.last_access_by_company?.[company.id];
                   return <td key={company.id} className="py-3 pr-3">
-                    {role === "owner" ? <Badge cls="bg-amber-50 text-amber-800 border-amber-200">Owner</Badge> :
+                    {role === "owner" ? <Badge cls={account.is_global_worker ? "bg-violet-50 text-violet-800 border-violet-200" : "bg-amber-50 text-amber-800 border-amber-200"}>{account.is_global_worker ? "Global worker" : "Owner"}</Badge> :
                       account.is_worker ? <Badge cls="bg-slate-100 text-slate-600 border-slate-200">{role === "none" ? "No access" : "Worker"}</Badge> :
                     account.is_profile_account && role === "admin" ? <Badge cls="bg-blue-50 text-blue-800 border-blue-200">Profile admin</Badge> :
                     account.is_profile_account ? <Badge cls="bg-slate-100 text-slate-600 border-slate-200">No access</Badge> :
@@ -122,7 +122,7 @@ function AccessTab({ users, companies, loading, currentUserId, isPrimaryOwner, o
                   <Badge cls={account.active === false ? "bg-slate-100 text-slate-600 border-slate-200" : account.online ? "bg-emerald-50 text-emerald-800 border-emerald-200" : "bg-slate-100 text-slate-600 border-slate-200"}>
                     {account.active === false ? "Disabled" : account.online ? "Online" : "Offline"}
                   </Badge>
-                  {!account.is_owner && !account.is_profile_account && <button type="button" onClick={() => onStatusChange(account, account.active === false)} aria-label={account.active === false ? `Enable ${account.username}` : `Disable ${account.username}`}
+                  {(!account.is_owner || account.is_global_worker) && !account.is_profile_account && <button type="button" onClick={() => onStatusChange(account, account.active === false)} aria-label={account.active === false ? `Enable ${account.username}` : `Disable ${account.username}`}
                     className="ml-2 inline-flex align-middle text-slate-500 hover:text-primary" data-testid={`toggle-user-${account.id}`}>
                     {account.active === false ? <CirclePlay size={17} /> : <CirclePause size={17} />}
                   </button>}
@@ -130,7 +130,7 @@ function AccessTab({ users, companies, loading, currentUserId, isPrimaryOwner, o
                 <td className="py-3 text-xs text-slate-600">{account.current_company_id ? companyName(account.current_company_id) : "-"}<p className="mt-1 text-slate-400">{account.last_login ? fmtDateTime(account.last_login) : "No login yet"}</p></td></>}
                 <td className="py-3 text-right whitespace-nowrap">
                   {isPrimaryOwner && !account.is_owner && !account.is_worker && !account.is_profile_account && account.active !== false && <button type="button" onClick={() => { setOwnerTarget(account); setOwnerPassword(""); setOwnerCompanyId(account.company_ids?.[0] || companies[0]?.id || ""); }} title={`Make ${account.username} a company owner`} aria-label={`Make ${account.username} a company owner`} className="rounded p-1.5 text-xs font-semibold text-amber-700 hover:bg-amber-50" data-testid={`make-owner-${account.id}`}>Make company owner</button>}
-                  {!account.is_owner && !account.is_profile_account && account.id !== currentUserId && <button type="button" onClick={() => onRemove(account)} title={`Remove ${account.username}`} aria-label={`Remove ${account.username}`} className="rounded p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600" data-testid={`remove-user-${account.id}`}><Trash2 size={16} /></button>}
+                  {(!account.is_owner || account.is_global_worker) && !account.is_profile_account && account.id !== currentUserId && <button type="button" onClick={() => onRemove(account)} title={`Remove ${account.username}`} aria-label={`Remove ${account.username}`} className="rounded p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600" data-testid={`remove-user-${account.id}`}><Trash2 size={16} /></button>}
                 </td>
               </tr>))}</tbody>
           </table>
@@ -345,6 +345,9 @@ export default function Settings() {
   const [supervisorConfigured, setSupervisorConfigured] = useState(false);
   const [supervisorStatusLoading, setSupervisorStatusLoading] = useState(false);
   const [supervisorSaving, setSupervisorSaving] = useState(false);
+  const [globalOwnerCurrentPassword, setGlobalOwnerCurrentPassword] = useState("");
+  const [globalOwnerNewPassword, setGlobalOwnerNewPassword] = useState("");
+  const [globalOwnerPasswordSaving, setGlobalOwnerPasswordSaving] = useState(false);
   const [removeUser, setRemoveUser] = useState(null);
   const [removingUser, setRemovingUser] = useState(false);
   const [pModal, setPModal] = useState(null);
@@ -526,6 +529,28 @@ useEffect(() => {
       toast.error(apiError(error));
     } finally {
       setSupervisorSaving(false);
+    }
+  };
+
+  const saveGlobalOwnerPassword = async () => {
+    if (!globalOwnerCurrentPassword || globalOwnerNewPassword.length < 8 || globalOwnerPasswordSaving) return;
+    if (globalOwnerCurrentPassword === globalOwnerNewPassword) {
+      toast.error("Choose a new password different from the current password");
+      return;
+    }
+    setGlobalOwnerPasswordSaving(true);
+    try {
+      await api.put("/settings/global-owner-password", {
+        current_password: globalOwnerCurrentPassword,
+        new_password: globalOwnerNewPassword,
+      });
+      setGlobalOwnerCurrentPassword("");
+      setGlobalOwnerNewPassword("");
+      toast.success("Global Owner password updated");
+    } catch (error) {
+      toast.error(apiError(error));
+    } finally {
+      setGlobalOwnerPasswordSaving(false);
     }
   };
 
@@ -931,6 +956,57 @@ useEffect(() => {
       {tab === "profiles" && canManageCompanySettings && (
         <div className="space-y-4 max-w-3xl" data-testid="profile-credentials-tab">
           <p className="text-sm text-slate-500">Passwords are stored securely and cannot be viewed. Check whether a supervisor password is configured and replace it here when needed.</p>
+          {isPrimaryGlobalOwner && (
+            <Card className="p-5 space-y-4" data-testid="global-owner-password-settings">
+              <div>
+                <h3 className="font-bold text-slate-800 font-display">Global Owner password</h3>
+                <p className="mt-1 text-sm text-slate-500">
+                  Enter the current password and choose a new password. Updating it signs out every other active session.
+                </p>
+              </div>
+              <form
+                autoComplete="off"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  saveGlobalOwnerPassword();
+                }}
+                className="space-y-4"
+              >
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <Input
+                    label="Current password"
+                    name="current-password"
+                    type="password"
+                    autoComplete="current-password"
+                    value={globalOwnerCurrentPassword}
+                    onChange={(event) => setGlobalOwnerCurrentPassword(event.target.value)}
+                    data-testid="global-owner-current-password"
+                  />
+                  <Input
+                    label="New password (at least 8 characters)"
+                    name="new-password"
+                    type="password"
+                    minLength={8}
+                    autoComplete="new-password"
+                    value={globalOwnerNewPassword}
+                    onChange={(event) => setGlobalOwnerNewPassword(event.target.value)}
+                    data-testid="global-owner-new-password"
+                  />
+                </div>
+                <Btn
+                  type="submit"
+                  disabled={
+                    globalOwnerPasswordSaving
+                    || !globalOwnerCurrentPassword
+                    || globalOwnerNewPassword.length < 8
+                  }
+                  data-testid="save-global-owner-password"
+                >
+                  <Save size={16} /> {globalOwnerPasswordSaving ? "Updating..." : "Update Global Owner password"}
+                </Btn>
+              </form>
+            </Card>
+          )}
           <Card className="p-5 space-y-4" data-testid="supervisor-password-settings">
             <div>
               <h3 className="font-bold text-slate-800 font-display">Supervisor password</h3>

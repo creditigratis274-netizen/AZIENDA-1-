@@ -36,6 +36,7 @@ async function postStream(url, data, onEvent) {
         sessionStorage.removeItem("erp-worker-session-token");
         sessionStorage.removeItem("erp-worker-access-session");
         sessionStorage.removeItem("erp-worker-write-permissions");
+        sessionStorage.removeItem("erp-worker-link-context");
         if (workerEntry && window.location.pathname !== workerEntry) {
           window.location.href = workerEntry;
         }
@@ -208,6 +209,7 @@ client.interceptors.response.use(
         sessionStorage.removeItem("erp-worker-session-token");
         sessionStorage.removeItem("erp-worker-access-session");
         sessionStorage.removeItem("erp-worker-write-permissions");
+        sessionStorage.removeItem("erp-worker-link-context");
         if (workerEntry && window.location.pathname !== workerEntry) {
           window.location.href = workerEntry;
           return Promise.reject(err);
@@ -286,7 +288,7 @@ export const api = {
     }).then((r) => { invalidateGetCache(); return r.data; });
   },
   put: (u, d) => client.put(u, d).then((r) => { invalidateGetCache(); return r.data; }),
-  del: (u) => client.delete(u).then((r) => { invalidateGetCache(); return r.data; }),
+  del: (u, config = {}) => client.delete(u, config).then((r) => { invalidateGetCache(); return r.data; }),
   delWithData: (u, d) => client.delete(u, { data: d }).then((r) => { invalidateGetCache(); return r.data; }),
 };
 

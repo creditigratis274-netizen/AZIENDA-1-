@@ -33,6 +33,12 @@ export const companyProfileName = (companyId) => ({
   "imraan-plastics": "IMRAAN PLASTICS",
 }[companyId] || "SUPERIQFOAM");
 
+export const companyProfileSku = (companyId) => ({
+  "iqfoam-manufactoring": "MFG",
+  "iqfoam-whole-sallers": "WHL",
+  "imraan-plastics": "IMP",
+}[companyId] || "SFO");
+
 export const companyDailyReportName = (companyId) => ({
   "iqfoam-whole-sallers": "IQFOAM WHOLESALERS",
   "iqfoam-manufactoring": "IQFOAM MANUFACTURING",

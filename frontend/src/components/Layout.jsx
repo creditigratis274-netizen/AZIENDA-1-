@@ -1,200 +1,151 @@
-import { NavLink, useNavigate, Outlet, useLocation } from "react-router-dom";
-import { Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useNavigate, Outlet, useLocation } from "react-router-dom";
+import { Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTheme } from "next-themes";
 import { toast } from "sonner";
 import {
-  Menu, X, LogOut, Bell, CalendarClock, Trash2, ChevronDown, Building2, LockKeyhole, SlidersHorizontal, PanelsTopLeft,
+  Menu, X, LogOut, Bell, CalendarClock, Trash2, ChevronDown, Building2, SlidersHorizontal,
   Moon, Smartphone, Sun,
 } from "lucide-react";
 import { useAuth } from "@/context/AuthContext";
 import { api, apiError } from "@/lib/api";
-import { preloadPage } from "@/lib/pageLoaders";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
-import { companyBrandName, companyProfileName, dedicatedCompanyDomain } from "@/lib/company";
+import { companyProfileName, dedicatedCompanyDomain } from "@/lib/company";
 import { isSectionAvailableForCompany, navigationGroupsForCompany } from "@/lib/navigation";
+import { preloadPage } from "@/lib/pageLoaders";
 import { Modal } from "@/components/common";
 import { today, TZ } from "@/lib/format";
 import { isNexusGlobalOwner } from "@/lib/nexusPermissions.mjs";
+import { canAccessAssistant } from "@/lib/assistantAccess.mjs";
+import sidebarExactHtml from "./erp_sidebar_exact.html?raw";
 
-function SidebarNavLink({ item, onNav, reduceMotion }) {
-  const [ripple, setRipple] = useState(null);
+const SIDEBAR_ICON_IDS = {
+  dashboard: "dashboard",
+  assistant: "message",
+  customers: "users",
+  orders: "bag",
+  invoices: "receipt",
+  "client-payments": "coins",
+  intercompany: "building",
+  grv: "clipboard",
+  suppliers: "handshake",
+  stock: "package",
+  fleet: "car",
+  "company-inventory": "boxes",
+  production: "factory",
+  "superiqfoam-monthly-sheet": "chart",
+  "warehouse-a": "warehouse",
+  "warehouse-b": "warehouse",
+  "warehouse-c": "warehouse",
+  expenses: "receipt",
+  "daily-report": "chart",
+  attendance: "calendar",
+  settings: "settings",
+};
 
-  return (
-    <NavLink
-      to={item.to}
-      end={item.end}
-      onClick={(event) => {
-        if (!reduceMotion) {
-          const bounds = event.currentTarget.getBoundingClientRect();
-          const x = event.detail === 0 ? bounds.width / 2 : event.clientX - bounds.left;
-          const y = event.detail === 0 ? bounds.height / 2 : event.clientY - bounds.top;
-          setRipple({
-            x: Math.max(0, Math.min(x, bounds.width)),
-            y: Math.max(0, Math.min(y, bounds.height)),
-            size: Math.max(bounds.width, bounds.height) * 0.65,
-            id: Date.now(),
-          });
+function SidebarExactFrame({ companyName, companyId, user, interfaceConfig, pathname, onNav }) {
+  const frameRef = useRef(null);
+  const preloadedPathsRef = useRef(new Set());
+  const [ready, setReady] = useState(false);
+  const navigate = useNavigate();
+  const groups = useMemo(() => {
+    const hiddenSections = new Set(interfaceConfig?.hidden_sections || []);
+    const groupOrder = interfaceConfig?.group_order || [];
+    const visibleGroups = navigationGroupsForCompany(companyId).map((group) => ({
+      ...group,
+      items: group.items.filter((item) =>
+        (item.section !== "settings" || (!user?.is_worker && !user?.is_global_worker && user?.role !== "admin"))
+        && (!user?.is_worker || !item.warehouseId || (user.warehouse_ids || []).includes(item.warehouseId))
+        && (!item.globalOwnerOnly || canAccessAssistant(user))
+        && (!user?.is_worker || user.allowed_sections?.includes(item.section))
+        && (item.globalOwnerOnly || !hiddenSections.has(item.section))
+      ).sort((left, right) => {
+        const order = interfaceConfig?.section_order?.[group.id] || [];
+        const leftIndex = order.indexOf(left.section);
+        const rightIndex = order.indexOf(right.section);
+        return (leftIndex < 0 ? Number.MAX_SAFE_INTEGER : leftIndex)
+          - (rightIndex < 0 ? Number.MAX_SAFE_INTEGER : rightIndex);
+      }).map((item) => ({
+        to: item.to,
+        label: interfaceConfig?.section_labels?.[item.section] || item.label,
+        iconId: SIDEBAR_ICON_IDS[item.section] || "boxes",
+      })),
+      label: interfaceConfig?.group_labels?.[group.id] || group.label,
+    })).filter((group) => (!group.companyId || group.companyId === companyId)
+      && (!group.companyIds || group.companyIds.includes(companyId))
+      && group.items.length)
+      .sort((left, right) => {
+        const leftIndex = groupOrder.indexOf(left.id);
+        const rightIndex = groupOrder.indexOf(right.id);
+        return (leftIndex < 0 ? Number.MAX_SAFE_INTEGER : leftIndex)
+          - (rightIndex < 0 ? Number.MAX_SAFE_INTEGER : rightIndex);
+      });
+    const customItems = (interfaceConfig?.custom_sections || [])
+      .filter((item) => !hiddenSections.has(`custom:${item.id}`))
+      .filter((item) => isSectionAvailableForCompany(companyId, `custom:${item.id}`))
+      .filter((item) => !user?.is_worker || user.allowed_sections?.includes(item.access_section))
+      .map((item) => ({ to: item.path, label: item.label, iconId: "boxes" }));
+    if (customItems.length) {
+      visibleGroups.push({ id: "custom-sections", label: "CUSTOM SECTIONS", collapsible: true, items: customItems });
+    }
+    return visibleGroups;
+  }, [companyId, interfaceConfig, user]);
+  const brandSubtitle = user?.is_global_worker
+    ? "GLOBAL WORKER"
+    : user?.is_primary_owner && user?.is_owner && !user?.is_worker
+      ? "GLOBAL OWNER"
+      : "Business Management";
+
+  useEffect(() => {
+    const onMessage = (event) => {
+      if (event.source !== frameRef.current?.contentWindow) return;
+      if (event.data?.channel !== "erp-sidebar") return;
+      if (
+        event.data.type === "preload"
+        && typeof event.data.href === "string"
+        && event.data.href.startsWith("/")
+        && !event.data.href.startsWith("//")
+      ) {
+        const preloadKey = `${companyId}:${event.data.href}`;
+        if (!preloadedPathsRef.current.has(preloadKey)) {
+          preloadedPathsRef.current.add(preloadKey);
+          preloadPage(event.data.href);
         }
+      } else if (event.data.type === "ready") {
+        setReady(true);
+      } else if (
+        event.data.type === "navigate"
+        && typeof event.data.href === "string"
+        && event.data.href.startsWith("/")
+        && !event.data.href.startsWith("//")
+      ) {
+        navigate(event.data.href);
         onNav?.();
-      }}
-      onPointerMove={(event) => {
-        if (reduceMotion || event.pointerType === "touch") return;
-        const bounds = event.currentTarget.getBoundingClientRect();
-        event.currentTarget.style.setProperty("--mx", `${((event.clientX - bounds.left) / bounds.width) * 100}%`);
-        event.currentTarget.style.setProperty("--my", `${((event.clientY - bounds.top) / bounds.height) * 100}%`);
-      }}
-      onMouseEnter={() => preloadPage(item.to)}
-      onFocus={() => preloadPage(item.to)}
-      onPointerDown={() => preloadPage(item.to)}
-      data-testid={`nav-${item.label.toLowerCase()}`}
-      className={({ isActive }) => `erp-sidebar-link relative isolate flex min-h-10 items-center gap-3 rounded-[10px] border border-transparent px-3 py-2 text-[13px] leading-tight font-medium transition-[color,background-color,border-color,transform,box-shadow] duration-200 ${isActive ? "text-white" : "text-emerald-50/65"}`}
-    >
-      {({ isActive }) => <>
-        {isActive && (
-          <motion.span
-            layoutId={`active-nav-${onNav ? "mobile" : "desktop"}`}
-            className="erp-sidebar-active pointer-events-none absolute inset-0 z-0 rounded-[10px]"
-            transition={reduceMotion ? { duration: 0 } : { type: "spring", stiffness: 480, damping: 38, mass: 0.5 }}
-          />
-        )}
-        {ripple && (
-          <span
-            key={ripple.id}
-            className="erp-sidebar-ripple"
-            style={{ left: ripple.x, top: ripple.y, width: ripple.size, height: ripple.size }}
-            onAnimationEnd={() => setRipple(null)}
-          />
-        )}
-        <item.icon className="relative z-10" size={18} />
-        <span className="relative z-10">{item.label}</span>
-      </>}
-    </NavLink>
-  );
-}
+      }
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, [companyId, navigate, onNav]);
 
-function SidebarContent({ onNav, companyName, companyId, user, interfaceConfig }) {
-  const reduceMotion = useReducedMotion();
-  const [openGroups, setOpenGroups] = useState({});
-  const navigationId = (id) => ({
-    warehouses: "warehouses-navigation",
-    production: "production-navigation",
-    "company-inventory": "company-inventory-navigation",
-    express: "old-express-navigation",
-  }[id] || `${id}-navigation`);
-  const hiddenSections = new Set(interfaceConfig?.hidden_sections || []);
-  const groupOrder = interfaceConfig?.group_order || [];
-  const navGroups = navigationGroupsForCompany(companyId).map((group) => ({
-    ...group,
-    items: group.items.filter((item) =>
-      (item.section !== "settings" || (!user?.is_worker && user?.role !== "admin"))
-      && (!user?.is_worker || !item.warehouseId || (user.warehouse_ids || []).includes(item.warehouseId))
-      && (!item.globalOwnerOnly || (user?.is_primary_owner && user?.is_owner && !user?.is_worker))
-      && (!user?.is_worker || user.allowed_sections?.includes(item.section))
-      && (item.globalOwnerOnly || !hiddenSections.has(item.section))
-    ).map((item) => ({
-      ...item,
-      label: interfaceConfig?.section_labels?.[item.section] || item.label,
-    })).sort((left, right) => {
-      const order = interfaceConfig?.section_order?.[group.id] || [];
-      const leftIndex = order.indexOf(left.section);
-      const rightIndex = order.indexOf(right.section);
-      return (leftIndex < 0 ? Number.MAX_SAFE_INTEGER : leftIndex)
-        - (rightIndex < 0 ? Number.MAX_SAFE_INTEGER : rightIndex);
-    }),
-    label: interfaceConfig?.group_labels?.[group.id] || group.label,
-  })).filter((group) => (!group.companyId || group.companyId === companyId) && (!group.companyIds || group.companyIds.includes(companyId)) && group.items.length)
-    .sort((left, right) => {
-      const leftIndex = groupOrder.indexOf(left.id);
-      const rightIndex = groupOrder.indexOf(right.id);
-      return (leftIndex < 0 ? Number.MAX_SAFE_INTEGER : leftIndex)
-        - (rightIndex < 0 ? Number.MAX_SAFE_INTEGER : rightIndex);
-    });
-  const customItems = (interfaceConfig?.custom_sections || [])
-    .filter((item) => !hiddenSections.has(`custom:${item.id}`))
-    .filter((item) => isSectionAvailableForCompany(companyId, `custom:${item.id}`))
-    .filter((item) => !user?.is_worker || user.allowed_sections?.includes(item.access_section))
-    .map((item) => ({
-      to: item.path,
-      label: item.label,
-      icon: PanelsTopLeft,
-      section: `custom:${item.id}`,
-      accessSection: item.access_section,
-    }));
-  if (customItems.length) {
-    navGroups.push({ id: "custom-sections", label: "CUSTOM SECTIONS", collapsible: true, items: customItems });
-  }
+  useEffect(() => {
+    if (!ready) return;
+    frameRef.current?.contentWindow?.postMessage({
+      channel: "erp-sidebar",
+      type: "state",
+      companyName,
+      brandSubtitle,
+      pathname,
+      groups,
+    }, "*");
+  }, [brandSubtitle, companyName, groups, pathname, ready]);
+
   return (
-    <>
-      <div className="erp-sidebar-brand relative z-10 flex items-center gap-3 px-5 h-16 border-b border-white/10">
-        <div className="erp-sidebar-brand-icon h-10 w-10 rounded-lg border border-emerald-100/20 bg-[hsl(158_28%_15%)] flex items-center justify-center shrink-0">
-            <span className="erp-sidebar-brand-mark font-display text-3xl leading-none text-white" aria-hidden="true">S</span>
-        </div>
-        <div className="min-w-0 flex-1">
-          <div className="truncate text-white font-bold text-base font-display leading-tight" title={companyName || "SUPER IQ-FOAM"}>{companyName || "SUPER IQ-FOAM"}</div>
-          <div className="erp-sidebar-subtitle text-emerald-100/55 text-[10px] font-semibold uppercase tracking-[0.16em]">Business Management</div>
-        </div>
-      </div>
-      <nav className="erp-sidebar-nav relative z-10 flex-1 px-2 py-2 space-y-0.5 overflow-y-auto">
-        {navGroups.map((group, groupIndex) => {
-          const expanded = !!openGroups[group.id];
-          const groupNavId = navigationId(group.id);
-          const headingColor = group.id === "sales" && companyId === "imraan-plastics"
-            ? "text-[#39ff14] drop-shadow-[0_0_6px_rgba(57,255,20,0.65)]"
-            : group.id === "finance-team" && companyId === "imraan-plastics"
-              ? "text-[#ffff00] drop-shadow-[0_0_6px_rgba(255,255,0,0.65)]"
-              : group.id === "purchasing" && companyId === "imraan-plastics"
-                ? "text-[#ff4d4d] drop-shadow-[0_0_6px_rgba(255,77,77,0.75)]"
-              : group.collapsible
-                ? "text-[#e4eacc]"
-                : "text-emerald-100/45";
-          const items = group.items.map((n) => (
-            user?.is_worker
-              && !user.allowed_sections?.includes(n.accessSection || n.section)
-              ? <div key={n.section} aria-disabled="true" title="Your administrator has not granted access to this section" data-testid={`nav-locked-${n.label.toLowerCase()}`}
-                className="flex min-h-9 items-center gap-2.5 rounded-md px-2.5 py-1.5 text-xs font-medium leading-tight text-emerald-50/35">
-                <n.icon size={18} />
-                <span className="flex-1">{n.label}</span>
-                <LockKeyhole size={13} />
-              </div>
-              : <SidebarNavLink key={n.section} item={n} onNav={onNav} reduceMotion={reduceMotion} />
-          ));
-          return (
-          <div key={group.id} className="erp-sidebar-group mb-2" style={{ "--g-delay": `${Math.min(groupIndex, 10) * 50}ms` }}>
-            {group.collapsible ? (
-              <button
-                type="button"
-                onClick={() => setOpenGroups((current) => ({ ...current, [group.id]: !current[group.id] }))}
-                aria-expanded={expanded}
-                aria-controls={groupNavId}
-                data-testid={`${groupNavId}-toggle`}
-                className={`erp-sidebar-heading flex w-full items-center justify-between rounded-lg px-3 pt-3 pb-1 text-left text-[9px] font-bold uppercase tracking-[0.18em] ${headingColor} hover:brightness-110`}
-              >
-                <span>{group.label}</span>
-                <ChevronDown size={13} className={`shrink-0 transition-transform ${expanded ? "rotate-180" : ""}`} />
-              </button>
-            ) : (
-              <p className={`erp-sidebar-heading px-3 pt-3 pb-1 text-[10px] font-bold uppercase tracking-[0.18em] ${headingColor}`}>{group.label}</p>
-            )}
-            {group.collapsible ? (
-              <AnimatePresence initial={false}>
-                {expanded && (
-                  <motion.div
-                    id={groupNavId}
-                    initial={reduceMotion ? false : { height: 0, opacity: 0 }}
-                    animate={{ height: "auto", opacity: 1 }}
-                    exit={{ height: 0, opacity: 0 }}
-                    transition={reduceMotion ? { duration: 0 } : { duration: 0.3, ease: [0.16, 1, 0.3, 1] }}
-                    style={{ overflow: "hidden" }}
-                  >
-                    {items}
-                  </motion.div>
-                )}
-              </AnimatePresence>
-            ) : <div>{items}</div>}
-          </div>
-        );})}
-      </nav>
-    </>
+    <iframe
+      ref={frameRef}
+      title="ERP navigation"
+      srcDoc={sidebarExactHtml}
+      onLoad={() => setReady(true)}
+      className="h-full w-full border-0"
+    />
   );
 }
 
@@ -246,10 +197,10 @@ export default function Layout() {
   const mainScrollRef = useRef(null);
   const nav = useNavigate();
   const dedicatedDomain = dedicatedCompanyDomain();
-  const canTogglePhoneView = user?.is_primary_owner
+  const canTogglePhoneView = (user?.is_primary_owner || user?.is_global_worker)
     && user?.is_owner
     && !user?.is_worker;
-  const canUseErpReminders = isNexusGlobalOwner(user)
+  const canUseErpReminders = (isNexusGlobalOwner(user) || user?.is_global_worker)
     && (user?._active_company_id || user?.company_id) === "superiqfoam";
   const findHorizontalScrollRegion = (target) => {
     if (!(target instanceof Element)) return null;
@@ -537,8 +488,9 @@ export default function Layout() {
     user?.company_ids?.includes(profile.id)
     && (!dedicatedDomain || user?.is_worker || user?.can_switch_company || profile.id === dedicatedDomain.companyId)
   );
-  const activeProfile = availableProfiles.find((profile) => profile.id === user?.company_id);
-  const activeBrandName = companyBrandName(activeProfile?.id);
+  const activeCompanyId = user?._active_company_id || user?.company_id;
+  const activeProfile = availableProfiles.find((profile) => profile.id === activeCompanyId);
+  const activeBrandName = companyProfileName(activeProfile?.id);
   const changeCompany = async (companyId) => {
     if (!companyId || companyId === user?.company_id) return;
     setSwitching(true);
@@ -549,13 +501,14 @@ export default function Layout() {
   return (
     <div className={`app-shell flex h-dvh flex-col overflow-hidden bg-background print:h-auto print:overflow-visible${canTogglePhoneView && phoneOptimized ? " phone-optimized" : ""}`}>
       {/* Desktop sidebar */}
-      <aside className="erp-sidebar desktop-sidebar no-print hidden lg:flex fixed inset-y-0 left-0 w-[272px] flex-col border-r border-white/10 bg-[hsl(222_47%_11%)] shadow-[4px_0_18px_rgba(15,23,42,0.08)] z-30">
-        <svg className="erp-sidebar-decoration pointer-events-none absolute inset-x-0 bottom-0 h-56 w-full" viewBox="0 0 280 224" preserveAspectRatio="none" aria-hidden="true">
-          <path d="M-25 225c56-68 113-142 188-172 35-14 70-18 126-8-70 27-111 58-154 114-20 27-39 49-64 66Z" fill="#c6d2c8" fillOpacity=".035" />
-          <path d="M-24 220c73-77 132-144 197-169 39-15 76-16 116-9M-14 224c76-66 136-117 204-146 36-15 67-20 99-21M-16 211c76-56 136-99 205-123 33-12 62-17 91-18" fill="none" stroke="#c6d2c8" strokeOpacity=".24" strokeWidth="1" />
-          <path d="M95 224c43-42 81-71 125-88 30-12 55-16 80-17" fill="none" stroke="#c6d2c8" strokeOpacity=".12" strokeWidth="4" />
-        </svg>
-        <SidebarContent companyName={activeBrandName} companyId={user?.company_id} user={user} interfaceConfig={interfaceConfig} />
+      <aside className="desktop-sidebar no-print fixed inset-y-0 left-0 z-30 hidden w-[272px] overflow-hidden lg:flex">
+        <SidebarExactFrame
+          companyName={activeBrandName}
+          companyId={activeCompanyId}
+          user={user}
+          interfaceConfig={interfaceConfig}
+          pathname={location.pathname}
+        />
       </aside>
 
       {/* Mobile drawer */}
@@ -563,11 +516,18 @@ export default function Layout() {
         {open && (
         <motion.div key="mobile-navigation" className="lg:hidden fixed inset-0 z-50 flex" initial={reduceMotion ? false : { opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={reduceMotion ? { duration: 0 } : { duration: 0.16 }}>
           <motion.div className="mobile-nav-backdrop fixed inset-0 bg-slate-900/60" onClick={() => setOpen(false)} />
-          <motion.aside className="erp-sidebar mobile-nav-panel liquid-glass-dark relative flex w-[min(296px,calc(100vw-36px))] flex-col bg-[hsl(222_47%_11%)]" style={{ paddingTop: "env(safe-area-inset-top)", paddingBottom: "env(safe-area-inset-bottom)" }} initial={reduceMotion ? false : { x: -36, opacity: 0.85 }} animate={{ x: 0, opacity: 1 }} exit={{ x: -24, opacity: 0 }} transition={reduceMotion ? { duration: 0 } : { type: "spring", stiffness: 360, damping: 34, mass: 0.7 }}>
+          <motion.aside className="mobile-nav-panel relative flex w-[min(296px,calc(100vw-36px))] flex-col overflow-hidden" style={{ paddingTop: "env(safe-area-inset-top)", paddingBottom: "env(safe-area-inset-bottom)" }} initial={reduceMotion ? false : { x: -36, opacity: 0.85 }} animate={{ x: 0, opacity: 1 }} exit={{ x: -24, opacity: 0 }} transition={reduceMotion ? { duration: 0 } : { type: "spring", stiffness: 360, damping: 34, mass: 0.7 }}>
             <button className="absolute right-3 top-3 rounded-full p-2 text-slate-300 hover:bg-white/10" onClick={() => setOpen(false)} aria-label="Close navigation">
               <X size={22} />
             </button>
-            <SidebarContent onNav={() => setOpen(false)} companyName={activeBrandName} companyId={user?.company_id} user={user} interfaceConfig={interfaceConfig} />
+            <SidebarExactFrame
+              onNav={() => setOpen(false)}
+              companyName={activeBrandName}
+              companyId={activeCompanyId}
+              user={user}
+              interfaceConfig={interfaceConfig}
+              pathname={location.pathname}
+            />
           </motion.aside>
         </motion.div>
         )}
@@ -612,6 +572,8 @@ export default function Layout() {
                 disabled={switching}
                 aria-expanded={profileMenuOpen}
                 aria-haspopup="menu"
+                aria-label={user?.is_global_worker ? "Switch Profile" : "Choose company profile"}
+                title={user?.is_global_worker ? "Switch Profile" : "Choose company profile"}
                 data-testid="company-profile-menu"
                 className="flex max-w-[min(7rem,25vw)] shrink-0 items-center gap-1.5 rounded-md border border-border bg-white px-2 py-2 text-left text-xs font-semibold text-slate-700 hover:border-primary/50 disabled:opacity-60 sm:max-w-56 sm:gap-2"
               >
@@ -629,6 +591,7 @@ export default function Layout() {
                     transition={reduceMotion ? { duration: 0 } : { duration: 0.16 }}
                     className="absolute right-0 top-[calc(100%+0.375rem)] z-50 w-[min(16rem,calc(100vw-1.5rem))] overflow-hidden rounded-lg border border-border bg-white py-1 shadow-xl"
                   >
+                    {user?.is_global_worker && <p className="px-3 py-2 text-[10px] font-bold uppercase tracking-[0.14em] text-slate-400">Switch Profile</p>}
                     {availableProfiles.filter((profile) => profile.id !== user.company_id).map((profile) => (
                       <button
                         key={profile.id}
@@ -698,7 +661,7 @@ export default function Layout() {
               <div className="flex items-center justify-between border-b border-slate-100 px-4 py-3">
                 <h2 className="font-bold text-slate-900">Notifications</h2>
                 <div className="flex items-center gap-3">
-                  {user?.is_primary_owner && user?.is_owner && !user?.is_worker && <button type="button" onClick={dismissAllNotifications} disabled={dismissingAllNotifications || notifications.length === 0} className="text-xs font-semibold text-red-600 hover:text-red-800 disabled:opacity-50" data-testid="dismiss-all-notifications-btn">{dismissingAllNotifications ? "Dismissing…" : "Dismiss all"}</button>}
+                  {(user?.is_primary_owner || user?.is_global_worker) && user?.is_owner && !user?.is_worker && <button type="button" onClick={dismissAllNotifications} disabled={dismissingAllNotifications || notifications.length === 0} className="text-xs font-semibold text-red-600 hover:text-red-800 disabled:opacity-50" data-testid="dismiss-all-notifications-btn">{dismissingAllNotifications ? "Dismissing…" : "Dismiss all"}</button>}
                   <button type="button" onClick={() => setNotificationsOpen(false)} aria-label="Close notifications" title="Close" className="rounded-full p-2 text-slate-400 hover:bg-slate-100 hover:text-slate-700"><X size={18} /></button>
                 </div>
               </div>
@@ -731,12 +694,24 @@ export default function Layout() {
             </motion.div>
             <div className="phone-profile-info hidden sm:block leading-tight">
               <div className="text-sm font-semibold text-slate-800">{user?.name || "Admin"}</div>
-              <div className="text-[11px] text-slate-500">{user?.is_worker ? user.worker_role || "Worker" : user?.is_owner || user?.is_company_owner ? "Owner" : user?.is_admin || user?.role === "admin" ? "Administrator" : "Team member"}</div>
+              <div className="text-[11px] text-slate-500">
+                {user?.is_global_worker
+                  ? "GLOBAL WORKER"
+                  : user?.is_worker
+                  ? user.worker_role || "Worker"
+                  : (user?.is_primary_owner || user?.is_global_worker) && user?.is_owner
+                    ? "GLOBAL OWNER"
+                    : user?.is_owner || user?.is_company_owner
+                      ? "Owner"
+                      : user?.is_admin || user?.role === "admin"
+                        ? "Administrator"
+                        : "Team member"}
+              </div>
             </div>
             {!user?.is_worker && !user?.is_worker_account && !dedicatedDomain && (
-              <motion.button type="button" whileHover={reduceMotion ? undefined : { x: -1, scale: 1.04 }} whileTap={reduceMotion ? undefined : { scale: 0.97 }} transition={{ type: "spring", stiffness: 500, damping: 22 }} onClick={() => { setLoggingOut(true); logout(); }} disabled={loggingOut} aria-label="Log out" title="Log out" data-testid="logout-btn" className="inline-flex items-center gap-1.5 rounded-full px-2 py-2 text-slate-500 hover:text-red-600 hover:bg-red-50 ml-1 disabled:opacity-60">
+              <motion.button type="button" whileHover={reduceMotion ? undefined : { x: -1, scale: 1.04 }} whileTap={reduceMotion ? undefined : { scale: 0.97 }} transition={{ type: "spring", stiffness: 500, damping: 22 }} onClick={() => { setLoggingOut(true); logout(); }} disabled={loggingOut} aria-label={user?.is_global_worker ? "Lock Portal" : "Log out"} title={user?.is_global_worker ? "Lock Portal" : "Log out"} data-testid="logout-btn" className="inline-flex items-center gap-1.5 rounded-full px-2 py-2 text-slate-500 hover:text-red-600 hover:bg-red-50 ml-1 disabled:opacity-60">
                 <LogOut size={18} />
-                <span className="hidden text-xs font-semibold sm:inline">{loggingOut ? "Logging out…" : "Log out"}</span>
+                <span className="hidden text-xs font-semibold sm:inline">{loggingOut ? "Locking…" : user?.is_global_worker ? "Lock Portal" : "Log out"}</span>
               </motion.button>
             )}
           </div>
