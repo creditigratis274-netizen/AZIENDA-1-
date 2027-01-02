@@ -1,6 +1,7 @@
 import axios from "axios";
 import { GET_CACHE_MS, isCacheEntryFresh, pruneExpiredCache } from "./apiCache.mjs";
 import { activeAuthToken } from "./activeAuthToken.mjs";
+import { isPublicWorkerAccessRequest } from "./publicWorkerAccess.mjs";
 
 export const API_BASE_URL = import.meta.env?.DEV
   ? "/__api"
@@ -203,7 +204,14 @@ client.interceptors.response.use(
   (r) => r,
   async (err) => {
     const isPublicInvoiceRequest = err.config?.url?.includes("/public/invoices/");
-    if (err.response?.status === 401 && err.config?.url && !err.config.url.includes("/auth/") && !isPublicInvoiceRequest) {
+    const workerAccessRequest = isPublicWorkerAccessRequest(err.config?.url);
+    if (
+      err.response?.status === 401
+      && err.config?.url
+      && !err.config.url.includes("/auth/")
+      && !isPublicInvoiceRequest
+      && !workerAccessRequest
+    ) {
       if (sessionStorage.getItem("erp-worker-access-session") === "true") {
         const workerEntry = sessionStorage.getItem("erp-worker-access-entry");
         sessionStorage.removeItem("erp-worker-session-token");

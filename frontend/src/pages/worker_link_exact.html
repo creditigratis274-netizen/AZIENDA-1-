@@ -751,7 +751,7 @@
             <!-- Status / Error / Success Feedback -->
             <div class="min-h-[26px] flex items-center justify-between mb-5 px-0.5">
               <p id="status-message" class="text-xs text-charcoal/45 transition-all duration-200">
-                Demo passcode: <span class="font-medium text-charcoal/70 tabular-nums">123456</span>
+                Your PIN is private.
               </p>
             </div>
 
@@ -969,10 +969,6 @@
       <p class="text-[13px] text-charcoal/60 leading-relaxed mt-2">
         If you forgot your 6-digit worker PIN or your account is locked, contact your shift supervisor or system administrator to issue a temporary reset.
       </p>
-      <div class="mt-5 p-3 rounded-xl bg-beige/70 border border-hairline text-xs text-charcoal/70 flex items-center justify-between">
-        <span>Demo Valid Code</span>
-        <strong class="font-semibold text-forest tracking-widest tabular-nums">123456</strong>
-      </div>
       <button
         id="close-help-modal"
         type="button"
@@ -984,7 +980,6 @@
   </div>
 
   <script>
-    const VALID_PASSCODE = '123456';
     const inputs = Array.from(document.querySelectorAll('.pin-box'));
     const pinContainer = document.getElementById('pin-container');
     const form = document.getElementById('passcode-form');
@@ -1188,10 +1183,6 @@
       inputs[0].focus();
     }
 
-    function getCode() {
-      return inputs.map((el) => el.value).join('');
-    }
-
     function updateCursorRail(idx) {
       if (!cursorRailIndicator) return;
       const clamped = Math.max(0, Math.min(inputs.length - 1, idx));
@@ -1215,7 +1206,7 @@
 
     function setHintMessage() {
       statusMessage.className = 'text-xs text-charcoal/45 transition-all duration-200';
-      statusMessage.innerHTML = 'Demo passcode: <span class="font-medium text-charcoal/70 tabular-nums">123456</span>';
+      statusMessage.textContent = 'Your PIN is private.';
     }
 
     function setErrorMessage(text) {
@@ -1421,57 +1412,11 @@
       }
     });
 
-    // Validation -> 4-Profile Selector
+    // The React bridge performs PIN verification against the server.
     form.addEventListener('submit', (e) => {
       e.preventDefault();
       if (isVerifying) return;
-      spawnRipple(submitBtn, e.clientX, e.clientY);
-      const code = getCode();
-
-      if (code.length < 6) {
-        clearVisualStates();
-        void pinContainer.offsetWidth;
-        pinContainer.classList.add('animate-shake');
-        inputs.forEach((el) => {
-          if (!el.value) el.classList.add('error');
-        });
-        setErrorMessage('Please enter all 6 digits.');
-        focusFirstEmpty();
-        return;
-      }
-
-      setLoading(true);
-      setTimeout(() => {
-        setLoading(false);
-        if (code === VALID_PASSCODE) {
-          clearVisualStates();
-          inputs.forEach((el, i) => {
-            el.classList.add('success');
-            el.style.setProperty('--wave-delay', `${i * 55}ms`);
-            el.classList.add('pin-wave');
-          });
-          triggerUnlockCelebration();
-          setSuccessMessage('Identity verified. Opening profiles…');
-          submitLabel.textContent = 'Access Granted';
-          submitBtn.classList.add('bg-forest-dark');
-
-          setTimeout(() => {
-            setHeroGreeting('company');
-            if (heroSubtitle) {
-              heroSubtitle.textContent = 'Identity verified · Select one of the 4 authorized company profiles.';
-            }
-            showCardView(viewProfiles);
-          }, 420);
-        } else {
-          clearVisualStates();
-          void pinContainer.offsetWidth;
-          pinContainer.classList.add('animate-shake');
-          inputs.forEach((el) => el.classList.add('error'));
-          setErrorMessage('Incorrect passcode. Please try again.');
-          updateCursorRail(0);
-          inputs[0].focus();
-        }
-      }, 650);
+      setErrorMessage('Secure PIN verification is unavailable. Reload the link and try again.');
     });
 
     // Profile selection -> Active Workspace Confirmation
